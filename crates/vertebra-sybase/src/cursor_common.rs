@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use pyo3::prelude::*;
 use pyo3::types::{PyList, PyTuple};
 use vertebra_db::py_cursor::{
-    CursorResultState, DEFAULT_PLAN_CACHE_CAPACITY, PlanLruCache, build_description_7tuple,
+    CursorResultState, DEFAULT_PLAN_CACHE_CAPACITY, ShardedPlanCache, build_description_7tuple,
     rows_to_tuples,
 };
 use vertebra_db::py_errors::cursor_interface_err;
@@ -25,24 +25,20 @@ use crate::py_params::{
     prepare_many_sql_and_params, prepare_sql_and_params, py_any_to_sybase_param,
 };
 
-static REWRITE_PLAN_CACHE: OnceLock<Mutex<PlanLruCache<Arc<RewrittenSql>>>> = OnceLock::new();
+static REWRITE_PLAN_CACHE: OnceLock<ShardedPlanCache<Arc<RewrittenSql>>> = OnceLock::new();
 
-fn plan_cache() -> &'static Mutex<PlanLruCache<Arc<RewrittenSql>>> {
-    REWRITE_PLAN_CACHE.get_or_init(|| Mutex::new(PlanLruCache::new(DEFAULT_PLAN_CACHE_CAPACITY)))
+fn plan_cache() -> &'static ShardedPlanCache<Arc<RewrittenSql>> {
+    REWRITE_PLAN_CACHE.get_or_init(|| ShardedPlanCache::new(DEFAULT_PLAN_CACHE_CAPACITY))
 }
 
 /// Look up or compute the cached [`RewrittenSql`] plan for `sql`.
 pub(crate) fn rewrite_plan_for(sql: &str) -> Arc<RewrittenSql> {
-    {
-        let mut cache = lock_state(plan_cache());
-        if let Some(hit) = cache.get(sql) {
-            return hit;
-        }
+    if let Some(hit) = plan_cache().get(sql) {
+        return hit;
     }
 
     let plan = Arc::new(rewrite_sybase_sql(sql));
-    let mut cache = lock_state(plan_cache());
-    cache.insert(sql.into(), plan)
+    plan_cache().insert(sql, plan)
 }
 
 /// Return the canonical Sybase display type name for a column, or `None` for untyped `NULL`.

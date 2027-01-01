@@ -168,10 +168,6 @@ pub(crate) fn build_client(
 }
 
 /// Build per-statement [`DatabricksQueryOptions`] from Python keyword arguments.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "maps all documented query keyword arguments into DatabricksQueryOptions"
-)]
 pub(crate) fn build_query_options(
     py: Python<'_>,
     parameters_json: Option<&str>,
@@ -360,6 +356,7 @@ pub(crate) fn encode_databricks_wire(
     })
 }
 
+#[rustfmt::skip]
 macro_rules! impl_databricks_client_pymethods {
     (
         $client:ident,
@@ -390,10 +387,6 @@ macro_rules! impl_databricks_client_pymethods {
                 client_key_pem=None,
                 tls_profile="compatible"
             ))]
-            #[allow(
-                clippy::too_many_arguments,
-                reason = "matches the documented Databricks client constructor in _native.pyi"
-            )]
             fn new(
                 py: Python<'_>,
                 host: String,
@@ -474,10 +467,6 @@ macro_rules! impl_databricks_client_pymethods {
                 byte_limit=None,
                 row_limit=None
             ))]
-            #[allow(
-                clippy::too_many_arguments,
-                reason = "matches the documented Databricks client query signature in _native.pyi"
-            )]
             fn query(
                 &self,
                 py: Python<'_>,
@@ -520,10 +509,6 @@ macro_rules! impl_databricks_client_pymethods {
                 byte_limit=None,
                 row_limit=None
             ))]
-            #[allow(
-                clippy::too_many_arguments,
-                reason = "matches the documented Databricks client query_arrow signature in _native.pyi"
-            )]
             fn query_arrow(
                 &self,
                 py: Python<'_>,
@@ -810,10 +795,6 @@ macro_rules! impl_databricks_client_pymethods {
                 param_encoder=None,
                 lazy_begin=false
             ))]
-            #[allow(
-                clippy::too_many_arguments,
-                reason = "matches the documented Databricks client cursor signature in _native.pyi"
-            )]
             fn cursor(
                 &self,
                 py: Python<'_>,
@@ -910,8 +891,7 @@ impl SyncDatabricksClient {
         opts: DatabricksQueryOptions,
     ) -> PyResult<Py<PyList>> {
         self.run_statement(py, sql, opts, |py, result| {
-            let dicts = rows_to_dicts(py, result)?;
-            Ok(PyList::new(py, dicts)?.unbind())
+            Ok(rows_to_dicts(py, result)?.unbind())
         })
     }
 

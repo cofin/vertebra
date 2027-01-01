@@ -162,18 +162,14 @@ impl SybaseDecimal {
 
     /// Format this exact decimal with its declared scale.
     pub fn format_decimal(&self) -> String {
-        if self.scale == 0 {
-            return self.mantissa.to_string();
-        }
-        let sign = if self.mantissa < 0 { "-" } else { "" };
-        let abs = self.mantissa.unsigned_abs();
-        let divisor = 10_u128.pow(u32::from(self.scale));
-        let int_part = abs / divisor;
-        let frac_part = abs % divisor;
-        format!(
-            "{sign}{int_part}.{frac_part:0pad$}",
-            pad = usize::from(self.scale)
-        )
+        let mut out = String::new();
+        vertebra_db::sql_text::format_decimal128_into(
+            self.mantissa,
+            self.scale as i8,
+            false,
+            &mut out,
+        );
+        out
     }
 }
 

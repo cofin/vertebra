@@ -199,10 +199,6 @@ struct Db2CursorCore {
 }
 
 impl Db2CursorCore {
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "cursor core bundles client-owned shared Arcs for lock-free state and cancel coordination"
-    )]
     fn new(
         conn: SharedConnection,
         config: Arc<Db2ClientConfig>,
@@ -370,10 +366,6 @@ pub struct SyncDB2Cursor {
 }
 
 impl SyncDB2Cursor {
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "cursor constructor receives client-owned shared Arcs for lock-free state and cancel coordination"
-    )]
     pub(crate) fn new(
         conn: SharedConnection,
         config: Arc<Db2ClientConfig>,
@@ -470,10 +462,6 @@ pub struct AsyncDB2Cursor {
 }
 
 impl AsyncDB2Cursor {
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "cursor constructor receives client-owned shared Arcs for lock-free state and cancel coordination"
-    )]
     pub(crate) fn new(
         conn: SharedConnection,
         config: Arc<Db2ClientConfig>,

@@ -94,19 +94,19 @@ fn build_py_arrow_cursor(
         .bind(py);
     if use_shm {
         let shm_name = next_shm_name("/vtb-ora-arrow", '-');
-        let (norm_name, byte_len, region) =
-            write_shm_arrow_region_unregistered(&shm_name, &ipc_bytes)
-                .map_err(|e| OracleError::operational(e).to_py_err(py))?;
+        let (norm_name, byte_len, region) = py
+            .detach(|| write_shm_arrow_region_unregistered(&shm_name, &ipc_bytes))
+            .map_err(|e| OracleError::operational(e).to_py_err(py))?;
         let native_cur = construct_py_arrow_cursor(py, &norm_name, byte_len, row_count, region)?;
         let kwargs = PyDict::new(py);
-        kwargs.set_item("used_shm", true)?;
-        kwargs.set_item("shm_cursor", native_cur.bind(py))?;
+        kwargs.set_item(pyo3::intern!(py, "used_shm"), true)?;
+        kwargs.set_item(pyo3::intern!(py, "shm_cursor"), native_cur.bind(py))?;
         let cur = arrow_cls.call((native_cur.bind(py),), Some(&kwargs))?;
         Ok(cur.unbind())
     } else {
         let py_bytes = PyBytes::new(py, &ipc_bytes);
         let kwargs = PyDict::new(py);
-        kwargs.set_item("used_shm", false)?;
+        kwargs.set_item(pyo3::intern!(py, "used_shm"), false)?;
         let cur = arrow_cls.call((py_bytes,), Some(&kwargs))?;
         Ok(cur.unbind())
     }

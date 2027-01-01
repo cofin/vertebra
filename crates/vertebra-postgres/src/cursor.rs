@@ -10,7 +10,9 @@ use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
-use pyo3::types::{PyBool, PyBytes, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple};
+#[cfg(test)]
+use pyo3::types::PyDict;
+use pyo3::types::{PyBool, PyBytes, PyFloat, PyInt, PyList, PyString, PyTuple};
 #[cfg(unix)]
 use pyo3::types::{PyWeakrefMethods, PyWeakrefReference};
 #[cfg(unix)]
@@ -174,7 +176,7 @@ pub(crate) fn rows_builder_with_options(
     mode: Option<&str>,
     list_names: bool,
 ) -> PyResult<RowBuilder> {
-    Ok(match (JsonDecodeMode::parse(mode)?, list_names) {
+    Ok(match (JsonDecodeMode::parse_opt(mode)?, list_names) {
         (JsonDecodeMode::Decode, false) => rows_and_names,
         (JsonDecodeMode::Raw, false) => {
             |py, result| rows_and_names_with_mode(py, result, JsonDecodeMode::Raw, false)
@@ -192,7 +194,7 @@ pub(crate) fn struct_builder(
     return_raw_on_mismatch: bool,
 ) -> PyResult<impl FnOnce(Python<'_>, &QueryResult) -> PyResult<Py<PyAny>> + Send + 'static + use<>>
 {
-    let mode = JsonDecodeMode::parse(mode)?;
+    let mode = JsonDecodeMode::parse_opt(mode)?;
     let schema = schema.clone().unbind();
     Ok(move |py: Python<'_>, result: &QueryResult| {
         let types = resolve_python_types(py).map_err(|e| postgres_error_to_py(py, e))?;
@@ -225,8 +227,7 @@ fn rows_and_names_with_mode(
 ) -> PyResult<Py<PyAny>> {
     let rows = rows_to_python_tuples_with_mode(py, result, mode)?;
     if list_names {
-        let col_names: Vec<&str> = result.columns.iter().map(|col| col.name.as_str()).collect();
-        let names = names_to_py_list(py, &col_names)?;
+        let names = names_to_py_list(py, result.columns.iter().map(|col| col.name.as_str()))?;
         return Ok((rows, names).into_pyobject(py)?.into_any().unbind());
     }
     let names = PyTuple::new(py, result.columns.iter().map(|col| col.name.as_str()))?;
@@ -239,20 +240,13 @@ pub(crate) fn row_dicts(py: Python<'_>, result: &QueryResult) -> PyResult<Py<PyA
         return Ok(PyList::empty(py).into_any().unbind());
     }
     let types = resolve_python_types(py).map_err(|e| postgres_error_to_py(py, e))?;
-    let mut keys = Vec::with_capacity(result.columns.len());
-    for col in &result.columns {
-        keys.push(PyString::new(py, &col.name));
-    }
-    let mut dicts = Vec::with_capacity(result.rows.len());
-    for row in &result.rows {
-        let dict = PyDict::new(py);
-        for (key, cell) in keys.iter().zip(row.iter()) {
-            let val = project_cell(py, cell, types, JsonDecodeMode::Decode)?;
-            dict.set_item(key, val)?;
-        }
-        dicts.push(dict);
-    }
-    Ok(PyList::new(py, dicts)?.into_any().unbind())
+    let dicts = vertebra_db::py_cursor::rows_to_dicts(
+        py,
+        result.columns.iter().map(|col| col.name.as_str()),
+        &result.rows,
+        |py, _, cell| project_cell(py, cell, types, JsonDecodeMode::Decode),
+    )?;
+    Ok(dicts.into_any().unbind())
 }
 
 /// Return the first cell of the first row, `None` for an empty row, or `NotFoundError` when no row exists.
@@ -1260,11 +1254,9 @@ fn spawn_single_call_prepared<'py, P: Projection>(
     )
 }
 
-#[cfg(unix)]
 static PG_GET_RUNNING_LOOP: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 
-#[cfg(unix)]
-fn pg_get_running_loop<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+pub(crate) fn ensure_running_loop<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
     let getter = PG_GET_RUNNING_LOOP.get_or_try_init(py, || -> PyResult<Py<PyAny>> {
         Ok(py.import("asyncio")?.getattr("get_running_loop")?.unbind())
     })?;
@@ -1628,7 +1620,7 @@ pub(crate) fn spawn_pool_single_call<'py>(
 
     #[cfg(unix)]
     if call.timeout.is_none() && call.oids.is_none() {
-        let loop_obj = pg_get_running_loop(py)?;
+        let loop_obj = ensure_running_loop(py)?;
         let cached_loop_io = loop_obj
             .getattr(intern!(py, "_vertebra_pg_loop_io"))
             .ok()

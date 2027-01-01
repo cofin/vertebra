@@ -72,38 +72,12 @@ fn format_rfc3339_utc(secs: i64, nanos: u32) -> String {
 }
 
 fn format_decimal128(val: i128, scale: i8) -> String {
-    let neg = val < 0;
-    let abs = val.unsigned_abs();
-    let sign = if neg && abs != 0 { "-" } else { "" };
-    if scale <= 0 {
-        let mut s = format!("{sign}{abs}");
-        if abs != 0 && scale < 0 {
-            for _ in 0..(-i32::from(scale)) {
-                s.push('0');
-            }
-        }
-        return s;
+    if val == 0 && scale <= 0 {
+        return "0".to_string();
     }
-    let scale_u = scale as usize;
-    let digits = abs.to_string();
-    if digits.len() <= scale_u {
-        let mut s = String::with_capacity(sign.len() + 2 + scale_u);
-        s.push_str(sign);
-        s.push_str("0.");
-        for _ in 0..(scale_u - digits.len()) {
-            s.push('0');
-        }
-        s.push_str(&digits);
-        s
-    } else {
-        let split = digits.len() - scale_u;
-        let mut s = String::with_capacity(sign.len() + digits.len() + 1);
-        s.push_str(sign);
-        s.push_str(&digits[..split]);
-        s.push('.');
-        s.push_str(&digits[split..]);
-        s
-    }
+    let mut s = String::new();
+    vertebra_db::sql_text::format_decimal128_into(val, scale, false, &mut s);
+    s
 }
 
 #[inline]

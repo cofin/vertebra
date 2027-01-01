@@ -726,17 +726,17 @@ impl SharedResp3PubSubMux {
         reply.into_result().map(|val| (val, session_tracked))
     }
 
-    pub(crate) async fn execute_batch(
+    pub(crate) async fn execute_batch<S: AsRef<[Vec<u8>]> + Sync>(
         &self,
         engine: &RespEngine,
-        cmds: &[Vec<Vec<u8>>],
+        cmds: &[S],
     ) -> Result<Vec<RespValue>, RespError> {
         if cmds.is_empty() {
             return Ok(Vec::new());
         }
         let mut buf = BytesMut::new();
         for cmd in cmds {
-            encode_owned_command(&mut buf, cmd);
+            encode_owned_command(&mut buf, cmd.as_ref());
         }
         let payload = buf.freeze();
         let write_timeout = engine.config.command_timeout;
@@ -780,7 +780,11 @@ impl SharedResp3PubSubMux {
             match write_res {
                 Ok(Ok(())) => {
                     write_guard.disarm();
-                    if session_tracked && cmds.iter().any(|cmd| command_may_invalidate_cache(cmd)) {
+                    if session_tracked
+                        && cmds
+                            .iter()
+                            .any(|cmd| command_may_invalidate_cache(cmd.as_ref()))
+                    {
                         evict_guard = CacheEvictOnDrop::new(engine.tracking_cache.as_deref());
                     }
                 }

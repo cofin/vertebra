@@ -13,9 +13,9 @@ use vertebra_db::wire_encode::{WireOutputFormat, WireQuery};
 
 use crate::DUCKDB_COMPLETION_DRAINER_ATTR;
 use crate::cursor::{
-    AsyncDuckDBCursor, JsonDecodeMode, SyncDuckDBCursor, cell_to_py, names_to_py_tuple,
-    outcome_to_dicts, outcome_to_dml, outcome_to_rows, outcome_to_rows_list_names,
-    outcome_to_structs, outcome_to_value,
+    AsyncDuckDBCursor, JsonDecodeMode, SyncDuckDBCursor, cell_to_py, json_mode_cell,
+    names_to_py_tuple, outcome_to_dicts, outcome_to_dml, outcome_to_rows,
+    outcome_to_rows_list_names, outcome_to_structs, outcome_to_value,
 };
 use crate::errors::DuckDBClientError;
 use crate::inner::{CancelFlag, DuckDBInner, PointColumnMode, PointQueryResult, StatementOutcome};
@@ -101,7 +101,13 @@ fn point_outcome_to_row(
                 .iter()
                 .enumerate()
                 .map(|(idx, value)| {
-                    JsonDecodeMode::Decode.cell(py, &outcome.column_hints, idx, value)
+                    json_mode_cell(
+                        py,
+                        JsonDecodeMode::Decode,
+                        &outcome.column_hints,
+                        idx,
+                        value,
+                    )
                 })
                 .collect::<PyResult<Vec<_>>>()?;
             Some(PyTuple::new(py, cells)?)

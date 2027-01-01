@@ -9,7 +9,7 @@ use vertebra_db::py_async::{
     ReadyAwaitable, TaskAwaitable, block_on_db, ready_err, ready_ok, spawn_rust_db_task_with_attr,
 };
 use vertebra_db::py_cursor::{
-    BufferedCursorState, BufferedExecutingGuard, DEFAULT_PLAN_CACHE_CAPACITY, PlanLruCache,
+    BufferedCursorState, BufferedExecutingGuard, DEFAULT_PLAN_CACHE_CAPACITY, ShardedPlanCache,
     build_description_7tuple, lock_state, rows_to_tuples,
 };
 #[cfg(test)]
@@ -35,10 +35,10 @@ pub(crate) enum StatementKind {
     Ddl,
 }
 
-static STATEMENT_KIND_CACHE: OnceLock<Mutex<PlanLruCache<StatementKind>>> = OnceLock::new();
+static STATEMENT_KIND_CACHE: OnceLock<ShardedPlanCache<StatementKind>> = OnceLock::new();
 
-fn kind_cache() -> &'static Mutex<PlanLruCache<StatementKind>> {
-    STATEMENT_KIND_CACHE.get_or_init(|| Mutex::new(PlanLruCache::new(DEFAULT_PLAN_CACHE_CAPACITY)))
+fn kind_cache() -> &'static ShardedPlanCache<StatementKind> {
+    STATEMENT_KIND_CACHE.get_or_init(|| ShardedPlanCache::new(DEFAULT_PLAN_CACHE_CAPACITY))
 }
 
 fn skip_hint_block(bytes: &[u8], start: usize) -> usize {
@@ -505,21 +505,12 @@ fn classify_statement_uncached(sql: &str) -> StatementKind {
 
 /// Return the cached [`StatementKind`] for `sql`, computing and caching it on a miss.
 pub(crate) fn statement_kind(sql: &str) -> StatementKind {
-    {
-        let mut cache = kind_cache()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(hit) = cache.get(sql) {
-            return hit;
-        }
+    if let Some(hit) = kind_cache().get(sql) {
+        return hit;
     }
 
     let kind = classify_statement_uncached(sql);
-
-    let mut cache = kind_cache()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    cache.insert(sql.into(), kind)
+    kind_cache().insert(sql, kind)
 }
 
 pub(crate) type CursorState = BufferedCursorState;

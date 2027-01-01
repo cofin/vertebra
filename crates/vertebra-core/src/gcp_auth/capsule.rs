@@ -703,6 +703,25 @@ impl SharedGcpTokenCacheHandle {
     }
 }
 
+/// Validate a `vertebra.GcpTokenCacheCapsule` `PyCapsule` and clone a [`SharedGcpTokenCacheHandle`].
+#[cfg(feature = "pyo3")]
+pub fn extract_token_cache_capsule_py(
+    capsule: &pyo3::Bound<'_, pyo3::types::PyCapsule>,
+) -> Result<SharedGcpTokenCacheHandle, String> {
+    use pyo3::types::PyCapsuleMethods as _;
+
+    let ptr = capsule
+        .pointer_checked(Some(super::GCP_TOKEN_CACHE_CAPSULE_NAME))
+        .map_err(|_| {
+            "token_cache capsule name mismatch; expected vertebra.GcpTokenCacheCapsule".to_owned()
+        })?
+        .as_ptr()
+        .cast::<GcpTokenCacheCapsule>();
+    // SAFETY: `pointer_checked` verified the exact `GCP_TOKEN_CACHE_CAPSULE_NAME` tag on a live
+    // `PyCapsule` created for a `#[repr(C)] GcpTokenCacheCapsule`.
+    unsafe { SharedGcpTokenCacheHandle::from_capsule_ptr(ptr) }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};

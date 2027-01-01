@@ -368,6 +368,21 @@ pub enum ArrowIpcDelivery {
     },
 }
 
+/// Serialize `batches` conforming to `schema` straight into an unregistered `VTBARROW`
+/// shared-memory region one batch at a time via [`ShmArrowBatchWriter`].
+#[cfg(all(feature = "arrow-shm", feature = "arrow-ffi"))]
+pub fn write_batches_to_shm_unregistered(
+    shm_name: &str,
+    schema: &arrow_schema::SchemaRef,
+    batches: &[arrow_array::RecordBatch],
+) -> Result<(String, usize, usize, Arc<ShmRegion>), String> {
+    let mut writer = ShmArrowBatchWriter::create(shm_name, 64 * 1024, schema.as_ref())?;
+    for batch in batches {
+        writer.write(batch)?;
+    }
+    writer.finish_unregistered()
+}
+
 /// Serialize `batches` conforming to `schema` into an Arrow IPC stream and write it into an
 /// unregistered `VTBARROW` shared-memory region, or return [`ArrowIpcDelivery::Inline`] strictly
 /// when `row_count < inline_threshold`.
@@ -383,6 +398,16 @@ pub fn write_batches_to_shm_ipc(
     inline_threshold: usize,
 ) -> Result<ArrowIpcDelivery, String> {
     let row_count: usize = batches.iter().map(arrow_array::RecordBatch::num_rows).sum();
+    if row_count >= inline_threshold {
+        let (norm_name, byte_len, streamed_rows, region) =
+            write_batches_to_shm_unregistered(shm_name, schema, batches)?;
+        return Ok(ArrowIpcDelivery::Shm {
+            shm_name: norm_name,
+            byte_len,
+            row_count: streamed_rows,
+            region,
+        });
+    }
     let mut ipc_bytes = Vec::new();
     {
         let mut writer = arrow_ipc::writer::StreamWriter::try_new(&mut ipc_bytes, schema.as_ref())
@@ -396,20 +421,11 @@ pub fn write_batches_to_shm_ipc(
             .finish()
             .map_err(|e| format!("failed to finish Arrow IPC stream writer: {e}"))?;
     }
-    if row_count < inline_threshold {
-        let columns = schema.fields().iter().map(|f| f.name().clone()).collect();
-        return Ok(ArrowIpcDelivery::Inline {
-            ipc_bytes,
-            row_count,
-            columns,
-        });
-    }
-    let (norm_name, byte_len, region) = write_shm_arrow_region_unregistered(shm_name, &ipc_bytes)?;
-    Ok(ArrowIpcDelivery::Shm {
-        shm_name: norm_name,
-        byte_len,
+    let columns = schema.fields().iter().map(|f| f.name().clone()).collect();
+    Ok(ArrowIpcDelivery::Inline {
+        ipc_bytes,
         row_count,
-        region,
+        columns,
     })
 }
 
@@ -547,6 +563,19 @@ impl ShmArrowStreamWriter {
     ) -> Result<Self, String> {
         let writer = Self::create_inner(shm_name, initial_capacity, schema_ipc_frame, false)?;
         require_named_arrow_region(&writer.region)?;
+        Ok(writer)
+    }
+
+    fn create_from_stream_prefix(
+        shm_name: &str,
+        initial_capacity: usize,
+        stream_prefix: &[u8],
+        row_count: usize,
+        batch_count: usize,
+    ) -> Result<Self, String> {
+        let mut writer = Self::create_inner(shm_name, initial_capacity, stream_prefix, true)?;
+        writer.row_count = row_count;
+        writer.batch_count = batch_count;
         Ok(writer)
     }
 
@@ -767,6 +796,16 @@ impl ShmArrowBatchWriter {
         Self::create_inner(shm_name, initial_capacity, schema, false)
     }
 
+    fn from_parts(
+        ipc_writer: arrow_ipc::writer::StreamWriter<Vec<u8>>,
+        shm_writer: ShmArrowStreamWriter,
+    ) -> Self {
+        Self {
+            ipc_writer,
+            shm_writer,
+        }
+    }
+
     fn create_inner(
         shm_name: &str,
         initial_capacity: usize,
@@ -832,10 +871,11 @@ pub const MAX_INLINE_ARROW_IPC_BYTES: usize = 64 * 1024;
 enum ThresholdSink {
     Inline {
         ipc_writer: Box<arrow_ipc::writer::StreamWriter<Vec<u8>>>,
-        batches: Vec<arrow_array::RecordBatch>,
         row_count: usize,
+        batch_count: usize,
     },
     Shm(Box<ShmArrowBatchWriter>),
+    Transitioning,
 }
 
 /// Incremental `RecordBatch` writer that keeps a result inline while it holds fewer than
@@ -864,19 +904,18 @@ impl ThresholdArrowBatchWriter {
         threshold_rows: usize,
     ) -> Result<Self, String> {
         let sink = if threshold_rows == 0 {
-            ThresholdSink::Shm(Box::new(Self::open_shm_with(
+            ThresholdSink::Shm(Box::new(ShmArrowBatchWriter::create(
                 shm_name,
                 initial_capacity,
-                schema,
-                &[],
+                schema.as_ref(),
             )?))
         } else {
             let ipc_writer = arrow_ipc::writer::StreamWriter::try_new(Vec::new(), schema.as_ref())
                 .map_err(|e| format!("failed to initialize Arrow IPC stream writer: {e}"))?;
             ThresholdSink::Inline {
                 ipc_writer: Box::new(ipc_writer),
-                batches: Vec::new(),
                 row_count: 0,
+                batch_count: 0,
             }
         };
         Ok(Self {
@@ -888,47 +927,71 @@ impl ThresholdArrowBatchWriter {
         })
     }
 
-    fn open_shm_with(
-        shm_name: &str,
-        initial_capacity: usize,
-        schema: &arrow_schema::SchemaRef,
-        batches: &[arrow_array::RecordBatch],
-    ) -> Result<ShmArrowBatchWriter, String> {
-        let mut writer = ShmArrowBatchWriter::create(shm_name, initial_capacity, schema.as_ref())?;
-        for batch in batches {
-            writer.write(batch)?;
-        }
+    fn spill_inline_to_shm(&mut self) -> Result<&mut ShmArrowBatchWriter, String> {
+        let shm_writer = match &self.sink {
+            ThresholdSink::Inline {
+                ipc_writer,
+                row_count,
+                batch_count,
+            } => ShmArrowStreamWriter::create_from_stream_prefix(
+                &self.shm_name,
+                self.initial_capacity,
+                ipc_writer.get_ref(),
+                *row_count,
+                *batch_count,
+            )?,
+            ThresholdSink::Shm(_) => unreachable!("spill_inline_to_shm requires Inline state"),
+            ThresholdSink::Transitioning => {
+                return Err("ThresholdArrowBatchWriter is in an invalid state".to_string());
+            }
+        };
+        let ThresholdSink::Inline { mut ipc_writer, .. } =
+            std::mem::replace(&mut self.sink, ThresholdSink::Transitioning)
+        else {
+            unreachable!("checked Inline state above");
+        };
+        ipc_writer.get_mut().clear();
+        self.sink = ThresholdSink::Shm(Box::new(ShmArrowBatchWriter::from_parts(
+            *ipc_writer,
+            shm_writer,
+        )));
+        let ThresholdSink::Shm(writer) = &mut self.sink else {
+            unreachable!("assigned Shm state above");
+        };
         Ok(writer)
     }
 
-    /// Append `batch`, moving the result into shared memory when it reaches either limit.
+    /// Append `batch`, moving already-encoded bytes into shared memory when reaching either limit.
     pub fn write(&mut self, batch: &arrow_array::RecordBatch) -> Result<(), String> {
-        let buffered = match &mut self.sink {
+        let write_after_spill = match &mut self.sink {
             ThresholdSink::Shm(writer) => return writer.write(batch),
+            ThresholdSink::Transitioning => {
+                return Err("ThresholdArrowBatchWriter is in an invalid state".to_string());
+            }
             ThresholdSink::Inline {
                 ipc_writer,
-                batches,
                 row_count,
+                batch_count,
             } => {
-                batches.push(batch.clone());
-                *row_count += batch.num_rows();
-                if *row_count < self.threshold_rows {
+                if row_count.saturating_add(batch.num_rows()) >= self.threshold_rows {
+                    true
+                } else {
                     ipc_writer
                         .write(batch)
                         .map_err(|e| format!("failed to write Arrow IPC record batch: {e}"))?;
+                    *row_count = row_count.saturating_add(batch.num_rows());
+                    *batch_count = batch_count.saturating_add(1);
                     if ipc_writer.get_ref().len() < MAX_INLINE_ARROW_IPC_BYTES {
                         return Ok(());
                     }
+                    false
                 }
-                std::mem::take(batches)
             }
         };
-        self.sink = ThresholdSink::Shm(Box::new(Self::open_shm_with(
-            &self.shm_name,
-            self.initial_capacity,
-            &self.schema,
-            &buffered,
-        )?));
+        let writer = self.spill_inline_to_shm()?;
+        if write_after_spill {
+            writer.write(batch)?;
+        }
         Ok(())
     }
 
@@ -936,17 +999,24 @@ impl ThresholdArrowBatchWriter {
     pub fn finish(self) -> Result<ArrowIpcDelivery, String> {
         let Self {
             shm_name,
-            initial_capacity,
             schema,
             sink,
             ..
         } = self;
-        let shm_writer = match sink {
-            ThresholdSink::Shm(writer) => *writer,
+        match sink {
+            ThresholdSink::Shm(writer) => {
+                let (shm_name, byte_len, row_count, region) = writer.finish_unregistered()?;
+                Ok(ArrowIpcDelivery::Shm {
+                    shm_name,
+                    byte_len,
+                    row_count,
+                    region,
+                })
+            }
             ThresholdSink::Inline {
                 mut ipc_writer,
-                batches,
                 row_count,
+                ..
             } => {
                 ipc_writer
                     .finish()
@@ -960,16 +1030,19 @@ impl ThresholdArrowBatchWriter {
                         columns,
                     });
                 }
-                Self::open_shm_with(&shm_name, initial_capacity, &schema, &batches)?
+                let (norm_name, byte_len, region) =
+                    write_shm_arrow_region_unregistered(&shm_name, &ipc_bytes)?;
+                Ok(ArrowIpcDelivery::Shm {
+                    shm_name: norm_name,
+                    byte_len,
+                    row_count,
+                    region,
+                })
             }
-        };
-        let (shm_name, byte_len, row_count, region) = shm_writer.finish_unregistered()?;
-        Ok(ArrowIpcDelivery::Shm {
-            shm_name,
-            byte_len,
-            row_count,
-            region,
-        })
+            ThresholdSink::Transitioning => {
+                Err("ThresholdArrowBatchWriter is in an invalid state".to_string())
+            }
+        }
     }
 }
 

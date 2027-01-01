@@ -80,6 +80,18 @@ impl RespValue {
         }
     }
 
+    /// Consume the value and return owned bytes without copying string, bulk, or verbatim payloads.
+    #[must_use]
+    pub fn into_bytes(self) -> Option<Bytes> {
+        match self.into_unattributed() {
+            Self::SimpleString(b) | Self::BulkString(b) | Self::VerbatimString { data: b, .. } => {
+                Some(b)
+            }
+            Self::SimpleError(s) | Self::BulkError(s) | Self::BigNumber(s) => Some(Bytes::from(s)),
+            _ => None,
+        }
+    }
+
     /// Return UTF-8 lossy string view if value represents string-like data.
     #[must_use]
     pub fn as_str(&self) -> Option<Cow<'_, str>> {

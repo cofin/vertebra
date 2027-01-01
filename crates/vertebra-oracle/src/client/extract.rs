@@ -2,8 +2,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyByteArray, PyBytes, PyDict, PyString};
-use vertebra_db::arrow_ffi::{ArrowFfiInput, try_extract_arrow_ffi};
-use vertebra_db::py_bytes::{copy_bytes_like, copy_contiguous_buffer};
+use vertebra_db::arrow_ffi::{ArrowInputPayload, try_extract_arrow_payload};
 
 use super::{BindArgs, OutBindSpec, PipelineOpSpec};
 use crate::config::RawOracleOptions;
@@ -225,26 +224,11 @@ pub(crate) fn extract_bind_seq(
 pub(crate) fn extract_oracle_arrow_input(
     py: Python<'_>,
     source: &Bound<'_, PyAny>,
-) -> Result<ArrowFfiInput, OracleError> {
-    if let Some(ffi_input) =
-        try_extract_arrow_ffi(py, source).map_err(|e| OracleError::data_error(e.to_string()))?
+) -> Result<ArrowInputPayload, OracleError> {
+    if let Some(payload) = try_extract_arrow_payload(py, source, true)
+        .map_err(|e| OracleError::data_error(e.to_string()))?
     {
-        return Ok(ffi_input);
-    }
-    if let Some(bytes) = copy_bytes_like(source) {
-        return crate::arrow::decode_arrow_ipc_or_vtbarrow(&bytes);
-    }
-    if source.hasattr("read_bytes").unwrap_or(false) {
-        let raw: Vec<u8> = source
-            .call_method0("read_bytes")
-            .and_then(|b| b.extract::<Vec<u8>>())
-            .map_err(|e: PyErr| OracleError::data_error(e.to_string()))?;
-        return crate::arrow::decode_arrow_ipc_or_vtbarrow(&raw);
-    }
-    if let Some(bytes) =
-        copy_contiguous_buffer(source).map_err(|e| OracleError::data_error(e.to_string()))?
-    {
-        return crate::arrow::decode_arrow_ipc_or_vtbarrow(&bytes);
+        return Ok(payload);
     }
     Err(OracleError::Interface(
         "Oracle load_from_arrow source must implement __arrow_c_stream__ / __arrow_c_array__, be a PyCapsule, or provide Arrow IPC / VTBARROW bytes".to_owned(),

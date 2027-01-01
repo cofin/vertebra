@@ -10,7 +10,9 @@ use pyo3::exceptions::{PyModuleNotFoundError, PyTypeError, PyValueError};
 use pyo3::ffi;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
-use pyo3::types::{PyList, PyString, PyTuple, PyWeakrefMethods, PyWeakrefReference};
+use pyo3::types::{
+    PyBytes, PyDict, PyList, PyString, PyTuple, PyWeakrefMethods, PyWeakrefReference,
+};
 use rustc_hash::FxHashMap;
 
 use crate::py_errors::{cursor_interface_err, cursor_programming_err};
@@ -44,33 +46,170 @@ pub fn names_to_py_tuple<'py, S: AsRef<str>>(
 /// Default per-process capacity for compiled SQL/parameter plan LRU caches.
 pub const DEFAULT_PLAN_CACHE_CAPACITY: usize = 512;
 
-struct LruNode<V> {
-    key: Box<str>,
-    value: V,
-    prev: Option<usize>,
-    next: Option<usize>,
+/// JSON column decoding mode shared across buffered SQL drivers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum JsonDecodeMode {
+    /// Decode JSON text into Python objects.
+    #[default]
+    Decode,
+    /// Return raw JSON strings without decoding.
+    Raw,
 }
 
-/// Bounded SQL plan cache. The head is most recently used. Eviction reuses
-/// the tail slot so node indices remain stable until the cache is cleared.
+impl JsonDecodeMode {
+    /// Parse `'decode'` or `'raw'`, raising `ValueError` otherwise.
+    pub fn parse(mode: &str) -> PyResult<Self> {
+        match mode {
+            "decode" => Ok(Self::Decode),
+            "raw" => Ok(Self::Raw),
+            _ => Err(PyValueError::new_err(
+                "json_decode_mode must be 'decode' or 'raw'",
+            )),
+        }
+    }
+
+    /// Parse an optional mode, defaulting `None` to [`JsonDecodeMode::Decode`].
+    pub fn parse_opt(mode: Option<&str>) -> PyResult<Self> {
+        match mode {
+            None => Ok(Self::Decode),
+            Some(value) => Self::parse(value),
+        }
+    }
+}
+
+/// Reason a typed-row cursor rejects an operation based on its current state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CursorStateError {
+    Closed,
+    InvalidArraysize,
+    NegativeFetchSize,
+}
+
+/// Shared PEP 249 row-queue state for drivers that buffer Rust-typed rows instead of `PyTuple`s.
+#[derive(Debug)]
+pub struct TypedCursorRows<R> {
+    pub closed: bool,
+    pub description: Option<Py<PyTuple>>,
+    pub rows: VecDeque<R>,
+    pub rowcount: i64,
+    pub arraysize: usize,
+}
+
+impl<R> TypedCursorRows<R> {
+    /// Construct an empty, open row buffer with `arraysize = 1`.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            closed: false,
+            description: None,
+            rows: VecDeque::new(),
+            rowcount: -1,
+            arraysize: 1,
+        }
+    }
+
+    /// Return `Err(CursorStateError::Closed)` when the cursor is closed.
+    pub const fn require_open(&self) -> Result<(), CursorStateError> {
+        if self.closed {
+            Err(CursorStateError::Closed)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Replace buffered rows and `rowcount`, clearing any cached `description`.
+    pub fn install(&mut self, rows: Vec<R>, rowcount: i64) {
+        self.description = None;
+        self.rows = VecDeque::from(rows);
+        self.rowcount = rowcount;
+    }
+
+    /// Drop buffered rows and reset statement metadata.
+    pub fn clear(&mut self) {
+        self.description = None;
+        self.rows = VecDeque::new();
+        self.rowcount = -1;
+    }
+
+    /// Pop the next buffered row if the cursor is open.
+    pub fn take_one(&mut self) -> Result<Option<R>, CursorStateError> {
+        self.require_open()?;
+        Ok(self.rows.pop_front())
+    }
+
+    /// Drain up to `size` (or `arraysize` when `None`) buffered rows.
+    pub fn take_many(&mut self, size: Option<i64>) -> Result<Vec<R>, CursorStateError> {
+        self.require_open()?;
+        let wanted = match size {
+            None => self.arraysize,
+            Some(n) => usize::try_from(n).map_err(|_| CursorStateError::NegativeFetchSize)?,
+        };
+        let count = wanted.min(self.rows.len());
+        Ok(self.rows.drain(..count).collect())
+    }
+
+    /// Drain all remaining buffered rows.
+    pub fn take_all(&mut self) -> Result<Vec<R>, CursorStateError> {
+        self.require_open()?;
+        Ok(std::mem::take(&mut self.rows).into())
+    }
+
+    /// Update `arraysize`, rejecting values below `1`.
+    pub fn set_arraysize(&mut self, value: i64) -> Result<(), CursorStateError> {
+        match usize::try_from(value) {
+            Ok(size) if size >= 1 => {
+                self.arraysize = size;
+                Ok(())
+            }
+            _ => Err(CursorStateError::InvalidArraysize),
+        }
+    }
+
+    /// Mark the cursor closed and drop buffered rows.
+    pub fn close(&mut self) {
+        self.closed = true;
+        self.clear();
+    }
+}
+
+impl<R> Default for TypedCursorRows<R> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[derive(Debug)]
+struct LruNode<V> {
+    entry: Option<(Arc<str>, V)>,
+    prev: Option<usize>,
+    next: Option<usize>,
+    next_free: Option<usize>,
+}
+
+/// Bounded SQL plan cache. The head is most recently used. Eviction and removal reuse
+/// slots via a free list so node indices remain stable until the cache is cleared.
+#[derive(Debug)]
 pub struct PlanLruCache<V> {
     capacity: usize,
-    index: HashMap<Box<str>, usize>,
+    index: HashMap<Arc<str>, usize>,
     nodes: Vec<LruNode<V>>,
     head: Option<usize>,
     tail: Option<usize>,
+    free: Option<usize>,
 }
 
 impl<V: Clone> PlanLruCache<V> {
     /// Construct a bounded LRU cache holding at most `capacity` entries (clamped to `>= 1`).
     pub fn new(capacity: usize) -> Self {
         let capacity = capacity.max(1);
+        let initial = capacity.min(256);
         Self {
             capacity,
-            index: HashMap::with_capacity(capacity),
-            nodes: Vec::with_capacity(capacity),
+            index: HashMap::with_capacity(initial),
+            nodes: Vec::with_capacity(initial),
             head: None,
             tail: None,
+            free: None,
         }
     }
 
@@ -86,6 +225,8 @@ impl<V: Clone> PlanLruCache<V> {
         } else {
             self.tail = prev;
         }
+        self.nodes[idx].prev = None;
+        self.nodes[idx].next = None;
     }
 
     fn push_front(&mut self, idx: usize) {
@@ -99,50 +240,92 @@ impl<V: Clone> PlanLruCache<V> {
         self.head = Some(idx);
     }
 
-    /// Look up `key`, promoting it to most-recently-used on hit.
-    pub fn get(&mut self, key: &str) -> Option<V> {
+    /// Look up `key`, promoting it to most-recently-used on hit and returning a shared reference.
+    pub fn get_ref(&mut self, key: &str) -> Option<&V> {
         let &idx = self.index.get(key)?;
         if self.head != Some(idx) {
             self.detach(idx);
             self.push_front(idx);
         }
-        Some(self.nodes[idx].value.clone())
+        self.nodes[idx].entry.as_ref().map(|(_, v)| v)
+    }
+
+    /// Look up `key`, promoting it to most-recently-used on hit.
+    pub fn get(&mut self, key: &str) -> Option<V> {
+        self.get_ref(key).cloned()
+    }
+
+    /// Return the cached plan on a hit or insert `value`, returning `(stored, evicted)`.
+    pub fn insert_with_evicted(&mut self, key: impl Into<Arc<str>>, value: V) -> (V, Option<V>) {
+        let key: Arc<str> = key.into();
+        if let Some(existing) = self.get(key.as_ref()) {
+            return (existing, None);
+        }
+        let mut evicted = None;
+        let idx = if let Some(free_idx) = self.free {
+            self.free = self.nodes[free_idx].next_free;
+            self.nodes[free_idx].next_free = None;
+            free_idx
+        } else if self.index.len() == self.capacity {
+            let tail = self.tail.expect("a full cache has a tail");
+            self.detach(tail);
+            if let Some((old_key, old_val)) = self.nodes[tail].entry.take() {
+                self.index.remove(old_key.as_ref());
+                evicted = Some(old_val);
+            }
+            tail
+        } else {
+            self.nodes.push(LruNode {
+                entry: None,
+                prev: None,
+                next: None,
+                next_free: None,
+            });
+            self.nodes.len() - 1
+        };
+        self.nodes[idx].entry = Some((Arc::clone(&key), value.clone()));
+        self.index.insert(key, idx);
+        self.push_front(idx);
+        (value, evicted)
     }
 
     /// Return the cached plan on a hit or insert `value`, evicting the oldest plan if full.
     pub fn insert(&mut self, key: Box<str>, value: V) -> V {
-        if let Some(existing) = self.get(&key) {
-            return existing;
+        self.insert_with_evicted(key, value).0
+    }
+
+    /// Remove `key` from the cache in O(1), returning its value if present.
+    pub fn remove(&mut self, key: &str) -> Option<V> {
+        let idx = self.index.remove(key)?;
+        self.detach(idx);
+        let removed = self.nodes[idx].entry.take().map(|(_, v)| v);
+        self.nodes[idx].next_free = self.free;
+        self.free = Some(idx);
+        removed
+    }
+
+    /// Remove and return all cached values from least-recently-used to most-recently-used.
+    pub fn drain_values(&mut self) -> Vec<V> {
+        let mut out = Vec::with_capacity(self.index.len());
+        let mut cursor = self.tail;
+        while let Some(idx) = cursor {
+            cursor = self.nodes[idx].prev;
+            if let Some((_, val)) = self.nodes[idx].entry.take() {
+                out.push(val);
+            }
         }
-        let node = LruNode {
-            key: key.clone(),
-            value: value.clone(),
-            prev: None,
-            next: None,
-        };
-        let idx = if self.nodes.len() == self.capacity {
-            let tail = self.tail.expect("a full cache has a tail");
-            self.detach(tail);
-            self.index.remove(&self.nodes[tail].key);
-            self.nodes[tail] = node;
-            tail
-        } else {
-            self.nodes.push(node);
-            self.nodes.len() - 1
-        };
-        self.index.insert(key, idx);
-        self.push_front(idx);
-        value
+        self.clear();
+        out
     }
 
     /// Return the current number of cached entries.
     pub fn len(&self) -> usize {
-        self.nodes.len()
+        self.index.len()
     }
 
     /// Return `true` when the cache holds no entries.
     pub fn is_empty(&self) -> bool {
-        self.nodes.is_empty()
+        self.index.is_empty()
     }
 
     /// Remove all cached entries.
@@ -151,6 +334,75 @@ impl<V: Clone> PlanLruCache<V> {
         self.nodes.clear();
         self.head = None;
         self.tail = None;
+        self.free = None;
+    }
+}
+
+const PLAN_CACHE_SHARDS: usize = 16;
+
+/// 16-shard mutex-guarded [`PlanLruCache`] reducing contention under free-threaded Python.
+pub struct ShardedPlanCache<V> {
+    shards: [Mutex<PlanLruCache<V>>; PLAN_CACHE_SHARDS],
+}
+
+impl<V: Clone> ShardedPlanCache<V> {
+    /// Construct a sharded cache with approximately `total_capacity` entries split across 16 shards.
+    #[must_use]
+    pub fn new(total_capacity: usize) -> Self {
+        let per_shard = (total_capacity / PLAN_CACHE_SHARDS).max(1);
+        Self {
+            shards: std::array::from_fn(|_| Mutex::new(PlanLruCache::new(per_shard))),
+        }
+    }
+
+    #[inline]
+    fn shard_for(&self, key: &str) -> &Mutex<PlanLruCache<V>> {
+        let hash = vertebra_core::util::fnv1a_64(key.as_bytes()) as usize;
+        &self.shards[hash & (PLAN_CACHE_SHARDS - 1)]
+    }
+
+    /// Look up `key` inside its shard.
+    pub fn get(&self, key: &str) -> Option<V> {
+        lock_state(self.shard_for(key)).get(key)
+    }
+
+    /// Insert `value` for `key` inside its shard, returning the stored entry.
+    pub fn insert(&self, key: impl Into<Arc<str>>, value: V) -> V {
+        let key: Arc<str> = key.into();
+        lock_state(self.shard_for(key.as_ref()))
+            .insert_with_evicted(key, value)
+            .0
+    }
+
+    /// Return the cached value for `key`, invoking `build` without holding any shard lock on miss.
+    pub fn get_or_try_insert<E>(
+        &self,
+        key: &str,
+        build: impl FnOnce() -> Result<V, E>,
+    ) -> Result<V, E> {
+        let shard = self.shard_for(key);
+        if let Some(hit) = lock_state(shard).get(key) {
+            return Ok(hit);
+        }
+        let built = build()?;
+        Ok(lock_state(shard).insert_with_evicted(key, built).0)
+    }
+
+    /// Return the total entry count across all shards.
+    pub fn len(&self) -> usize {
+        self.shards.iter().map(|s| lock_state(s).len()).sum()
+    }
+
+    /// Return `true` when every shard is empty.
+    pub fn is_empty(&self) -> bool {
+        self.shards.iter().all(|s| lock_state(s).is_empty())
+    }
+
+    /// Clear every shard.
+    pub fn clear(&self) {
+        for shard in &self.shards {
+            lock_state(shard).clear();
+        }
     }
 }
 
@@ -442,16 +694,56 @@ where
     let iter = rows.into_iter();
     let (lower, _) = iter.size_hint();
     let mut out = Vec::with_capacity(lower);
+    let mut cells: Vec<Py<PyAny>> = Vec::new();
     for row in iter {
         let row_iter = row.into_iter();
         let (cell_lower, _) = row_iter.size_hint();
-        let mut cells = Vec::with_capacity(cell_lower);
+        cells.clear();
+        if cells.capacity() < cell_lower {
+            cells.reserve(cell_lower - cells.capacity());
+        }
         for cell in row_iter {
             cells.push(convert_cell(py, cell)?);
         }
-        out.push(PyTuple::new(py, cells)?.unbind());
+        out.push(PyTuple::new(py, cells.drain(..))?.unbind());
     }
     Ok(out)
+}
+
+/// Convert rows of cells into a Python `list[dict[str, Any]]`, reusing key `PyString`s across rows.
+pub fn rows_to_dicts<'py, Cols, Col, Rows, Row, F>(
+    py: Python<'py>,
+    columns: Cols,
+    rows: Rows,
+    mut convert_cell: F,
+) -> PyResult<Bound<'py, PyList>>
+where
+    Cols: IntoIterator<Item = Col>,
+    Col: AsRef<str>,
+    Rows: IntoIterator<Item = Row>,
+    Row: IntoIterator,
+    F: FnMut(Python<'py>, usize, Row::Item) -> PyResult<Py<PyAny>>,
+{
+    let col_iter = columns.into_iter();
+    let (col_lower, _) = col_iter.size_hint();
+    let mut keys = Vec::with_capacity(col_lower);
+    for col in col_iter {
+        keys.push(PyString::new(py, col.as_ref()));
+    }
+    if keys.is_empty() {
+        return Ok(PyList::empty(py));
+    }
+    let row_iter = rows.into_iter();
+    let (row_lower, _) = row_iter.size_hint();
+    let mut dicts = Vec::with_capacity(row_lower);
+    for row in row_iter {
+        let dict = PyDict::new(py);
+        for (idx, (key, cell)) in keys.iter().zip(row).enumerate() {
+            dict.set_item(key, convert_cell(py, idx, cell)?)?;
+        }
+        dicts.push(dict);
+    }
+    PyList::new(py, dicts)
 }
 
 /// Encode a structured bind parameter using the framework serializer when installed.
@@ -471,12 +763,36 @@ pub fn encode_json_param(obj: &Bound<'_, PyAny>) -> PyResult<String> {
     encoder.bind(py).call1((obj,))?.extract()
 }
 
+/// Encode a structured bind parameter into UTF-8 JSON bytes using the framework serializer when installed.
+pub fn encode_json_bytes_param(obj: &Bound<'_, PyAny>) -> PyResult<Vec<u8>> {
+    static ENCODER: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+    let py = obj.py();
+    let encoder = ENCODER.get_or_try_init(py, || -> PyResult<_> {
+        let function = match py.import("vertebra.utils.serializers") {
+            Ok(module) => module.getattr("encode_json_bytes")?,
+            Err(err) if err.is_instance_of::<PyModuleNotFoundError>(py) => {
+                py.import("json")?.getattr("dumps")?
+            }
+            Err(err) => return Err(err),
+        };
+        Ok(function.unbind())
+    })?;
+    let encoded = encoder.bind(py).call1((obj,))?;
+    if let Ok(raw) = encoded.cast::<PyBytes>() {
+        return Ok(raw.as_bytes().to_vec());
+    }
+    Ok(encoded.extract::<String>()?.into_bytes())
+}
+
 /// Build a pre-allocated Python `list[str]` of column names for opt-in `list_names=True` paths.
-pub fn names_to_py_list<'py, S: AsRef<str>>(
-    py: Python<'py>,
-    columns: &[S],
-) -> PyResult<Bound<'py, PyList>> {
-    let len = isize::try_from(columns.len())
+pub fn names_to_py_list<'py, I, S>(py: Python<'py>, columns: I) -> PyResult<Bound<'py, PyList>>
+where
+    I: IntoIterator<Item = S>,
+    I::IntoIter: ExactSizeIterator,
+    S: AsRef<str>,
+{
+    let iter = columns.into_iter();
+    let len = isize::try_from(iter.len())
         .map_err(|_| PyValueError::new_err("column count exceeds Python list capacity"))?;
     // SAFETY: `PyList_New(len)` allocates a fresh `list` of `len` NULL slots when `len >= 0`.
     let list_ptr = unsafe { ffi::PyList_New(len) };
@@ -485,7 +801,7 @@ pub fn names_to_py_list<'py, S: AsRef<str>>(
     }
     // SAFETY: `list_ptr` is a newly allocated owned `PyList` reference.
     let list = unsafe { Bound::from_owned_ptr(py, list_ptr).cast_into_unchecked::<PyList>() };
-    for (idx, col) in columns.iter().enumerate() {
+    for (idx, col) in iter.enumerate() {
         let item = PyString::new(py, col.as_ref()).into_ptr();
         // SAFETY: `idx < columns.len()` and `PyList_SET_ITEM` steals the owned `PyString` reference.
         unsafe {

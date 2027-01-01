@@ -9,8 +9,8 @@ use arrow_schema::{DataType, Field, Schema, TimeUnit};
 use lz4_flex::frame::FrameDecoder;
 use vertebra_core::shm::ShmRegion;
 use vertebra_db::arrow_shm::{
-    ArrowIpcDelivery, IpcDataFrameKind, ShmArrowStreamWriter, parse_ipc_stream_frames,
-    write_batches_to_shm_ipc,
+    IpcDataFrameKind, ShmArrowStreamWriter, parse_ipc_stream_frames,
+    write_batches_to_shm_unregistered,
 };
 use vertebra_db::py_broker::next_shm_name;
 
@@ -324,19 +324,8 @@ impl DatabricksArrowShmStream {
         }
 
         let schema = Arc::new(arrow_schema_from_columns(&self.fallback_columns)?);
-        match write_batches_to_shm_ipc(&self.shm_name, &schema, &[], 0)
-            .map_err(DatabricksError::Shm)?
-        {
-            ArrowIpcDelivery::Shm {
-                shm_name,
-                byte_len,
-                row_count,
-                region,
-            } => Ok((shm_name, byte_len, row_count, region)),
-            ArrowIpcDelivery::Inline { .. } => {
-                unreachable!("inline_threshold == 0 always delivers Shm")
-            }
-        }
+        write_batches_to_shm_unregistered(&self.shm_name, &schema, &[])
+            .map_err(DatabricksError::Shm)
     }
 }
 

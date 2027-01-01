@@ -23,9 +23,7 @@ use pyo3::prelude::*;
 use pyo3::pybacked::PyBackedBytes;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyBytes, PyCapsule, PyDict, PyType};
-use vertebra_core::gcp_auth::{
-    GCP_TOKEN_CACHE_CAPSULE_NAME, GcpTokenCacheCapsule, SharedGcpTokenCacheHandle,
-};
+use vertebra_core::gcp_auth::SharedGcpTokenCacheHandle;
 pub use vertebra_core::py_async::TaskAwaitable;
 use vertebra_core::py_async::{ready_err, ready_ok, spawn_rust_task_with_attr};
 
@@ -335,18 +333,7 @@ fn extract_token_cache_capsule(
     let capsule = capsule_any.cast::<PyCapsule>().map_err(|_| {
         PyValueError::new_err("token_cache_capsule must be a valid GcpTokenCache PyCapsule")
     })?;
-    let ptr = capsule
-        .pointer_checked(Some(GCP_TOKEN_CACHE_CAPSULE_NAME))
-        .map_err(|_| {
-            PyValueError::new_err(
-                "token_cache_capsule name mismatch; expected vertebra.GcpTokenCacheCapsule",
-            )
-        })?
-        .as_ptr()
-        .cast::<GcpTokenCacheCapsule>();
-    // SAFETY: `pointer_checked` verified the exact `GCP_TOKEN_CACHE_CAPSULE_NAME` tag on a live `PyCapsule`
-    // created by `PyCapsule::new_with_value(..., GcpTokenCacheCapsule, GCP_TOKEN_CACHE_CAPSULE_NAME)`.
-    unsafe { SharedGcpTokenCacheHandle::from_capsule_ptr(ptr) }.map_err(PyValueError::new_err)
+    vertebra_core::gcp_auth::extract_token_cache_capsule_py(capsule).map_err(PyValueError::new_err)
 }
 
 async fn pull_next_from_stream(
@@ -1077,7 +1064,15 @@ impl PySyncObjectStore {
         if let Some(result) = self.engine.try_get_memory_sync(path) {
             return result.map(|data| StorageBuffer { data }).map_err(to_py_err);
         }
-        run_sync(py, self.engine.get(path)).map(|data| StorageBuffer { data })
+        let data = py
+            .detach(|| {
+                if let Some(result) = self.engine.try_get_local_sync(path) {
+                    return result;
+                }
+                block_on_storage(self.engine.get(path))
+            })
+            .map_err(to_py_err)?;
+        Ok(StorageBuffer { data })
     }
 
     #[pyo3(signature = (path, *, chunk_size=None, expected_sha256=None))]

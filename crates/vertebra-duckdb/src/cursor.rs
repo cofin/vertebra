@@ -7,7 +7,6 @@
 //! [`AsyncDuckDBCursor`] shares the same buffered state, returns awaitables from
 //! its six methods, and rejects a statement call while another is in flight.
 
-use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -15,14 +14,15 @@ use duckdb::types::Value as DuckValue;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
-use pyo3::types::{PyBytes, PyDict, PyList, PyString, PyTuple};
+use pyo3::types::{PyBytes, PyDict, PyList, PyTuple};
 use vertebra_db::py_async::{
     ReadyAwaitable, TaskAwaitable, ready_ok, spawn_blocking_completion_with_cancel,
 };
-pub(crate) use vertebra_db::py_cursor::names_to_py_tuple;
 use vertebra_db::py_cursor::{
-    build_description_7tuple, lock_state, names_to_py_list, rows_to_structs_or_raw,
+    CursorStateError, TypedCursorRows, build_description_7tuple, lock_state, names_to_py_list,
+    rows_to_dicts, rows_to_structs_or_raw,
 };
+pub(crate) use vertebra_db::py_cursor::{JsonDecodeMode, names_to_py_tuple};
 use vertebra_db::py_errors::{cursor_interface_err, cursor_programming_err};
 use vertebra_db::wire_encode::validate_json;
 
@@ -34,46 +34,26 @@ use crate::values::{
     extract_bound_params, extract_parameter_sets,
 };
 
-/// Reason a cursor rejects a call because of its own state.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum CursorStateError {
-    Closed,
-    InvalidArraysize,
-    NegativeFetchSize,
-}
-
 type SharedColumnHints = Option<Arc<[ColumnHint]>>;
 
 /// Buffered result and PEP 249 attributes of one cursor.
 pub(crate) struct CursorState {
-    closed: bool,
+    inner: TypedCursorRows<Vec<DuckValue>>,
     columns: Option<Vec<String>>,
     column_hints: SharedColumnHints,
-    description: Option<Py<PyTuple>>,
-    rows: VecDeque<Vec<DuckValue>>,
-    rowcount: i64,
-    arraysize: usize,
 }
 
 impl CursorState {
     pub(crate) const fn new() -> Self {
         Self {
-            closed: false,
+            inner: TypedCursorRows::new(),
             columns: None,
             column_hints: None,
-            description: None,
-            rows: VecDeque::new(),
-            rowcount: -1,
-            arraysize: 1,
         }
     }
 
     pub(crate) const fn require_open(&self) -> Result<(), CursorStateError> {
-        if self.closed {
-            Err(CursorStateError::Closed)
-        } else {
-            Ok(())
-        }
+        self.inner.require_open()
     }
 
     /// Replace the buffered result with `outcome` and drop the cached description.
@@ -84,67 +64,44 @@ impl CursorState {
         } else {
             Some(Arc::from(outcome.column_hints))
         };
-        self.description = None;
-        self.rows = VecDeque::from(outcome.rows);
-        self.rowcount = outcome.rowcount;
+        self.inner.install(outcome.rows, outcome.rowcount);
     }
 
     /// Drop the buffered result and reset the statement attributes.
     pub(crate) fn clear_result(&mut self) {
         self.columns = None;
         self.column_hints = None;
-        self.description = None;
-        self.rows = VecDeque::new();
-        self.rowcount = -1;
+        self.inner.clear();
     }
 
     pub(crate) fn take_one(
         &mut self,
     ) -> Result<(Option<Vec<DuckValue>>, SharedColumnHints), CursorStateError> {
-        self.require_open()?;
-        Ok((self.rows.pop_front(), self.column_hints.clone()))
+        Ok((self.inner.take_one()?, self.column_hints.clone()))
     }
 
     pub(crate) fn take_many(
         &mut self,
         size: Option<i64>,
     ) -> Result<(Vec<Vec<DuckValue>>, SharedColumnHints), CursorStateError> {
-        self.require_open()?;
-        let wanted = match size {
-            None => self.arraysize,
-            Some(n) => usize::try_from(n).map_err(|_| CursorStateError::NegativeFetchSize)?,
-        };
-        let count = wanted.min(self.rows.len());
-        Ok((
-            self.rows.drain(..count).collect(),
-            self.column_hints.clone(),
-        ))
+        Ok((self.inner.take_many(size)?, self.column_hints.clone()))
     }
 
     pub(crate) fn take_all(
         &mut self,
     ) -> Result<(Vec<Vec<DuckValue>>, SharedColumnHints), CursorStateError> {
-        self.require_open()?;
-        Ok((
-            std::mem::take(&mut self.rows).into(),
-            self.column_hints.clone(),
-        ))
+        Ok((self.inner.take_all()?, self.column_hints.clone()))
     }
 
     fn set_arraysize(&mut self, value: i64) -> Result<(), CursorStateError> {
-        match usize::try_from(value) {
-            Ok(size) if size >= 1 => {
-                self.arraysize = size;
-                Ok(())
-            }
-            _ => Err(CursorStateError::InvalidArraysize),
-        }
+        self.inner.set_arraysize(value)
     }
 
     /// Close the cursor; a second call changes nothing.
     pub(crate) fn close(&mut self) {
-        self.closed = true;
-        self.clear_result();
+        self.inner.close();
+        self.columns = None;
+        self.column_hints = None;
     }
 }
 
@@ -232,58 +189,42 @@ pub(crate) fn rows_to_py_list<'py>(
     PyList::new(py, tuples)
 }
 
-#[derive(Clone, Copy)]
-pub(crate) enum JsonDecodeMode {
-    Decode,
-    Raw,
+pub(crate) fn json_mode_cell(
+    py: Python<'_>,
+    mode: JsonDecodeMode,
+    column_hints: &[ColumnHint],
+    idx: usize,
+    value: &DuckValue,
+) -> PyResult<Py<PyAny>> {
+    let types = duck_py_types(py)?;
+    json_mode_cell_with_types(py, mode, column_hints, idx, value, types)
 }
 
-impl JsonDecodeMode {
-    pub(crate) fn parse(mode: &str) -> PyResult<Self> {
-        match mode {
-            "decode" => Ok(Self::Decode),
-            "raw" => Ok(Self::Raw),
-            _ => Err(PyValueError::new_err(
-                "json_decode_mode must be 'decode' or 'raw'",
-            )),
-        }
+fn json_mode_cell_with_types(
+    py: Python<'_>,
+    mode: JsonDecodeMode,
+    column_hints: &[ColumnHint],
+    idx: usize,
+    value: &DuckValue,
+    types: &DuckPyTypes,
+) -> PyResult<Py<PyAny>> {
+    static RAW: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+    static DECODE: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+    if let DuckValue::Text(text) = value
+        && column_hints.get(idx) == Some(&ColumnHint::Json)
+    {
+        let convert = match mode {
+            JsonDecodeMode::Decode => {
+                DECODE.import(py, "vertebra.utils.serializers", "decode_json")?
+            }
+            JsonDecodeMode::Raw => {
+                validate_json(text.as_bytes()).map_err(PyValueError::new_err)?;
+                RAW.import(py, "msgspec", "Raw")?
+            }
+        };
+        return Ok(convert.call1((text.as_bytes(),))?.unbind());
     }
-
-    pub(crate) fn cell(
-        self,
-        py: Python<'_>,
-        column_hints: &[ColumnHint],
-        idx: usize,
-        value: &DuckValue,
-    ) -> PyResult<Py<PyAny>> {
-        let types = duck_py_types(py)?;
-        self.cell_with_types(py, column_hints, idx, value, types)
-    }
-
-    fn cell_with_types(
-        self,
-        py: Python<'_>,
-        column_hints: &[ColumnHint],
-        idx: usize,
-        value: &DuckValue,
-        types: &DuckPyTypes,
-    ) -> PyResult<Py<PyAny>> {
-        static RAW: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
-        static DECODE: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
-        if let DuckValue::Text(text) = value
-            && column_hints.get(idx) == Some(&ColumnHint::Json)
-        {
-            let convert = match self {
-                Self::Decode => DECODE.import(py, "vertebra.utils.serializers", "decode_json")?,
-                Self::Raw => {
-                    validate_json(text.as_bytes()).map_err(PyValueError::new_err)?;
-                    RAW.import(py, "msgspec", "Raw")?
-                }
-            };
-            return Ok(convert.call1((text.as_bytes(),))?.unbind());
-        }
-        cell_to_py_with_types(py, column_hints, idx, value, types)
-    }
+    cell_to_py_with_types(py, column_hints, idx, value, types)
 }
 
 pub(crate) fn outcome_to_structs<'py>(
@@ -300,7 +241,9 @@ pub(crate) fn outcome_to_structs<'py>(
         &outcome.rows,
         schema_type,
         return_raw_on_mismatch,
-        |py, idx, value| mode.cell_with_types(py, &outcome.column_hints, idx, value, types),
+        |py, idx, value| {
+            json_mode_cell_with_types(py, mode, &outcome.column_hints, idx, value, types)
+        },
     )
 }
 
@@ -319,7 +262,14 @@ fn outcome_rows_to_py_list<'py>(
     let mut cells = Vec::with_capacity(column_count);
     for row in rows {
         for (idx, value) in row.iter().enumerate() {
-            cells.push(mode.cell_with_types(py, column_hints, idx, value, types)?);
+            cells.push(json_mode_cell_with_types(
+                py,
+                mode,
+                column_hints,
+                idx,
+                value,
+                types,
+            )?);
         }
         out.append(PyTuple::new(py, cells.drain(..))?)?;
     }
@@ -365,22 +315,9 @@ pub(crate) fn outcome_to_dicts<'py>(
         return Ok(PyList::empty(py));
     }
     let types = duck_py_types(py)?;
-    let keys: Vec<Bound<'py, PyString>> = columns
-        .iter()
-        .map(|name| PyString::intern(py, name.as_str()))
-        .collect();
-    let mut dicts = Vec::with_capacity(outcome.rows.len());
-    for row in &outcome.rows {
-        let dict = PyDict::new(py);
-        for (idx, (key, value)) in keys.iter().zip(row.iter()).enumerate() {
-            dict.set_item(
-                key,
-                cell_to_py_with_types(py, &outcome.column_hints, idx, value, types)?,
-            )?;
-        }
-        dicts.push(dict);
-    }
-    PyList::new(py, dicts)
+    rows_to_dicts(py, &columns, &outcome.rows, |py, idx, value| {
+        cell_to_py_with_types(py, &outcome.column_hints, idx, value, types)
+    })
 }
 
 pub(crate) fn outcome_to_value(py: Python<'_>, outcome: StatementOutcome) -> PyResult<Py<PyAny>> {
@@ -472,10 +409,10 @@ impl SyncDuckDBCursor {
                 run(inner, &cancel_flag)
             };
             let mut state = state_lock.lock().unwrap_or_else(PoisonError::into_inner);
-            let stale_description = state.description.take();
+            let stale_description = state.inner.description.take();
             let raised = match result {
                 Ok(outcome) => {
-                    if state.closed {
+                    if state.inner.closed {
                         state.clear_result();
                     } else {
                         state.install(outcome);
@@ -502,7 +439,7 @@ macro_rules! impl_duckdb_cursor_methods {
             pub fn description(&self, py: Python<'_>) -> PyResult<Option<Py<PyTuple>>> {
                 let columns = {
                     let state = self.state();
-                    if let Some(cached) = &state.description {
+                    if let Some(cached) = &state.inner.description {
                         return Ok(Some(cached.clone_ref(py)));
                     }
                     match &state.columns {
@@ -512,18 +449,18 @@ macro_rules! impl_duckdb_cursor_methods {
                 };
                 let built = description_tuple(py, &columns)?;
                 let mut state = self.state();
-                if let Some(cached) = &state.description {
+                if let Some(cached) = &state.inner.description {
                     return Ok(Some(cached.clone_ref(py)));
                 }
                 if state.columns.as_deref() == Some(columns.as_slice()) {
-                    state.description = Some(built.clone_ref(py));
+                    state.inner.description = Some(built.clone_ref(py));
                 }
                 Ok(Some(built))
             }
 
             #[getter]
             pub fn rowcount(&self) -> i64 {
-                self.state().rowcount
+                self.state().inner.rowcount
             }
 
             #[getter]
@@ -533,7 +470,7 @@ macro_rules! impl_duckdb_cursor_methods {
 
             #[getter]
             pub fn arraysize(&self) -> usize {
-                self.state().arraysize
+                self.state().inner.arraysize
             }
 
             #[setter]
@@ -755,7 +692,7 @@ impl AsyncDuckDBCursor {
             },
             move |_py, (outcome, guard): (StatementOutcome, Arc<ExecutingGuard>)| {
                 guard.settle_with(|state| {
-                    if state.closed {
+                    if state.inner.closed {
                         state.clear_result();
                     } else {
                         state.install(outcome);

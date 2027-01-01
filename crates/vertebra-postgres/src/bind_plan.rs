@@ -2,13 +2,14 @@
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{
     PyByteArray, PyBytes, PyDict, PyList, PyMemoryView, PySequence, PyString, PyTuple, PyType,
 };
+use vertebra_db::py_cursor::ShardedPlanCache;
 
 use crate::errors::{PostgresError, postgres_error_to_py};
 
@@ -424,148 +425,21 @@ pub fn scan(sql: &str) -> Result<BindPlan, PostgresError> {
     })
 }
 
-struct CacheSlot {
-    entry: Option<(Box<str>, Arc<BindPlan>)>,
-    prev: Option<usize>,
-    next: Option<usize>,
-    next_free: Option<usize>,
-}
+static BIND_PLAN_CACHE: OnceLock<ShardedPlanCache<Arc<BindPlan>>> = OnceLock::new();
 
-struct BindPlanCache {
-    capacity: usize,
-    slots: Vec<CacheSlot>,
-    index: HashMap<Box<str>, usize>,
-    head: Option<usize>,
-    tail: Option<usize>,
-    free: Option<usize>,
-}
-
-impl BindPlanCache {
-    fn new(capacity: usize) -> Self {
-        Self {
-            capacity,
-            slots: Vec::new(),
-            index: HashMap::new(),
-            head: None,
-            tail: None,
-            free: None,
-        }
-    }
-
-    #[cfg(test)]
-    fn len(&self) -> usize {
-        self.index.len()
-    }
-
-    fn unlink(&mut self, idx: usize) {
-        let prev = self.slots[idx].prev;
-        let next = self.slots[idx].next;
-        match prev {
-            Some(p) => self.slots[p].next = next,
-            None => self.head = next,
-        }
-        match next {
-            Some(n) => self.slots[n].prev = prev,
-            None => self.tail = prev,
-        }
-        self.slots[idx].prev = None;
-        self.slots[idx].next = None;
-    }
-
-    fn push_front(&mut self, idx: usize) {
-        let old_head = self.head;
-        self.slots[idx].prev = None;
-        self.slots[idx].next = old_head;
-        match old_head {
-            Some(h) => self.slots[h].prev = Some(idx),
-            None => self.tail = Some(idx),
-        }
-        self.head = Some(idx);
-    }
-
-    fn move_to_front(&mut self, idx: usize) {
-        if self.head == Some(idx) {
-            return;
-        }
-        self.unlink(idx);
-        self.push_front(idx);
-    }
-
-    fn get(&mut self, sql: &str) -> Option<Arc<BindPlan>> {
-        let &idx = self.index.get(sql)?;
-        self.move_to_front(idx);
-        self.slots[idx]
-            .entry
-            .as_ref()
-            .map(|(_, plan)| Arc::clone(plan))
-    }
-
-    fn insert(&mut self, sql: &str, plan: Arc<BindPlan>) -> Arc<BindPlan> {
-        if self.capacity == 0 {
-            return plan;
-        }
-        if let Some(&idx) = self.index.get(sql) {
-            self.move_to_front(idx);
-            if let Some((_, existing)) = self.slots[idx].entry.as_ref() {
-                return Arc::clone(existing);
-            }
-        }
-        if self.index.len() >= self.capacity
-            && let Some(evict_idx) = self.tail
-        {
-            self.unlink(evict_idx);
-            if let Some((old_key, _)) = self.slots[evict_idx].entry.take() {
-                self.index.remove(&old_key);
-            }
-            self.slots[evict_idx].next_free = self.free;
-            self.free = Some(evict_idx);
-        }
-        let slot_idx = if let Some(free_idx) = self.free {
-            self.free = self.slots[free_idx].next_free;
-            self.slots[free_idx].next_free = None;
-            free_idx
-        } else {
-            let idx = self.slots.len();
-            self.slots.push(CacheSlot {
-                entry: None,
-                prev: None,
-                next: None,
-                next_free: None,
-            });
-            idx
-        };
-        let key: Box<str> = sql.into();
-        self.slots[slot_idx].entry = Some((key.clone(), Arc::clone(&plan)));
-        self.index.insert(key, slot_idx);
-        self.push_front(slot_idx);
-        plan
-    }
-}
-
-static BIND_PLAN_CACHE: OnceLock<Mutex<BindPlanCache>> = OnceLock::new();
-
-fn global_cache() -> &'static Mutex<BindPlanCache> {
-    BIND_PLAN_CACHE.get_or_init(|| Mutex::new(BindPlanCache::new(BIND_PLAN_CACHE_CAPACITY)))
+fn global_cache() -> &'static ShardedPlanCache<Arc<BindPlan>> {
+    BIND_PLAN_CACHE.get_or_init(|| ShardedPlanCache::new(BIND_PLAN_CACHE_CAPACITY))
 }
 
 /// Return a cached [`BindPlan`] for `sql`, scanning and inserting on a cache miss.
 ///
 /// Scan errors are returned to the caller and never stored in the cache.
 pub fn plan_for(sql: &str) -> Result<Arc<BindPlan>, PostgresError> {
-    {
-        let mut cache = global_cache()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(plan) = cache.get(sql) {
-            return Ok(plan);
-        }
-    }
+    global_cache().get_or_try_insert(sql, || scan(sql).map(Arc::new))
+}
 
-    let plan = Arc::new(scan(sql)?);
-    let mut cache = global_cache()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    Ok(cache.insert(sql, plan))
+pub(crate) fn abc_mapping_type<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyType>> {
+    Ok(resolve_py_types(py)?.abc_mapping.bind(py).clone())
 }
 
 struct BindPlanPyTypes {
@@ -995,10 +869,7 @@ mod tests {
 
         let bad_sql = "SELECT 'bind_plan_bad_unique', %s, $1";
         assert!(plan_for(bad_sql).is_err());
-        let cache = global_cache()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        assert!(!cache.index.contains_key(bad_sql));
+        assert!(global_cache().get(bad_sql).is_none());
     }
 
     #[test]
@@ -1008,10 +879,8 @@ mod tests {
             let plan = plan_for(&sql).unwrap();
             assert_eq!(plan.param_count, 1);
         }
-        let cache = global_cache()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        assert_eq!(cache.len(), BIND_PLAN_CACHE_CAPACITY);
+        let len = global_cache().len();
+        assert!(len > 0 && len <= BIND_PLAN_CACHE_CAPACITY);
     }
 
     #[test]

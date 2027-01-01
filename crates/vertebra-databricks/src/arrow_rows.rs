@@ -24,7 +24,7 @@ use chrono::{DateTime, Duration as ChronoDuration, NaiveDate, NaiveDateTime};
 use serde_json::{Map as JsonMap, Number as JsonNumber, Value as JsonValue};
 use vertebra_core::shm::ShmRegion;
 use vertebra_db::arrow_ffi::{decode_arrow_ipc, unpack_dictionary_batch};
-use vertebra_db::arrow_shm::ShmArrowStreamWriter;
+use vertebra_db::arrow_shm::{ShmArrowStreamWriter, write_shm_arrow_region_unregistered};
 
 use crate::arrow_ipc::{
     DEFAULT_SHM_INITIAL_CAPACITY, arrow_schema_from_columns, encode_empty_schema_ipc,
@@ -459,41 +459,15 @@ pub fn write_inline_result_to_shm(
         .into_inner()
         .map_err(|err| DatabricksError::Codec(format!("failed to extract Arrow IPC: {err}")))?;
 
-    let mut shm_writer = ShmArrowStreamWriter::create(&shm_name, DEFAULT_SHM_INITIAL_CAPACITY, &[])
-        .map_err(DatabricksError::Shm)?;
-    shm_writer
-        .append_raw_stream_chunk(&ipc_bytes, rows.len())
-        .map_err(DatabricksError::Shm)?;
-    let total_rows = shm_writer.row_count();
-    let (final_name, byte_len, region) = shm_writer
-        .finish_unregistered()
-        .map_err(DatabricksError::Shm)?;
-    Ok((final_name, byte_len, total_rows, region))
+    let (final_name, byte_len, region) =
+        write_shm_arrow_region_unregistered(&shm_name, &ipc_bytes).map_err(DatabricksError::Shm)?;
+    Ok((final_name, byte_len, rows.len(), region))
 }
 
 fn format_decimal128(value: i128, scale: i8) -> String {
-    if scale == 0 {
-        return value.to_string();
-    }
-    if scale < 0 {
-        let zeros = "0".repeat((-scale) as usize);
-        return format!("{value}{zeros}");
-    }
-    let scale_usize = scale as usize;
-    let negative = value < 0;
-    let digits = value.unsigned_abs().to_string();
-    let formatted = if digits.len() <= scale_usize {
-        let pad = "0".repeat(scale_usize - digits.len());
-        format!("0.{pad}{digits}")
-    } else {
-        let split = digits.len() - scale_usize;
-        format!("{}.{}", &digits[..split], &digits[split..])
-    };
-    if negative {
-        format!("-{formatted}")
-    } else {
-        formatted
-    }
+    let mut s = String::new();
+    vertebra_db::sql_text::format_decimal128_into(value, scale, false, &mut s);
+    s
 }
 
 fn format_date32(days: i32) -> String {

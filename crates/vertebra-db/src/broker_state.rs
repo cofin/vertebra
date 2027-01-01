@@ -156,20 +156,16 @@ pub fn split_ipc_into_pages(
     ipc_bytes: &[u8],
     chunk_rows: usize,
 ) -> Result<(Vec<String>, VecDeque<BrokerArrowPage>), String> {
-    use std::io::Cursor;
-
-    use arrow_ipc::reader::StreamReader;
     use arrow_ipc::writer::StreamWriter;
 
     let chunk_rows = chunk_rows.max(1);
-    let reader = StreamReader::try_new(Cursor::new(ipc_bytes), None)
-        .map_err(|e| format!("failed to read Arrow IPC stream for paging: {e}"))?;
-    let schema = reader.schema();
+    let (schema, batches, _) =
+        crate::arrow_ffi::decode_arrow_ipc_stream_guarded(ipc_bytes, None)
+            .map_err(|e| format!("failed to read Arrow IPC stream for paging: {e}"))?;
     let columns: Vec<String> = schema.fields().iter().map(|f| f.name().clone()).collect();
     let mut pages = VecDeque::new();
     let mut est_page_cap = 0usize;
-    for batch_res in reader {
-        let batch = batch_res.map_err(|e| format!("failed to decode Arrow IPC batch: {e}"))?;
+    for batch in batches {
         let total = batch.num_rows();
         if total == 0 {
             continue;
@@ -2492,5 +2488,15 @@ mod tests {
         }
         assert_eq!(engine.active_cursor_count(), 0);
         assert_eq!(engine.active_shm_count(), 0);
+    }
+
+    #[cfg(feature = "arrow-ffi")]
+    #[test]
+    fn split_ipc_into_pages_rejects_out_of_range_metadata() {
+        let mut bad = Vec::new();
+        bad.extend_from_slice(&0xFFFF_FFFF_u32.to_le_bytes());
+        bad.extend_from_slice(&0x7FFF_FF00_u32.to_le_bytes());
+        bad.extend_from_slice(&[0u8; 8]);
+        assert!(split_ipc_into_pages(&bad, 4).is_err());
     }
 }

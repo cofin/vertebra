@@ -18,7 +18,7 @@ use arrow_schema::{DataType, Field, Schema, TimeUnit};
 use chrono::Datelike;
 use vertebra_core::shm::ShmRegion;
 use vertebra_db::arrow_shm::{
-    ArrowIpcDelivery, ThresholdArrowBatchWriter, write_batches_to_shm_ipc,
+    ArrowIpcDelivery, ThresholdArrowBatchWriter, write_batches_to_shm_unregistered,
 };
 use vertebra_db::py_broker::next_shm_name;
 
@@ -563,17 +563,9 @@ pub async fn next_shm_batch<S: Db2RowStream>(
     };
     let shm_name = next_shm_name(DB2_SHM_PREFIX, '-');
 
-    match write_batches_to_shm_ipc(&shm_name, schema, batches, 0).map_err(Db2Error::internal)? {
-        ArrowIpcDelivery::Shm {
-            shm_name,
-            byte_len,
-            row_count,
-            region,
-        } => Ok(Some((shm_name, byte_len, row_count, region))),
-        ArrowIpcDelivery::Inline { .. } => {
-            unreachable!("inline_threshold == 0 always delivers Shm")
-        }
-    }
+    write_batches_to_shm_unregistered(&shm_name, schema, batches)
+        .map(Some)
+        .map_err(Db2Error::internal)
 }
 
 #[cfg(test)]

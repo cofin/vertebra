@@ -40,10 +40,6 @@ pub fn encode_request_frame_with_params(
 
 /// Encode a 23-byte-prefixed DBRPC v2 request frame with optional positional `u64` parameters and `chunk_rows`.
 #[must_use]
-#[allow(
-    clippy::too_many_arguments,
-    reason = "mirrors DBRPC v2 positional wire fields"
-)]
 pub fn encode_request_frame_with_chunk_rows(
     op: DbRpcOp,
     request_id: u64,
@@ -85,10 +81,6 @@ pub fn encode_request_frame_with_chunk_rows(
 
 /// Encode a 23-byte-prefixed DBRPC v2 request frame with named `u64` parameters (`params = nil`).
 #[must_use]
-#[allow(
-    clippy::too_many_arguments,
-    reason = "mirrors DBRPC v2 positional wire fields"
-)]
 pub fn encode_request_frame_with_named_params(
     op: DbRpcOp,
     request_id: u64,

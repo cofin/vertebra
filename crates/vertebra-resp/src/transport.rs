@@ -394,22 +394,22 @@ impl RespConnection {
     }
 
     /// Execute a pipeline batch in one network write and read `cmds.len()` replies.
-    pub async fn execute_batch(
+    pub async fn execute_batch<S: AsRef<[Vec<u8>]> + Sync>(
         &mut self,
-        cmds: &[Vec<Vec<u8>>],
+        cmds: &[S],
     ) -> Result<Vec<RespValue>, RespError> {
         if cmds.is_empty() {
             return Ok(Vec::new());
         }
         self.write_buf.clear();
         for cmd in cmds {
-            encode_owned_command(&mut self.write_buf, cmd);
+            encode_owned_command(&mut self.write_buf, cmd.as_ref());
         }
         self.flush_write_buf("RESP batch write").await?;
 
         let mut replies = Vec::with_capacity(cmds.len());
         for cmd in cmds {
-            let read_timeout = self.effective_read_timeout(cmd);
+            let read_timeout = self.effective_read_timeout(cmd.as_ref());
             replies.push(self.read_reply_with_timeout(read_timeout).await?);
         }
         Ok(replies)

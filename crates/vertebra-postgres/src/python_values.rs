@@ -31,25 +31,7 @@ pub(crate) const PY_TS_MIN_PG_MICROS: i64 = -63_113_904_000_000_000;
 pub(crate) const PY_TS_MAX_PG_MICROS: i64 = 252_455_616_000_000_000;
 pub(crate) const MICROS_PER_DAY: i64 = 86_400_000_000;
 
-/// Materialize PostgreSQL JSON as Python values or preserve its wire spelling.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum JsonDecodeMode {
-    #[default]
-    Decode,
-    Raw,
-}
-
-impl JsonDecodeMode {
-    pub fn parse(mode: Option<&str>) -> PyResult<Self> {
-        match mode {
-            Some("decode") | None => Ok(Self::Decode),
-            Some("raw") => Ok(Self::Raw),
-            Some(_) => Err(pyo3::exceptions::PyValueError::new_err(
-                "json_decode_mode must be 'decode' or 'raw'",
-            )),
-        }
-    }
-}
+pub use vertebra_db::py_cursor::JsonDecodeMode;
 
 pub(crate) struct CachedPythonTypes {
     postgres_column: Py<PyType>,

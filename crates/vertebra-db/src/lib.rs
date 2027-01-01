@@ -64,15 +64,15 @@ pub fn install_rustls_provider() {
 
 #[cfg(all(feature = "arrow-ffi", feature = "arrow-shm"))]
 pub use arrow_ffi::decode_arrow_ipc_or_vtbarrow;
-#[cfg(all(feature = "arrow-ffi", feature = "pyo3"))]
-pub use arrow_ffi::try_extract_arrow_ffi;
 #[cfg(feature = "arrow-ffi")]
 pub use arrow_ffi::{
     ARROW_ARRAY_CAPSULE_NAME, ARROW_ARRAY_STREAM_CAPSULE_NAME, ARROW_SCHEMA_CAPSULE_NAME,
-    ArrowFfiInput, decode_arrow_ipc, decode_arrow_ipc_stream_guarded, project_record_batch,
-    record_batch_logical_memory_size, resolve_column_indices, scan_arrow_ipc_stream,
-    unpack_dictionary_batch, validate_arrow_ipc_file,
+    ArrowFfiInput, ArrowInputPayload, decode_arrow_ipc, decode_arrow_ipc_stream_guarded,
+    project_record_batch, record_batch_logical_memory_size, resolve_column_indices,
+    scan_arrow_ipc_stream, unpack_dictionary_batch, validate_arrow_ipc_file,
 };
+#[cfg(all(feature = "arrow-ffi", feature = "pyo3"))]
+pub use arrow_ffi::{try_extract_arrow_ffi, try_extract_arrow_payload};
 #[cfg(feature = "arrow-shm")]
 pub use arrow_shm::{
     ACTIVE_ARROW_SHM_REGIONS, ARROW_IPC_EOS_MARKER, ArrowIpcDelivery, SHM_ARROW_MAGIC,
@@ -84,7 +84,7 @@ pub use arrow_shm::{
 pub use arrow_shm::{
     IpcDataFrameKind, MAX_INLINE_ARROW_IPC_BYTES, ParsedIpcDataFrame, ParsedIpcStream,
     ShmArrowBatchWriter, ThresholdArrowBatchWriter, parse_ipc_stream_frames,
-    write_batches_to_shm_ipc,
+    write_batches_to_shm_ipc, write_batches_to_shm_unregistered,
 };
 #[cfg(all(feature = "broker", feature = "pyo3"))]
 pub use broker_capsule::new_broker_engine_pycapsule;

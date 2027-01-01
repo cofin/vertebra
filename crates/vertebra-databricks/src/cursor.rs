@@ -9,7 +9,8 @@ use pyo3::types::{PyBytes, PyDict, PyList, PyString, PyTuple};
 use vertebra_db::py_async::run_sync_with_completion_queue;
 use vertebra_db::py_cursor::{
     BufferedCursorState, BufferedExecutingGuard, CursorResultState, build_description_7tuple,
-    impl_sync_buffered_cursor_methods, lock_state, rows_to_tuples as shared_rows_to_tuples,
+    impl_sync_buffered_cursor_methods, lock_state, rows_to_dicts as shared_rows_to_dicts,
+    rows_to_tuples as shared_rows_to_tuples,
 };
 use vertebra_db::py_errors::cursor_interface_err;
 
@@ -45,29 +46,34 @@ pub(crate) fn rows_to_tuples(
 }
 
 /// Convert decoded query rows into Python dictionaries preserving result column order.
-pub(crate) fn rows_to_dicts(
-    py: Python<'_>,
+pub(crate) fn rows_to_dicts<'py>(
+    py: Python<'py>,
     result: &DatabricksQueryResult,
-) -> PyResult<Vec<Py<PyDict>>> {
-    let mut out = Vec::with_capacity(result.rows.len());
-    for row in &result.rows {
-        let dict = PyDict::new(py);
-        for (idx, cell) in row.iter().enumerate() {
-            let value = cell_to_py(py, cell)?;
-            if let Some(col_name) = result
+) -> PyResult<Bound<'py, PyList>> {
+    let max_row_len = result.rows.iter().map(Vec::len).max().unwrap_or(0);
+    let width = result
+        .columns
+        .len()
+        .max(result.schema.len())
+        .max(max_row_len);
+    let col_names: Vec<std::borrow::Cow<'_, str>> = (0..width)
+        .map(|idx| {
+            result
                 .columns
                 .get(idx)
-                .map(String::as_str)
-                .or_else(|| result.schema.get(idx).map(|c| c.name.as_str()))
-            {
-                dict.set_item(col_name, value)?;
-            } else {
-                dict.set_item(format!("col_{idx}"), value)?;
-            }
-        }
-        out.push(dict.unbind());
-    }
-    Ok(out)
+                .map(|s| std::borrow::Cow::Borrowed(s.as_str()))
+                .or_else(|| {
+                    result
+                        .schema
+                        .get(idx)
+                        .map(|c| std::borrow::Cow::Borrowed(c.name.as_str()))
+                })
+                .unwrap_or_else(|| std::borrow::Cow::Owned(format!("col_{idx}")))
+        })
+        .collect();
+    shared_rows_to_dicts(py, &col_names, &result.rows, |py, _, cell| {
+        cell_to_py(py, cell)
+    })
 }
 
 /// Build the PEP 249 7-item `description` tuple `(name, type_name, None, None, None, None, nullable)`.
@@ -732,6 +738,8 @@ mod tests {
 
     #[test]
     fn cell_to_py_converts_all_variants_and_rows_to_dicts_preserves_order() {
+        use pyo3::types::PyDict;
+
         Python::initialize();
         Python::attach(|py| {
             assert!(
@@ -796,8 +804,11 @@ mod tests {
             };
             let dicts = rows_to_dicts(py, &res).expect("rows_to_dicts");
             assert_eq!(dicts.len(), 1);
-            let keys: Vec<String> = dicts[0]
-                .bind(py)
+            let keys: Vec<String> = dicts
+                .get_item(0)
+                .expect("first dict")
+                .cast::<PyDict>()
+                .expect("PyDict")
                 .keys()
                 .iter()
                 .map(|k| k.extract::<String>().unwrap())

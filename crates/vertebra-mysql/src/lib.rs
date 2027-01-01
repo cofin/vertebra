@@ -2,6 +2,7 @@
 
 pub mod arrow_ipc;
 pub mod client;
+#[cfg(any(test, feature = "test-server"))]
 pub mod codecs;
 pub mod config;
 mod cursor;
@@ -42,11 +43,12 @@ pub use config::{MySQLConnectConfig, MySQLSslMode};
 pub use errors::{MySQLError, MySQLErrorKind, classify_mysql_error, map_mysql_error};
 #[cfg(feature = "test-server")]
 pub use loopback::MySQLWireTestServer;
+#[cfg(any(test, feature = "test-server"))]
 pub use protocol::{
-    HandshakeV10, PlaceholderPlan, compute_caching_sha2_scramble_bytes,
-    compute_mysql_native_scramble_bytes, decode_mysql_packet, encode_mysql_packet,
-    encrypt_caching_sha2_rsa, normalize_mysql_placeholders, split_sql_statements,
+    HandshakeV10, compute_caching_sha2_scramble_bytes, compute_mysql_native_scramble_bytes,
+    decode_mysql_packet, encode_mysql_packet, encrypt_caching_sha2_rsa,
 };
+pub use protocol::{PlaceholderPlan, normalize_mysql_placeholders, split_sql_statements};
 
 fn scalar_to_mysql_value(scalar: &DbRpcScalar) -> Value {
     match scalar {

@@ -52,32 +52,8 @@ pub fn decode_shm_arrow_input(shm_name: &str) -> Result<ArrowFfiInput, MssqlErro
 }
 
 fn format_decimal128_string(val: i128, scale: i8) -> String {
-    use std::fmt::Write as _;
-
-    if scale <= 0 {
-        let mut s = String::with_capacity(40);
-        let _ = write!(s, "{val}");
-        if scale < 0 {
-            for _ in 0..scale.unsigned_abs() {
-                s.push('0');
-            }
-        }
-        return s;
-    }
-    let scale_u = scale as u32;
-    let factor = 10_u128.pow(scale_u);
-    let abs = val.unsigned_abs();
-    let int_part = abs / factor;
-    let frac_part = abs % factor;
-    let mut s = String::with_capacity(42);
-    if val < 0 {
-        s.push('-');
-    }
-    let _ = write!(
-        s,
-        "{int_part}.{frac_part:0width$}",
-        width = scale_u as usize
-    );
+    let mut s = String::new();
+    vertebra_db::sql_text::format_decimal128_into(val, scale, false, &mut s);
     s
 }
 

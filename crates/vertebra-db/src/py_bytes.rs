@@ -64,6 +64,63 @@ pub fn copy_bytes_like_limited(
     Ok(None)
 }
 
+/// Error returned by [`copy_contiguous_buffer_limited`].
+#[derive(Debug)]
+pub enum BufferCopyError {
+    /// Source byte length exceeded the caller-supplied maximum before allocation.
+    TooLarge(usize),
+    /// Source exposed a Python buffer that is not C-contiguous.
+    NotContiguous,
+    /// Underlying Python exception raised while inspecting or copying the buffer.
+    Py(PyErr),
+}
+
+/// Copy a `bytes`, `bytearray`, or C-contiguous Python `u8` buffer into an owned `Vec<u8>` when
+/// its byte length does not exceed `max_len`, validating length before allocating.
+///
+/// Returns `Ok(None)` when `source` does not expose a compatible buffer.
+pub fn copy_contiguous_buffer_limited(
+    source: &Bound<'_, PyAny>,
+    max_len: usize,
+) -> Result<Option<Vec<u8>>, BufferCopyError> {
+    if let Ok(b) = source.cast::<PyBytes>() {
+        let slice = b.as_bytes();
+        if slice.len() > max_len {
+            return Err(BufferCopyError::TooLarge(slice.len()));
+        }
+        return Ok(Some(slice.to_vec()));
+    }
+    if let Ok(ba) = source.cast::<PyByteArray>() {
+        let res = pyo3::sync::critical_section::with_critical_section(ba.as_any(), || {
+            // SAFETY: `with_critical_section` locks `PyByteArray` on free-threaded Python and we
+            // hold the GIL on standard builds while reading and copying the buffer synchronously.
+            let slice = unsafe { ba.as_bytes() };
+            if slice.len() > max_len {
+                Err(slice.len())
+            } else {
+                Ok(slice.to_vec())
+            }
+        });
+        return match res {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(len) => Err(BufferCopyError::TooLarge(len)),
+        };
+    }
+    let Ok(buf) = PyBuffer::<u8>::get(source) else {
+        return Ok(None);
+    };
+    if !buf.is_c_contiguous() {
+        return Err(BufferCopyError::NotContiguous);
+    }
+    let len = buf.len_bytes();
+    if len > max_len {
+        return Err(BufferCopyError::TooLarge(len));
+    }
+    vertebra_core::py_buffer::copy_pybuffer_to_vec(source.py(), source, &buf)
+        .map(Some)
+        .map_err(BufferCopyError::Py)
+}
+
 /// Copy a C-contiguous Python `u8` buffer (such as `memoryview`) into an owned `Vec<u8>`.
 ///
 /// Returns `Ok(None)` when `source` does not expose a compatible `u8` buffer, and returns

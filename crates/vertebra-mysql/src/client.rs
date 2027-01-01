@@ -1,5 +1,5 @@
 //! Synchronous (`SyncMySQLClient`) and asynchronous (`AsyncMySQLClient`) PyO3 clients for MySQL 8.4/9
-//! and MariaDB built on `mysql_async` (`rustls` + `ring`) and `vertebra_db::py_async`.
+//! and MariaDB built on `mysql_async` (`rustls` + `aws-lc-rs`) and `vertebra_db::py_async`.
 
 use std::collections::VecDeque;
 use std::fmt::Write as _;
@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use mysql_async::prelude::*;
 use mysql_async::{Conn, IsolationLevel, Opts, Params, Pool, Row, Statement, TxOpts, Value};
-use pyo3::buffer::PyBuffer;
+use pyo3::exceptions::PyModuleNotFoundError;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{
@@ -17,7 +17,7 @@ use pyo3::types::{
     PyTimeAccess, PyTzInfoAccess,
 };
 use tokio::sync::Mutex as AsyncMutex;
-use vertebra_db::arrow_ffi::{ArrowFfiInput, try_extract_arrow_ffi};
+use vertebra_db::arrow_ffi::{ArrowFfiInput, ArrowInputPayload, try_extract_arrow_payload};
 use vertebra_db::lease_guard::LeaseGuard;
 use vertebra_db::py_async::{
     TaskAwaitable, WireResult, block_on_db, construct_py_arrow_cursor, construct_py_arrow_delivery,
@@ -29,8 +29,8 @@ use vertebra_db::wire_encode::{
 };
 
 use crate::arrow_ipc::{
-    MysqlBatchReader, ShmArrowBatchHandle, decode_arrow_ipc_to_ffi_input,
-    encode_result_set_to_arrow, encode_result_set_to_shm_batches, resolve_mysql_column_positions,
+    MysqlBatchReader, ShmArrowBatchHandle, encode_result_set_to_arrow,
+    encode_result_set_to_shm_batches, resolve_mysql_column_positions,
 };
 use crate::config::MySQLConnectConfig;
 use crate::cursor::{AsyncMySQLCursor, SyncMySQLCursor};
@@ -68,7 +68,6 @@ pub(crate) struct MysqlPyTypes {
     timedelta: Py<PyAny>,
     timezone_utc: Py<PyAny>,
     decode_json: Option<Py<PyAny>>,
-    encode_json: Option<Py<PyAny>>,
 }
 
 static MYSQL_PY_TYPES: PyOnceLock<MysqlPyTypes> = PyOnceLock::new();
@@ -82,12 +81,10 @@ pub(crate) fn mysql_py_types(py: Python<'_>) -> PyResult<&'static MysqlPyTypes> 
         let time = dt_mod.getattr("time")?.unbind();
         let timedelta = dt_mod.getattr("timedelta")?.unbind();
         let timezone_utc = dt_mod.getattr("timezone")?.getattr("utc")?.unbind();
-        let (decode_json, encode_json) = match py.import("vertebra.utils.serializers") {
-            Ok(mod_ser) => (
-                mod_ser.getattr("decode_json").ok().map(Bound::unbind),
-                mod_ser.getattr("encode_json").ok().map(Bound::unbind),
-            ),
-            Err(_) => (None, None),
+        let decode_json = match py.import("vertebra.utils.serializers") {
+            Ok(mod_ser) => mod_ser.getattr("decode_json").ok().map(Bound::unbind),
+            Err(err) if err.is_instance_of::<PyModuleNotFoundError>(py) => None,
+            Err(err) => return Err(err),
         };
         Ok(MysqlPyTypes {
             decimal: dec_cls,
@@ -97,7 +94,6 @@ pub(crate) fn mysql_py_types(py: Python<'_>) -> PyResult<&'static MysqlPyTypes> 
             timedelta,
             timezone_utc,
             decode_json,
-            encode_json,
         })
     })
 }
@@ -105,22 +101,22 @@ pub(crate) fn mysql_py_types(py: Python<'_>) -> PyResult<&'static MysqlPyTypes> 
 impl DecodedCell {
     pub fn into_py_any(self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let types = mysql_py_types(py)?;
-        self.into_py_any_with_types(py, types)
+        self.to_py_any_with_types(py, types)
     }
 
-    pub(crate) fn into_py_any_with_types(
-        self,
+    pub(crate) fn to_py_any_with_types(
+        &self,
         py: Python<'_>,
         types: &MysqlPyTypes,
     ) -> PyResult<Py<PyAny>> {
         match self {
             Self::Null => Ok(py.None()),
-            Self::Bool(b) => Ok(PyBool::new(py, b).to_owned().into_any().unbind()),
-            Self::Int(i) => Ok(i.into_pyobject(py)?.into_any().unbind()),
-            Self::UInt(u) => Ok(u.into_pyobject(py)?.into_any().unbind()),
-            Self::Float(f) => Ok(PyFloat::new(py, f).into_any().unbind()),
-            Self::Text(s) => Ok(PyString::new(py, &s).into_any().unbind()),
-            Self::Bytes(b) => Ok(PyBytes::new(py, &b).into_any().unbind()),
+            Self::Bool(b) => Ok(PyBool::new(py, *b).to_owned().into_any().unbind()),
+            Self::Int(i) => Ok((*i).into_pyobject(py)?.into_any().unbind()),
+            Self::UInt(u) => Ok((*u).into_pyobject(py)?.into_any().unbind()),
+            Self::Float(f) => Ok(PyFloat::new(py, *f).into_any().unbind()),
+            Self::Text(s) => Ok(PyString::new(py, s).into_any().unbind()),
+            Self::Bytes(b) => Ok(PyBytes::new(py, b).into_any().unbind()),
             Self::Decimal(s) => Ok(types.decimal.bind(py).call1((s.as_str(),))?.unbind()),
             Self::Json(s) => {
                 if let Some(ref decoder) = types.decode_json
@@ -128,31 +124,31 @@ impl DecodedCell {
                 {
                     return Ok(val.unbind());
                 }
-                Ok(PyString::new(py, &s).into_any().unbind())
+                Ok(PyString::new(py, s).into_any().unbind())
             }
-            Self::Date(y, m, d) => Ok(types.date.bind(py).call1((y, m, d))?.unbind()),
+            Self::Date(y, m, d) => Ok(types.date.bind(py).call1((*y, *m, *d))?.unbind()),
             Self::DateTime(y, m, d, hh, mm, ss, us) => Ok(types
                 .datetime
                 .bind(py)
-                .call1((y, m, d, hh, mm, ss, us, types.timezone_utc.bind(py)))?
+                .call1((*y, *m, *d, *hh, *mm, *ss, *us, types.timezone_utc.bind(py)))?
                 .unbind()),
             Self::Time(is_neg, days, hours, minutes, seconds, micros) => {
-                if is_neg || days > 0 || hours >= 24 {
-                    let total_secs = (days as i64) * 86_400
-                        + (hours as i64) * 3_600
-                        + (minutes as i64) * 60
-                        + (seconds as i64);
-                    let signed_us = if is_neg {
-                        -(total_secs * 1_000_000 + (micros as i64))
+                if *is_neg || *days > 0 || *hours >= 24 {
+                    let total_secs = (*days as i64) * 86_400
+                        + (*hours as i64) * 3_600
+                        + (*minutes as i64) * 60
+                        + (*seconds as i64);
+                    let signed_us = if *is_neg {
+                        -(total_secs * 1_000_000 + (*micros as i64))
                     } else {
-                        total_secs * 1_000_000 + (micros as i64)
+                        total_secs * 1_000_000 + (*micros as i64)
                     };
                     Ok(types.timedelta.bind(py).call1((0, 0, signed_us))?.unbind())
                 } else {
                     Ok(types
                         .time
                         .bind(py)
-                        .call1((hours, minutes, seconds, micros))?
+                        .call1((*hours, *minutes, *seconds, *micros))?
                         .unbind())
                 }
             }
@@ -172,20 +168,13 @@ pub struct DecodedResultSet {
 impl DecodedResultSet {
     pub fn rows_to_py_dicts(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let types = mysql_py_types(py)?;
-        let keys: Vec<Bound<'_, PyString>> = self
-            .columns
-            .iter()
-            .map(|(col_name, _)| PyString::new(py, col_name.as_str()))
-            .collect();
-        let mut dicts = Vec::with_capacity(self.rows.len());
-        for row in &self.rows {
-            let dict = PyDict::new(py);
-            for (key, cell) in keys.iter().zip(row.iter()) {
-                dict.set_item(key, cell.clone().into_py_any_with_types(py, types)?)?;
-            }
-            dicts.push(dict);
-        }
-        Ok(PyList::new(py, dicts)?.into_any().unbind())
+        let dicts = vertebra_db::py_cursor::rows_to_dicts(
+            py,
+            self.columns.iter().map(|(col_name, _)| col_name.as_str()),
+            &self.rows,
+            |py, _, cell| cell.to_py_any_with_types(py, types),
+        )?;
+        Ok(dicts.into_any().unbind())
     }
 }
 
@@ -451,18 +440,9 @@ pub fn py_param_to_mysql_value(val: &Bound<'_, PyAny>) -> Result<Value, MySQLErr
         return Ok(Value::Time(is_neg, days, hours, minutes, seconds, micros));
     }
     if val.is_instance_of::<PyDict>() || val.is_instance_of::<PyList>() {
-        let py = val.py();
-        if let Ok(types) = mysql_py_types(py)
-            && let Some(ref encoder) = types.encode_json
-            && let Ok(encoded) = encoder.bind(py).call1((val,))
-        {
-            if let Ok(b) = encoded.extract::<Vec<u8>>() {
-                return Ok(Value::Bytes(b));
-            }
-            if let Ok(s) = encoded.extract::<String>() {
-                return Ok(Value::Bytes(s.into_bytes()));
-            }
-        }
+        let encoded = vertebra_db::py_cursor::encode_json_param(val)
+            .map_err(|e| MySQLError::data(format!("Failed to encode JSON parameter: {e}")))?;
+        return Ok(Value::Bytes(encoded.into_bytes()));
     }
     let text = val
         .str()
@@ -1410,8 +1390,8 @@ impl MySQLClientCore {
 }
 
 enum MysqlBulkInput {
-    Arrow {
-        input: ArrowFfiInput,
+    ArrowPayload {
+        payload: ArrowInputPayload,
         columns: Option<Vec<String>>,
     },
     Rows {
@@ -1439,47 +1419,46 @@ fn extract_mysql_bulk_input(
     source: &Bound<'_, PyAny>,
     columns: Option<Vec<String>>,
 ) -> Result<MysqlBulkInput, MySQLError> {
-    if let Some(ffi_input) =
-        try_extract_arrow_ffi(py, source).map_err(|e| MySQLError::protocol(e.to_string()))?
+    if let Some(payload) = try_extract_arrow_payload(py, source, false)
+        .map_err(|e| MySQLError::protocol(e.to_string()))?
     {
-        return Ok(MysqlBulkInput::Arrow {
-            input: ffi_input,
-            columns,
-        });
+        return Ok(MysqlBulkInput::ArrowPayload { payload, columns });
     }
-    if let Some(bytes) = vertebra_db::py_bytes::copy_bytes_like(source) {
-        let input = decode_arrow_ipc_to_ffi_input(&bytes)?;
-        return Ok(MysqlBulkInput::Arrow { input, columns });
+    let extract_buffer_view =
+        |obj: &Bound<'_, PyAny>| -> Result<Option<ArrowInputPayload>, MySQLError> {
+            let Some(view_fn) = obj.getattr_opt("buffer_view").ok().flatten() else {
+                return Ok(None);
+            };
+            let Ok(view) = view_fn.call0() else {
+                return Ok(None);
+            };
+            if let Some(raw_bytes) = vertebra_db::py_bytes::copy_bytes_like(&view) {
+                return Ok(Some(ArrowInputPayload::Ipc(raw_bytes)));
+            }
+            Ok(vertebra_db::py_bytes::copy_contiguous_buffer(&view)
+                .map_err(|e| MySQLError::protocol(e.to_string()))?
+                .map(ArrowInputPayload::Ipc))
+        };
+    if let Some(payload) = extract_buffer_view(source)? {
+        return Ok(MysqlBulkInput::ArrowPayload { payload, columns });
     }
-    if let Ok(buf) = PyBuffer::<u8>::get(source) {
-        let bytes = vertebra_core::py_buffer::copy_pybuffer_to_vec(py, source, &buf)
-            .map_err(|e| MySQLError::protocol(e.to_string()))?;
-        let input = decode_arrow_ipc_to_ffi_input(&bytes)?;
-        return Ok(MysqlBulkInput::Arrow { input, columns });
-    }
-    if let Ok(view_fn) = source.getattr("buffer_view")
-        && let Ok(view) = view_fn.call0()
-        && let Ok(raw_bytes) = view.extract::<Vec<u8>>()
-    {
-        let input = decode_arrow_ipc_to_ffi_input(&raw_bytes)?;
-        return Ok(MysqlBulkInput::Arrow { input, columns });
-    }
-    if let Ok(inner_shm) = source.getattr("_shm_cursor")
+    if let Some(inner_shm) = source.getattr_opt("_shm_cursor").ok().flatten()
         && !inner_shm.is_none()
-        && let Ok(view_fn) = inner_shm.getattr("buffer_view")
-        && let Ok(view) = view_fn.call0()
-        && let Ok(raw_bytes) = view.extract::<Vec<u8>>()
+        && let Some(payload) = extract_buffer_view(&inner_shm)?
     {
-        let input = decode_arrow_ipc_to_ffi_input(&raw_bytes)?;
-        return Ok(MysqlBulkInput::Arrow { input, columns });
+        return Ok(MysqlBulkInput::ArrowPayload { payload, columns });
     }
 
-    let items: Vec<Bound<'_, PyAny>> = if let Ok(to_pylist) = source.getattr("to_pylist")
-        && let Ok(list_obj) = to_pylist.call0()
+    let items: Vec<Bound<'_, PyAny>> = if let Some(to_pylist) = source
+        .getattr_opt("to_pylist")
+        .map_err(|e| MySQLError::programming(e.to_string()))?
     {
-        list_obj
-            .extract::<Vec<Bound<'_, PyAny>>>()
-            .unwrap_or_default()
+        let list_obj = to_pylist
+            .call0()
+            .map_err(|e| MySQLError::programming(format!("to_pylist() failed: {e}")))?;
+        list_obj.extract::<Vec<Bound<'_, PyAny>>>().map_err(|e| {
+            MySQLError::programming(format!("to_pylist() must return a sequence: {e}"))
+        })?
     } else if let Ok(seq) = source.extract::<Vec<Bound<'_, PyAny>>>() {
         seq
     } else {
@@ -2177,7 +2156,8 @@ impl_mysql_client_pymethods!(
             let inserted = py.detach(|| {
                 block_on_db(async move {
                     match payload {
-                        MysqlBulkInput::Arrow { input, columns } => {
+                        MysqlBulkInput::ArrowPayload { payload, columns } => {
+                            let input = payload.into_ffi().map_err(MySQLError::protocol)?;
                             core.load_arrow_streaming(table, input, columns, batch_size)
                                 .await
                         }
@@ -2515,7 +2495,8 @@ impl_mysql_client_pymethods!(
                 py,
                 async move {
                     match payload {
-                        MysqlBulkInput::Arrow { input, columns } => {
+                        MysqlBulkInput::ArrowPayload { payload, columns } => {
+                            let input = payload.into_ffi().map_err(MySQLError::protocol)?;
                             core.load_arrow_streaming(table, input, columns, batch_size)
                                 .await
                         }
@@ -2897,5 +2878,59 @@ mod wire_encode_tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn extract_mysql_bulk_input_rejects_non_contiguous_and_bad_to_pylist() {
+        use crate::errors::MySQLErrorKind;
+
+        Python::initialize();
+        Python::attach(|py| {
+            let locals = pyo3::types::PyDict::new(py);
+            let code = c"strided = memoryview(b'abcdef')[::2]
+class BadView:
+    def buffer_view(self):
+        return strided
+class RaisingPylist:
+    def to_pylist(self):
+        raise RuntimeError('boom')
+class NonSeqPylist:
+    def to_pylist(self):
+        return 42
+bad_view = BadView()
+raising = RaisingPylist()
+non_seq = NonSeqPylist()
+";
+            py.run(code, Some(&locals), Some(&locals))
+                .expect("exec fixture");
+
+            let strided = locals.get_item("strided").unwrap().unwrap();
+            let err = extract_mysql_bulk_input(py, &strided, None)
+                .err()
+                .expect("strided memoryview must error");
+            assert_eq!(err.kind, MySQLErrorKind::OperationalError);
+            assert!(err.message.contains("C-contiguous"), "{}", err.message);
+
+            let bad_view = locals.get_item("bad_view").unwrap().unwrap();
+            let err = extract_mysql_bulk_input(py, &bad_view, None)
+                .err()
+                .expect("strided buffer_view must error");
+            assert_eq!(err.kind, MySQLErrorKind::OperationalError);
+            assert!(err.message.contains("C-contiguous"), "{}", err.message);
+
+            let raising = locals.get_item("raising").unwrap().unwrap();
+            let err = extract_mysql_bulk_input(py, &raising, None)
+                .err()
+                .expect("failing to_pylist must error");
+            assert_eq!(err.kind, MySQLErrorKind::ProgrammingError);
+            assert!(err.message.contains("boom"), "{}", err.message);
+
+            let non_seq = locals.get_item("non_seq").unwrap().unwrap();
+            let err = extract_mysql_bulk_input(py, &non_seq, None)
+                .err()
+                .expect("non-sequence to_pylist must error");
+            assert_eq!(err.kind, MySQLErrorKind::ProgrammingError);
+            assert!(err.message.contains("sequence"), "{}", err.message);
+        });
     }
 }

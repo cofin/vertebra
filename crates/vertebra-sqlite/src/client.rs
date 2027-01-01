@@ -4,21 +4,19 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 
 use arrow_schema::{DataType, TimeUnit};
-use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList, PySequence, PyString, PyTuple};
-use vertebra_db::arrow_ffi::{ArrowFfiInput, try_extract_arrow_ffi};
+use vertebra_db::arrow_ffi::{ArrowInputPayload, try_extract_arrow_payload};
 use vertebra_db::arrow_shm::write_shm_arrow_region_unregistered;
 use vertebra_db::py_async::{
     TaskAwaitable, WireResult, construct_py_arrow_cursor, raw_status,
     spawn_blocking_completion_with_cancel,
 };
 use vertebra_db::py_broker::next_shm_name;
-use vertebra_db::py_bytes::{copy_bytes_like, copy_contiguous_buffer};
-use vertebra_db::py_cursor::names_to_py_list;
+use vertebra_db::py_cursor::{JsonDecodeMode, names_to_py_list, names_to_py_tuple, rows_to_dicts};
 use vertebra_db::wire_encode::{RowWireEncoder, WireOutputFormat, WireQuery, encode_rows};
 
-use crate::arrow_bridge::{ArrowResultPayload, decode_arrow_ipc_or_vtbarrow};
+use crate::arrow_bridge::ArrowResultPayload;
 use crate::config::{SqliteClientConfig, SqliteSynchronous};
 use crate::cursor::{AsyncSQLiteCursor, SyncSQLiteCursor, rows_to_py_list};
 use crate::errors::SqliteClientError;
@@ -32,26 +30,11 @@ pub(crate) const SQLITE_COMPLETION_DRAINER_ATTR: &str = "_vertebra_sqlite_comple
 fn extract_sqlite_arrow_input(
     py: Python<'_>,
     source: &Bound<'_, PyAny>,
-) -> Result<ArrowFfiInput, SqliteClientError> {
-    if let Some(ffi_input) =
-        try_extract_arrow_ffi(py, source).map_err(|e| SqliteClientError::data(e.to_string()))?
+) -> Result<ArrowInputPayload, SqliteClientError> {
+    if let Some(payload) = try_extract_arrow_payload(py, source, true)
+        .map_err(|e| SqliteClientError::data(e.to_string()))?
     {
-        return Ok(ffi_input);
-    }
-    if let Some(bytes) = copy_bytes_like(source) {
-        return decode_arrow_ipc_or_vtbarrow(&bytes);
-    }
-    if source.hasattr("read_bytes").unwrap_or(false) {
-        let raw: Vec<u8> = source
-            .call_method0("read_bytes")
-            .and_then(|b| b.extract::<Vec<u8>>())
-            .map_err(|e: PyErr| SqliteClientError::data(e.to_string()))?;
-        return decode_arrow_ipc_or_vtbarrow(&raw);
-    }
-    if let Some(bytes) =
-        copy_contiguous_buffer(source).map_err(|e| SqliteClientError::data(e.to_string()))?
-    {
-        return decode_arrow_ipc_or_vtbarrow(&bytes);
+        return Ok(payload);
     }
     Err(SqliteClientError::programming(
         "SQLite load_from_arrow source must implement __arrow_c_stream__ / __arrow_c_array__, be a PyCapsule, or provide Arrow IPC / VTBARROW bytes",
@@ -372,7 +355,8 @@ fn arrow_payload_to_py_cursor(py: Python<'_>, payload: ArrowResultPayload) -> Py
             ..
         } => {
             let shm_name = next_shm_name("/vtb-sqli", '-');
-            let (name, len, region) = write_shm_arrow_region_unregistered(&shm_name, &ipc_bytes)
+            let (name, len, region) = py
+                .detach(|| write_shm_arrow_region_unregistered(&shm_name, &ipc_bytes))
                 .map_err(SqliteClientError::ShmArrow)
                 .map_err(|e| e.into_py_err(py))?;
             construct_py_arrow_cursor(py, &name, len, row_count, region)
@@ -388,16 +372,8 @@ fn pipeline_to_py(py: Python<'_>, results: Vec<PipelineResultItem>) -> PyResult<
     Ok(PyList::new(py, items)?.unbind())
 }
 
-use vertebra_db::py_cursor::names_to_py_tuple;
-
 fn raw_json_mode(mode: &str) -> PyResult<bool> {
-    match mode {
-        "decode" => Ok(false),
-        "raw" => Ok(true),
-        _ => Err(PyValueError::new_err(
-            "json_decode_mode must be 'decode' or 'raw'",
-        )),
-    }
+    JsonDecodeMode::parse(mode).map(|m| m == JsonDecodeMode::Raw)
 }
 
 fn outcome_to_rows<'py>(
@@ -498,16 +474,9 @@ fn outcome_to_dicts<'py>(
     let Some(columns) = outcome.columns else {
         return Ok(PyList::empty(py));
     };
-    let keys = names_to_py_tuple(py, &columns)?;
-    let mut dicts = Vec::with_capacity(outcome.rows.len());
-    for row in outcome.rows {
-        let dict = PyDict::new(py);
-        for (key, value) in keys.iter_borrowed().zip(row) {
-            dict.set_item(key, value.into_py(py))?;
-        }
-        dicts.push(dict);
-    }
-    PyList::new(py, dicts)
+    rows_to_dicts(py, columns.iter(), outcome.rows, |py, _, value| {
+        Ok(value.into_py(py))
+    })
 }
 
 fn outcome_to_value(
@@ -971,11 +940,14 @@ impl SyncSQLiteClient {
         source: &Bound<'_, PyAny>,
         columns: Option<Vec<String>>,
     ) -> PyResult<usize> {
-        let input = extract_sqlite_arrow_input(py, source).map_err(|e| e.into_py_err(py))?;
+        let payload = extract_sqlite_arrow_input(py, source).map_err(|e| e.into_py_err(py))?;
         let pool = Arc::clone(&self.pool);
         let tbl_owned = table_name.to_string();
-        py.detach(move || pool.load_from_arrow_input(tbl_owned, input, columns))
-            .map_err(|e| e.into_py_err(py))
+        py.detach(move || {
+            let input = payload.into_ffi().map_err(SqliteClientError::data)?;
+            pool.load_from_arrow_input(tbl_owned, input, columns)
+        })
+        .map_err(|e| e.into_py_err(py))
     }
 
     fn run_backup_to(
@@ -1344,11 +1316,12 @@ impl AsyncSQLiteClient {
         source: &Bound<'_, PyAny>,
         columns: Option<Vec<String>>,
     ) -> PyResult<Py<TaskAwaitable>> {
-        let input = extract_sqlite_arrow_input(py, source).map_err(|e| e.into_py_err(py))?;
+        let payload = extract_sqlite_arrow_input(py, source).map_err(|e| e.into_py_err(py))?;
         let tbl_owned = table_name.to_string();
         self.spawn_operation(
             py,
             move |pool, op_id| {
+                let input = payload.into_ffi().map_err(SqliteClientError::data)?;
                 pool.load_from_arrow_input_with_op_id(op_id, tbl_owned, input, columns)
             },
             |py, count| Ok(count.into_pyobject(py)?.into_any().unbind()),

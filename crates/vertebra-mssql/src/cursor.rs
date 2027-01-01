@@ -13,7 +13,7 @@ use vertebra_db::py_async::{
     ReadyAwaitable, TaskAwaitable, ready_err, ready_ok, spawn_rust_db_task_with_attr,
 };
 use vertebra_db::py_cursor::{
-    BufferedCursorState, DEFAULT_PLAN_CACHE_CAPACITY, PlanLruCache, build_description_7tuple,
+    BufferedCursorState, DEFAULT_PLAN_CACHE_CAPACITY, ShardedPlanCache, build_description_7tuple,
     impl_async_buffered_cursor_methods, impl_sync_buffered_cursor_methods, lock_state,
     rows_to_tuples,
 };
@@ -35,21 +35,16 @@ pub(crate) struct RewritePlan {
     pub(crate) param_count: usize,
 }
 
-static REWRITE_PLAN_CACHE: OnceLock<Mutex<PlanLruCache<Arc<RewritePlan>>>> = OnceLock::new();
+static REWRITE_PLAN_CACHE: OnceLock<ShardedPlanCache<Arc<RewritePlan>>> = OnceLock::new();
 
-fn plan_cache() -> &'static Mutex<PlanLruCache<Arc<RewritePlan>>> {
-    REWRITE_PLAN_CACHE.get_or_init(|| Mutex::new(PlanLruCache::new(DEFAULT_PLAN_CACHE_CAPACITY)))
+fn plan_cache() -> &'static ShardedPlanCache<Arc<RewritePlan>> {
+    REWRITE_PLAN_CACHE.get_or_init(|| ShardedPlanCache::new(DEFAULT_PLAN_CACHE_CAPACITY))
 }
 
 /// Return the cached [`RewritePlan`] for `sql`, computing and inserting it on a cache miss.
 pub(crate) fn rewrite_plan_for(sql: &str) -> Arc<RewritePlan> {
-    {
-        let mut cache = plan_cache()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(hit) = cache.get(sql) {
-            return hit;
-        }
+    if let Some(hit) = plan_cache().get(sql) {
+        return hit;
     }
 
     let (rewritten, param_count) = rewrite_mssql_placeholders(sql);
@@ -58,10 +53,7 @@ pub(crate) fn rewrite_plan_for(sql: &str) -> Arc<RewritePlan> {
         param_count,
     });
 
-    let mut cache = plan_cache()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    cache.insert(sql.into(), plan)
+    plan_cache().insert(sql, plan)
 }
 
 fn bind_exact_items<'py>(

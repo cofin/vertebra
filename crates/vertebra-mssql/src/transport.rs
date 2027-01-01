@@ -2,7 +2,6 @@
 //! and out-of-band `ATTENTION` (`0x06`) cancellation for `vertebra-mssql`.
 
 use std::fmt::Write as _;
-use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1045,9 +1044,6 @@ impl Connection for MssqlSession {
         })
     }
 }
-
-#[allow(dead_code, reason = "compile-time Future + Send assertion")]
-fn _assert_session_future_send<F: Future + Send>(_: F) {}
 
 fn strip_leading_sql_trivia(mut sql: &str) -> &str {
     loop {

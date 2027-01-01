@@ -2,28 +2,47 @@
 //! `mysql_native_password` authentication scrambles, RSA OAEP encryption, and SQL placeholder
 //! normalization.
 
+#[cfg(any(test, feature = "test-server"))]
 use rsa::PublicKey;
+#[cfg(any(test, feature = "test-server"))]
 use rsa::pkcs8::DecodePublicKey;
+#[cfg(any(test, feature = "test-server"))]
 use sha1::Sha1;
+#[cfg(any(test, feature = "test-server"))]
 use sha2::{Digest, Sha256};
 
+#[cfg(any(test, feature = "test-server"))]
 use crate::errors::MySQLError;
 
+#[cfg(any(test, feature = "test-server"))]
 pub const CAP_LONG_PASSWORD: u32 = 0x0000_0001;
+#[cfg(any(test, feature = "test-server"))]
 pub const CAP_FOUND_ROWS: u32 = 0x0000_0002;
+#[cfg(any(test, feature = "test-server"))]
 pub const CAP_LONG_FLAG: u32 = 0x0000_0004;
+#[cfg(any(test, feature = "test-server"))]
 pub const CAP_CONNECT_WITH_DB: u32 = 0x0000_0008;
+#[cfg(any(test, feature = "test-server"))]
 pub const CAP_PROTOCOL_41: u32 = 0x0000_0200;
+#[cfg(any(test, feature = "test-server"))]
 pub const CAP_TRANSACTIONS: u32 = 0x0000_2000;
+#[cfg(any(test, feature = "test-server"))]
 pub const CAP_SECURE_CONNECTION: u32 = 0x0000_8000;
+#[cfg(any(test, feature = "test-server"))]
 pub const CAP_MULTI_STATEMENTS: u32 = 0x0001_0000;
+#[cfg(any(test, feature = "test-server"))]
 pub const CAP_MULTI_RESULTS: u32 = 0x0002_0000;
+#[cfg(any(test, feature = "test-server"))]
 pub const CAP_PS_MULTI_RESULTS: u32 = 0x0004_0000;
+#[cfg(any(test, feature = "test-server"))]
 pub const CAP_PLUGIN_AUTH: u32 = 0x0008_0000;
+#[cfg(any(test, feature = "test-server"))]
 pub const CAP_PLUGIN_AUTH_LENENC_CLIENT_DATA: u32 = 0x0020_0000;
+#[cfg(any(test, feature = "test-server"))]
 pub const CAP_DEPRECATE_EOF: u32 = 0x0100_0000;
 
 /// Encodes a MySQL 4-byte packet header (`24-bit LE payload_len` + `1-byte sequence_id`) and payload.
+#[cfg(any(test, feature = "test-server"))]
 pub fn encode_mysql_packet(sequence_id: u8, payload: &[u8]) -> Vec<u8> {
     let len = payload.len();
     let mut out = Vec::with_capacity(4 + len);
@@ -36,6 +55,7 @@ pub fn encode_mysql_packet(sequence_id: u8, payload: &[u8]) -> Vec<u8> {
 }
 
 /// Decodes a MySQL packet from `buf`, returning `(sequence_id, payload, total_frame_len)`.
+#[cfg(any(test, feature = "test-server"))]
 pub fn decode_mysql_packet(buf: &[u8]) -> Option<(u8, &[u8], usize)> {
     if buf.len() < 4 {
         return None;
@@ -49,6 +69,7 @@ pub fn decode_mysql_packet(buf: &[u8]) -> Option<(u8, &[u8], usize)> {
 }
 
 /// Encodes a MySQL 4.1+ OK packet payload (`0x00` header + lenenc `affected_rows` + lenenc `last_insert_id` + `status_flags` + `warnings`).
+#[cfg(any(test, feature = "test-server"))]
 pub fn encode_ok_packet(
     affected_rows: u64,
     last_insert_id: u64,
@@ -65,6 +86,7 @@ pub fn encode_ok_packet(
 }
 
 /// Encodes a MySQL 4.1+ EOF packet payload (`0xFE` + `warnings` + `status_flags`).
+#[cfg(any(test, feature = "test-server"))]
 pub fn encode_eof_packet(warnings: u16, status_flags: u16) -> Vec<u8> {
     let mut out = Vec::with_capacity(5);
     out.push(0xFE);
@@ -74,6 +96,7 @@ pub fn encode_eof_packet(warnings: u16, status_flags: u16) -> Vec<u8> {
 }
 
 /// Encodes a MySQL 4.1+ ERR packet payload (`0xFF` + `errno` + `#` + 5-char `sqlstate` + `message`).
+#[cfg(any(test, feature = "test-server"))]
 pub fn encode_err_packet(errno: u16, sqlstate: &str, message: &str) -> Vec<u8> {
     let mut out = Vec::with_capacity(9 + message.len());
     out.push(0xFF);
@@ -88,6 +111,7 @@ pub fn encode_err_packet(errno: u16, sqlstate: &str, message: &str) -> Vec<u8> {
 }
 
 /// Parsed MySQL Handshake v10 greeting packet.
+#[cfg(any(test, feature = "test-server"))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HandshakeV10 {
     pub protocol_version: u8,
@@ -100,6 +124,7 @@ pub struct HandshakeV10 {
     pub auth_plugin_name: String,
 }
 
+#[cfg(any(test, feature = "test-server"))]
 impl HandshakeV10 {
     /// Encodes this Handshake v10 greeting into a raw packet payload (without the 4-byte header).
     pub fn encode_payload(&self) -> Vec<u8> {
@@ -199,6 +224,7 @@ impl HandshakeV10 {
 
 /// Computes the 32-byte MySQL `caching_sha2_password` fast-authentication scramble:
 /// `XOR(SHA256(password), SHA256(SHA256(SHA256(password)) || nonce[..20]))`.
+#[cfg(any(test, feature = "test-server"))]
 pub fn compute_caching_sha2_scramble_bytes(
     password: &[u8],
     nonce: &[u8],
@@ -223,18 +249,20 @@ pub fn compute_caching_sha2_scramble_bytes(
 }
 
 /// Verifies a client's 32-byte `caching_sha2_password` scramble against a known password and 20-byte nonce.
+#[cfg(any(test, feature = "test-server"))]
 pub fn verify_caching_sha2_scramble(scramble: &[u8], password: &[u8], nonce: &[u8]) -> bool {
     if scramble.len() != 32 || nonce.len() < 20 {
         return false;
     }
     match compute_caching_sha2_scramble_bytes(password, nonce) {
-        Ok(expected) => expected == scramble,
+        Ok(expected) => vertebra_core::util::constant_time_eq(&expected, scramble),
         Err(_) => false,
     }
 }
 
 /// Computes the 20-byte `mysql_native_password` scramble:
 /// `XOR(SHA1(password), SHA1(nonce[..20] || SHA1(SHA1(password))))`.
+#[cfg(any(test, feature = "test-server"))]
 pub fn compute_mysql_native_scramble_bytes(
     password: &[u8],
     nonce: &[u8],
@@ -270,8 +298,10 @@ pub(crate) fn verify_mysql_native_scramble(scramble: &[u8], password: &[u8], non
     }
 }
 
+#[cfg(any(test, feature = "test-server"))]
 struct ZeroizeBytes(Vec<u8>);
 
+#[cfg(any(test, feature = "test-server"))]
 impl Drop for ZeroizeBytes {
     fn drop(&mut self) {
         for byte in &mut self.0 {
@@ -287,6 +317,7 @@ impl Drop for ZeroizeBytes {
 /// Encrypts a password for the `caching_sha2_password` full-authentication RSA exchange (`0x02`):
 /// appends a trailing NUL byte to `password`, XORs with `nonce[..20]` cyclically, and encrypts
 /// with RSA-OAEP-SHA1 using the server's PEM public key.
+#[cfg(any(test, feature = "test-server"))]
 pub fn encrypt_caching_sha2_rsa(
     password: &[u8],
     nonce: &[u8],

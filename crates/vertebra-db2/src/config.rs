@@ -222,7 +222,7 @@ fn parse_bool_query(key: &str, raw: &str) -> Result<bool, Db2Error> {
     }
 }
 
-fn parse_tls_profile(raw: &str) -> Result<TlsProfile, Db2Error> {
+pub(crate) fn parse_tls_profile(raw: &str) -> Result<TlsProfile, Db2Error> {
     if raw.trim().is_empty() {
         return Ok(TlsProfile::Compatible);
     }

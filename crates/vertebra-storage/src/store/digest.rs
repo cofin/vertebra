@@ -66,6 +66,10 @@ impl Crc32cHasher {
         crc
     }
 
+    /// # Safety
+    ///
+    /// Callers must ensure the CPU supports the `sse4.2` target feature (for example via
+    /// `std::arch::is_x86_feature_detected!("sse4.2")`).
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "sse4.2")]
     unsafe fn update_sse42(mut crc: u32, mut bytes: &[u8]) -> u32 {
@@ -83,6 +87,10 @@ impl Crc32cHasher {
         crc
     }
 
+    /// # Safety
+    ///
+    /// Callers must ensure the CPU supports the `crc` target feature (for example via
+    /// `std::arch::is_aarch64_feature_detected!("crc")`).
     #[cfg(target_arch = "aarch64")]
     #[target_feature(enable = "crc")]
     unsafe fn update_aarch64_crc(mut crc: u32, mut bytes: &[u8]) -> u32 {

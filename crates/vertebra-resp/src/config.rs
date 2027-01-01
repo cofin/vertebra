@@ -12,19 +12,20 @@ use parking_lot::{Mutex as SyncMutex, RwLock as SyncRwLock};
 #[cfg(feature = "pyo3")]
 use pyo3::prelude::*;
 #[cfg(feature = "pyo3")]
-use pyo3::types::PyCapsule;
-use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signature};
-use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
-use rustls::{ClientConfig, DigitallySignedStruct, SignatureScheme};
-use url::Url;
+use pyo3::sync::PyOnceLock;
 #[cfg(feature = "pyo3")]
-use vertebra_core::gcp_auth::{GCP_TOKEN_CACHE_CAPSULE_NAME, GcpTokenCacheCapsule};
+use pyo3::types::{PyCapsule, PyModule};
+use rustls::ClientConfig;
+use url::Url;
 use vertebra_core::gcp_auth::{GcpTokenCache, SharedGcpTokenCacheHandle};
 use vertebra_core::tls::{
-    CaRootMode, apply_client_identity, build_root_cert_store, parse_client_identity,
+    CaRootMode, ServerVerificationMode, TlsClientCerts, TlsClientConfigOptions,
+    build_rustls_client_config_with_verification,
 };
 use vertebra_core::util::percent_decode_lossy;
+
+#[cfg(feature = "pyo3")]
+static ASYNCIO_MODULE: PyOnceLock<Py<PyModule>> = PyOnceLock::new();
 
 use crate::TlsProfile;
 use crate::ensure_rustls_provider;
@@ -156,18 +157,26 @@ impl PythonTokenProvider {
         let res = self.callable.bind(py).call0().map_err(|e| {
             RespError::gcp_auth(format!("IAM token_provider callback failed: {e}"), false)
         })?;
-        let val = if res.hasattr("__await__").unwrap_or(false) {
-            let asyncio = py.import("asyncio").map_err(|e| {
-                RespError::operational(format!("Failed to import asyncio: {e}"), false)
-            })?;
-            if asyncio.call_method0("get_running_loop").is_ok() {
+        let val = if res.hasattr(pyo3::intern!(py, "__await__")).unwrap_or(false) {
+            let asyncio = ASYNCIO_MODULE
+                .get_or_try_init(py, || py.import("asyncio").map(Bound::unbind))
+                .map_err(|e| {
+                    RespError::operational(format!("Failed to import asyncio: {e}"), false)
+                })?
+                .bind(py);
+            if asyncio
+                .call_method0(pyo3::intern!(py, "get_running_loop"))
+                .is_ok()
+            {
                 return Err(RespError::config(
-                    "Async IAM token_provider cannot be invoked from a synchronous Valkey client inside a running event loop",
+                    "Async IAM token_provider cannot be invoked from a synchronous client inside a running event loop",
                 ));
             }
-            asyncio.call_method1("run", (&res,)).map_err(|e| {
-                RespError::gcp_auth(format!("IAM async token_provider failed: {e}"), false)
-            })?
+            asyncio
+                .call_method1(pyo3::intern!(py, "run"), (&res,))
+                .map_err(|e| {
+                    RespError::gcp_auth(format!("IAM async token_provider failed: {e}"), false)
+                })?
         } else {
             res
         };
@@ -263,7 +272,7 @@ pub async fn await_pending_python_token(mut rx: PendingPythonTokenRx) -> Result<
 #[cfg(feature = "pyo3")]
 #[pyclass(
     name = "_TokenDoneCallback",
-    module = "vertebra.db.adapters.valkey._native",
+    module = "vertebra.db.driver._resp",
     frozen,
     immutable_type
 )]
@@ -333,56 +342,6 @@ impl std::fmt::Debug for GcpAuthSource {
             #[cfg(feature = "pyo3")]
             Self::PythonCallable(_) => f.write_str("GcpAuthSource::PythonCallable(..)"),
         }
-    }
-}
-
-/// Opt-in certificate verifier for `tls_insecure` (local/test servers only) that skips
-/// certificate chain and hostname checks while still verifying TLS handshake signatures.
-#[derive(Debug)]
-struct InsecureServerCertVerifier(Arc<CryptoProvider>);
-
-impl ServerCertVerifier for InsecureServerCertVerifier {
-    fn verify_server_cert(
-        &self,
-        _end_entity: &CertificateDer<'_>,
-        _intermediates: &[CertificateDer<'_>],
-        _server_name: &ServerName<'_>,
-        _ocsp_response: &[u8],
-        _now: UnixTime,
-    ) -> Result<ServerCertVerified, rustls::Error> {
-        Ok(ServerCertVerified::assertion())
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        verify_tls12_signature(
-            message,
-            cert,
-            dss,
-            &self.0.signature_verification_algorithms,
-        )
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        verify_tls13_signature(
-            message,
-            cert,
-            dss,
-            &self.0.signature_verification_algorithms,
-        )
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        self.0.signature_verification_algorithms.supported_schemes()
     }
 }
 
@@ -1343,11 +1302,11 @@ pub fn build_rustls_client_config(
 ) -> Result<Arc<ClientConfig>, RespError> {
     ensure_rustls_provider();
 
-    let cert_pair = match (client_cert_pem, client_key_pem) {
-        (Some(cert_str), Some(key_str)) => Some(
-            parse_client_identity(cert_str.as_bytes(), key_str.as_bytes())
-                .map_err(|e| RespError::config(e.to_string()))?,
-        ),
+    let client_certs = match (client_cert_pem, client_key_pem) {
+        (Some(cert_str), Some(key_str)) => Some(TlsClientCerts {
+            cert_pem: cert_str.as_bytes(),
+            key_pem: key_str.as_bytes(),
+        }),
         (None, None) => None,
         _ => {
             return Err(RespError::config(
@@ -1356,24 +1315,22 @@ pub fn build_rustls_client_config(
         }
     };
 
-    let provider = Arc::new(profile.crypto_provider());
-    let builder = ClientConfig::builder_with_provider(Arc::clone(&provider))
-        .with_protocol_versions(profile.protocol_versions())
-        .map_err(|e| RespError::config(format!("Invalid TLS profile configuration: {e}")))?;
+    let options = TlsClientConfigOptions {
+        profile,
+        ca_pem: ca_pem.map(str::as_bytes),
+        ca_root_mode: CaRootMode::Extend,
+        strict_ca_pem: true,
+        extra_der_roots: &[],
+        client_certs,
+        alpn_protocols: Vec::new(),
+    };
+    let verification = if insecure {
+        ServerVerificationMode::EncryptOnly
+    } else {
+        ServerVerificationMode::VerifyFull
+    };
 
-    if insecure {
-        let builder = builder
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(InsecureServerCertVerifier(provider)));
-        let cfg = apply_client_identity(builder, cert_pair)
-            .map_err(|e| RespError::config(e.to_string()))?;
-        return Ok(Arc::new(cfg));
-    }
-
-    let roots = build_root_cert_store(ca_pem.map(str::as_bytes), CaRootMode::Extend, true, &[])
-        .map_err(|e| RespError::config(e.to_string()))?;
-
-    let cfg = apply_client_identity(builder.with_root_certificates(roots), cert_pair)
+    let cfg = build_rustls_client_config_with_verification(&options, verification)
         .map_err(|e| RespError::config(e.to_string()))?;
     Ok(Arc::new(cfg))
 }
@@ -1422,28 +1379,22 @@ pub fn extract_token_cache_capsule(
 
 #[cfg(feature = "pyo3")]
 fn extract_capsule(capsule: &Bound<'_, PyCapsule>) -> Result<GcpAuthSource, RespError> {
-    let expected_name = GCP_TOKEN_CACHE_CAPSULE_NAME;
-    let ptr = capsule
-        .pointer_checked(Some(expected_name))
-        .map_err(|e| RespError::config(format!("Invalid GcpTokenCacheCapsule: {e}")))?;
-    // SAFETY: `ptr` was validated against `GCP_TOKEN_CACHE_CAPSULE_NAME` and points to a
-    // `#[repr(C)] GcpTokenCacheCapsule` owned by the Python capsule.
-    let handle = unsafe {
-        SharedGcpTokenCacheHandle::from_capsule_ptr(ptr.as_ptr().cast::<GcpTokenCacheCapsule>())
-    }
-    .map_err(|e| RespError::config(format!("Invalid GcpTokenCacheCapsule: {e}")))?;
-    Ok(GcpAuthSource::Handle(handle))
+    vertebra_core::gcp_auth::extract_token_cache_capsule_py(capsule)
+        .map(GcpAuthSource::Handle)
+        .map_err(|e| RespError::config(format!("Invalid GcpTokenCacheCapsule: {e}")))
 }
 
 #[cfg(test)]
 mod tests {
     use rcgen::{CertificateParams, KeyPair};
+    use rustls::client::danger::ServerCertVerifier;
     use rustls::crypto::aws_lc_rs::{default_provider, kx_group};
-    use rustls::pki_types::CertificateDer;
+    use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
     use rustls::{
-        ClientConnection, ConnectionCommon, NamedGroup, ProtocolVersion, ServerConfig,
-        ServerConnection, SideData,
+        ClientConnection, ConnectionCommon, DigitallySignedStruct, NamedGroup, ProtocolVersion,
+        ServerConfig, ServerConnection, SideData,
     };
+    use vertebra_core::tls::EncryptOnlyServerVerifier;
 
     use super::*;
 
@@ -1830,7 +1781,7 @@ mod tests {
             .unwrap();
         let provider = Arc::new(TlsProfile::Compatible.crypto_provider());
         let signing_key = provider.key_provider.load_private_key(key).unwrap();
-        let verifier = InsecureServerCertVerifier(Arc::clone(&provider));
+        let verifier = EncryptOnlyServerVerifier::new(Arc::clone(&provider));
         let signer = signing_key
             .choose_scheme(&verifier.supported_verify_schemes())
             .expect("compatible signature scheme");

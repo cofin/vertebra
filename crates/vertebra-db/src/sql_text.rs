@@ -24,6 +24,58 @@ pub fn strip_leading_sql_comments(mut sql: &str) -> &str {
     }
 }
 
+/// Format a signed 128-bit decimal with `scale` fractional digits into `buf`, clearing `buf` first.
+///
+/// When `trim_trailing_zeros` is `true`, trailing fractional zeros (and the decimal point when all
+/// fractional digits are zero) are omitted. Negative `scale` appends `|scale|` trailing zeros.
+pub fn format_decimal128_into(val: i128, scale: i8, trim_trailing_zeros: bool, buf: &mut String) {
+    buf.clear();
+    let mut num_buf = itoa::Buffer::new();
+    if scale <= 0 {
+        buf.push_str(num_buf.format(val));
+        if scale < 0 {
+            for _ in 0..scale.unsigned_abs() {
+                buf.push('0');
+            }
+        }
+        return;
+    }
+    let scale_u = usize::from(scale as u8);
+    if val < 0 {
+        buf.push('-');
+    }
+    let digits = num_buf.format(val.unsigned_abs());
+    if digits.len() <= scale_u {
+        buf.push('0');
+        let frac_start = buf.len();
+        buf.push('.');
+        for _ in 0..(scale_u - digits.len()) {
+            buf.push('0');
+        }
+        buf.push_str(digits);
+        if trim_trailing_zeros {
+            while buf.ends_with('0') {
+                buf.pop();
+            }
+            if buf.len() == frac_start + 1 {
+                buf.pop();
+            }
+        }
+    } else {
+        let split = digits.len() - scale_u;
+        buf.push_str(&digits[..split]);
+        let frac = if trim_trailing_zeros {
+            digits[split..].trim_end_matches('0')
+        } else {
+            &digits[split..]
+        };
+        if !frac.is_empty() {
+            buf.push('.');
+            buf.push_str(frac);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::strip_leading_sql_comments;
@@ -60,5 +112,25 @@ mod tests {
             strip_leading_sql_comments("  /* unterminated\nSELECT 1"),
             ""
         );
+    }
+
+    #[test]
+    fn format_decimal128_formats_scales_and_trim() {
+        let mut buf = String::new();
+        for (val, scale, trim, expected) in [
+            (0_i128, 2_i8, true, "0"),
+            (0, 2, false, "0.00"),
+            (-5, 2, true, "-0.05"),
+            (-50, 2, true, "-0.5"),
+            (-50, 2, false, "-0.50"),
+            (100, 2, true, "1"),
+            (100, 2, false, "1.00"),
+            (12, -2, false, "1200"),
+            (0, -2, false, "000"),
+            (12345, 0, true, "12345"),
+        ] {
+            super::format_decimal128_into(val, scale, trim, &mut buf);
+            assert_eq!(buf, expected, "val={val} scale={scale} trim={trim}");
+        }
     }
 }

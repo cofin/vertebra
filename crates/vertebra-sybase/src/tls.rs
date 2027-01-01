@@ -1,45 +1,17 @@
 //! Direct `rustls` client configuration built from `vertebra_core::tls::TlsProfile`
 //! using the `aws-lc-rs` crypto provider without pulling `vertebra-db/transport`.
 
-use std::net::IpAddr;
 use std::sync::Arc;
 
-use rustls::client::WebPkiServerVerifier;
-use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signature};
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
-use rustls::{
-    CertificateError, ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme,
-};
-
+use rustls::ClientConfig;
+use rustls::pki_types::ServerName;
 use vertebra_core::tls::{
-    CaRootMode, apply_client_identity as core_apply_client_identity, build_root_cert_store,
-    parse_client_identity as core_parse_client_identity,
+    CaRootMode, ServerVerificationMode, TlsClientCerts, TlsClientConfigOptions,
+    build_rustls_client_config_with_verification, parse_server_name,
 };
 
 use crate::config::{SybaseClientConfig, SybaseTlsMode};
 use crate::errors::SybaseError;
-
-fn load_root_store(ca_pem: Option<&[u8]>) -> Result<RootCertStore, SybaseError> {
-    build_root_cert_store(ca_pem, CaRootMode::Replace, false, &[])
-        .map_err(|e| SybaseError::config(format!("invalid Sybase CA PEM bundle: {e}")))
-}
-
-fn parse_client_identity(
-    cert_pem: &[u8],
-    key_pem: &[u8],
-) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>), SybaseError> {
-    core_parse_client_identity(cert_pem, key_pem)
-        .map_err(|e| SybaseError::config(format!("invalid Sybase client TLS identity: {e}")))
-}
-
-fn apply_client_identity(
-    want_auth: rustls::ConfigBuilder<ClientConfig, rustls::client::WantsClientCert>,
-    identity: Option<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)>,
-) -> Result<ClientConfig, SybaseError> {
-    core_apply_client_identity(want_auth, identity)
-        .map_err(|e| SybaseError::config(format!("invalid Sybase mTLS identity: {e}")))
-}
 
 /// Build an optional `rustls::ClientConfig` for a Sybase connection.
 ///
@@ -51,19 +23,11 @@ pub fn build_rustls_client_config(
         return Ok(None);
     }
 
-    vertebra_db::install_rustls_provider();
-    let provider = Arc::new(config.tls_profile.crypto_provider());
-    let builder = ClientConfig::builder_with_provider(Arc::clone(&provider))
-        .with_protocol_versions(config.tls_profile.protocol_versions())
-        .map_err(|e| {
-            SybaseError::config(format!("failed to configure Sybase TLS versions: {e}"))
-        })?;
-
-    let client_identity = match (
+    let client_certs = match (
         config.client_cert_pem.as_deref(),
         config.client_key_pem.as_deref(),
     ) {
-        (Some(cert), Some(key)) => Some(parse_client_identity(cert, key)?),
+        (Some(cert_pem), Some(key_pem)) => Some(TlsClientCerts { cert_pem, key_pem }),
         (None, None) => None,
         _ => {
             return Err(SybaseError::config(
@@ -73,37 +37,28 @@ pub fn build_rustls_client_config(
     };
 
     let has_ca_pem = config.ca_pem.as_deref().is_some_and(|pem| !pem.is_empty());
-    let client_config = match (config.tls_mode, has_ca_pem) {
+    let verification = match (config.tls_mode, has_ca_pem) {
         (SybaseTlsMode::Disable, _) => return Ok(None),
-        (SybaseTlsMode::VerifyFull, _) => {
-            let roots = load_root_store(config.ca_pem.as_deref())?;
-            apply_client_identity(builder.with_root_certificates(roots), client_identity)?
-        }
+        (SybaseTlsMode::VerifyFull, _) => ServerVerificationMode::VerifyFull,
         (SybaseTlsMode::VerifyCa, _) | (SybaseTlsMode::Require, true) => {
-            let roots = Arc::new(load_root_store(config.ca_pem.as_deref())?);
-            let inner = WebPkiServerVerifier::builder_with_provider(roots, Arc::clone(&provider))
-                .build()
-                .map_err(|e| {
-                    SybaseError::config(format!("failed to build Sybase CA verifier: {e}"))
-                })?;
-            let verifier = Arc::new(CaOnlyVerifier { inner });
-            apply_client_identity(
-                builder
-                    .dangerous()
-                    .with_custom_certificate_verifier(verifier),
-                client_identity,
-            )?
+            ServerVerificationMode::VerifyCa
         }
         (SybaseTlsMode::Prefer, _) | (SybaseTlsMode::Require, false) => {
-            let verifier = Arc::new(EncryptOnlyVerifier { provider });
-            apply_client_identity(
-                builder
-                    .dangerous()
-                    .with_custom_certificate_verifier(verifier),
-                client_identity,
-            )?
+            ServerVerificationMode::EncryptOnly
         }
     };
+
+    let options = TlsClientConfigOptions {
+        profile: config.tls_profile,
+        ca_pem: config.ca_pem.as_deref(),
+        ca_root_mode: CaRootMode::Replace,
+        strict_ca_pem: false,
+        extra_der_roots: &[],
+        client_certs,
+        alpn_protocols: Vec::new(),
+    };
+    let client_config = build_rustls_client_config_with_verification(&options, verification)
+        .map_err(|e| SybaseError::config(format!("failed to configure Sybase TLS: {e}")))?;
 
     Ok(Some(Arc::new(client_config)))
 }
@@ -116,123 +71,18 @@ pub fn server_name(config: &SybaseClientConfig) -> Result<ServerName<'static>, S
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or(config.host.as_str());
-    let trimmed = raw.trim().trim_start_matches('[').trim_end_matches(']');
-    if let Ok(ip) = trimmed.parse::<IpAddr>() {
-        return Ok(ServerName::IpAddress(ip.into()));
-    }
-    ServerName::try_from(trimmed.to_string())
+    parse_server_name(raw)
         .map_err(|e| SybaseError::config(format!("invalid Sybase TLS server name `{raw}`: {e}")))
-}
-
-#[derive(Debug)]
-struct CaOnlyVerifier {
-    inner: Arc<WebPkiServerVerifier>,
-}
-
-impl ServerCertVerifier for CaOnlyVerifier {
-    fn verify_server_cert(
-        &self,
-        end_entity: &CertificateDer<'_>,
-        intermediates: &[CertificateDer<'_>],
-        server_name: &ServerName<'_>,
-        ocsp_response: &[u8],
-        now: UnixTime,
-    ) -> Result<ServerCertVerified, rustls::Error> {
-        match self.inner.verify_server_cert(
-            end_entity,
-            intermediates,
-            server_name,
-            ocsp_response,
-            now,
-        ) {
-            Ok(_)
-            | Err(rustls::Error::InvalidCertificate(
-                CertificateError::NotValidForName | CertificateError::NotValidForNameContext { .. },
-            )) => Ok(ServerCertVerified::assertion()),
-            Err(other) => Err(other),
-        }
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        self.inner.verify_tls12_signature(message, cert, dss)
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        self.inner.verify_tls13_signature(message, cert, dss)
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        self.inner.supported_verify_schemes()
-    }
-}
-
-#[derive(Debug)]
-struct EncryptOnlyVerifier {
-    provider: Arc<CryptoProvider>,
-}
-
-impl ServerCertVerifier for EncryptOnlyVerifier {
-    fn verify_server_cert(
-        &self,
-        _end_entity: &CertificateDer<'_>,
-        _intermediates: &[CertificateDer<'_>],
-        _server_name: &ServerName<'_>,
-        _ocsp_response: &[u8],
-        _now: UnixTime,
-    ) -> Result<ServerCertVerified, rustls::Error> {
-        Ok(ServerCertVerified::assertion())
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        verify_tls12_signature(
-            message,
-            cert,
-            dss,
-            &self.provider.signature_verification_algorithms,
-        )
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        verify_tls13_signature(
-            message,
-            cert,
-            dss,
-            &self.provider.signature_verification_algorithms,
-        )
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        self.provider
-            .signature_verification_algorithms
-            .supported_schemes()
-    }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::net::IpAddr;
+
+    use vertebra_core::tls::{TlsProfile, build_root_cert_store};
+
     use super::*;
     use crate::errors::SybaseErrorKind;
-    use vertebra_core::tls::TlsProfile;
 
     #[test]
     fn disable_mode_returns_none() {
@@ -274,7 +124,7 @@ mod tests {
         let cert = rcgen::generate_simple_self_signed(vec!["db.internal".to_string()]).unwrap();
         let pem = cert.cert.pem().into_bytes();
 
-        let store = load_root_store(Some(&pem)).unwrap();
+        let store = build_root_cert_store(Some(&pem), CaRootMode::Replace, false, &[]).unwrap();
         assert_eq!(store.len(), 1);
 
         let mut cfg = SybaseClientConfig::from_dsn("sybases://db.internal/master").unwrap();

@@ -8,7 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use sha2::{Digest, Sha256};
 use tokio::sync::oneshot;
 use vertebra_core::notify::SyncCompletionQueue;
-use vertebra_db::arrow_ffi::{ArrowFfiInput, resolve_column_indices};
+use vertebra_db::arrow_ffi::{ArrowInputPayload, resolve_column_indices};
 use vertebra_db::oracle::OracleSessionAttrs;
 use vertebra_db::py_cursor::lock_state;
 
@@ -179,7 +179,7 @@ pub(crate) enum WorkerCommand {
     },
     LoadArrow {
         table_name: String,
-        input: ArrowFfiInput,
+        input: ArrowInputPayload,
         columns: Option<Vec<String>>,
         direct_path: bool,
         batch_size: usize,
@@ -853,6 +853,12 @@ impl WorkerSession {
                         crate::arrow::validate_oracle_column_name(col)?;
                     }
                 }
+                let input = match input {
+                    ArrowInputPayload::Ffi(ffi) => ffi,
+                    ArrowInputPayload::Ipc(bytes) => {
+                        crate::arrow::decode_arrow_ipc_or_vtbarrow(&bytes)?
+                    }
+                };
                 let schema = input.schema();
                 let (col_names, col_indices) = resolve_column_indices(&schema, columns.as_deref())
                     .map_err(OracleError::Interface)?;
@@ -1057,10 +1063,6 @@ impl WorkerSession {
         }
     }
 
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "internal query/execute runner carries statement, bind, and output options"
-    )]
     fn run_query_or_execute(
         &mut self,
         sql: &str,

@@ -195,31 +195,31 @@ pub fn wrap_shm_region_capsule(
     py: Python<'_>,
     region: Arc<ShmRegion>,
 ) -> PyResult<Bound<'_, PyAny>> {
-    let boxed = Box::new(ShmCapsule::from_arc(region));
-    let raw = Box::into_raw(boxed).cast::<c_void>();
+    let raw = std::ptr::NonNull::from(Box::leak(Box::new(ShmCapsule::from_arc(region))));
     // SAFETY: `raw` is non-null, `SHM_CAPSULE_NAME` is a static NUL-terminated C string, and
     // `shm_pycapsule_destructor` reclaims `raw` (and `ctx` if unconsumed) in this crate's allocator.
-    let cap_ptr = unsafe {
-        ffi::PyCapsule_New(
-            raw,
-            SHM_CAPSULE_NAME.as_ptr(),
+    let result = unsafe {
+        PyCapsule::new_with_pointer_and_destructor(
+            py,
+            raw.cast(),
+            SHM_CAPSULE_NAME,
             Some(shm_pycapsule_destructor),
         )
     };
-    if cap_ptr.is_null() {
-        // SAFETY: `PyCapsule_New` failed before taking ownership of `raw`, so reclaim the `Box` and `Arc`.
-        let cap = unsafe { Box::from_raw(raw.cast::<ShmCapsule>()) };
-        let ctx = cap.ctx.swap(core::ptr::null_mut(), Ordering::AcqRel);
-        if !ctx.is_null() {
-            // SAFETY: `ctx` came from `Arc::into_raw(region)` above and was not transferred.
+    match result {
+        Ok(capsule) => Ok(capsule.into_any()),
+        Err(error) => {
+            // SAFETY: No capsule was published, so reclaim both the `Box` and `Arc`.
             unsafe {
-                (cap.drop_fn)(ctx);
+                let mut cap = Box::from_raw(raw.as_ptr());
+                let ctx = *cap.ctx.get_mut();
+                if !ctx.is_null() {
+                    (cap.drop_fn)(ctx);
+                }
             }
+            Err(error)
         }
-        return Err(PyErr::fetch(py));
     }
-    // SAFETY: `cap_ptr` is a fresh owned reference returned by `PyCapsule_New`.
-    Ok(unsafe { Bound::from_owned_ptr(py, cap_ptr) })
 }
 
 /// Construct a `vertebra._vertebra.ArrowCursor` from an unregistered [`Arc<ShmRegion>`] via
@@ -270,9 +270,9 @@ pub fn construct_py_arrow_delivery(
         } => {
             let cursor_cls = ARROW_CURSOR_CLS.import(py, "vertebra.db.arrow", "ArrowCursor")?;
             let kwargs = PyDict::new(py);
-            kwargs.set_item("columns", PyTuple::new(py, &columns)?)?;
-            kwargs.set_item("used_shm", false)?;
-            kwargs.set_item("row_count", row_count)?;
+            kwargs.set_item(pyo3::intern!(py, "columns"), PyTuple::new(py, &columns)?)?;
+            kwargs.set_item(pyo3::intern!(py, "used_shm"), false)?;
+            kwargs.set_item(pyo3::intern!(py, "row_count"), row_count)?;
             let cursor = cursor_cls.call((PyBytes::new(py, &ipc_bytes),), Some(&kwargs))?;
             Ok(cursor.unbind())
         }

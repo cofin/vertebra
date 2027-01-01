@@ -21,7 +21,6 @@ struct PyCodecTypes {
     time: Py<PyType>,
     datetime: Py<PyType>,
     utc: Py<PyAny>,
-    encode_json: Py<PyAny>,
     memoryview: Py<PyType>,
 }
 
@@ -33,10 +32,6 @@ fn codec_types(py: Python<'_>) -> PyResult<&'static PyCodecTypes> {
         let dt_mod = py.import("datetime")?;
         let builtins = py.import("builtins")?;
         let utc = dt_mod.getattr("timezone")?.getattr("utc")?.unbind();
-        let encode_json = match py.import("vertebra.utils.serializers") {
-            Ok(mod_ser) => mod_ser.getattr("encode_json")?.unbind(),
-            Err(_) => py.import("json")?.getattr("dumps")?.unbind(),
-        };
         Ok(PyCodecTypes {
             decimal: decimal_mod
                 .getattr("Decimal")?
@@ -46,7 +41,6 @@ fn codec_types(py: Python<'_>) -> PyResult<&'static PyCodecTypes> {
             time: dt_mod.getattr("time")?.cast_into::<PyType>()?.unbind(),
             datetime: dt_mod.getattr("datetime")?.cast_into::<PyType>()?.unbind(),
             utc,
-            encode_json,
             memoryview: builtins
                 .getattr("memoryview")?
                 .cast_into::<PyType>()?
@@ -55,30 +49,8 @@ fn codec_types(py: Python<'_>) -> PyResult<&'static PyCodecTypes> {
     })
 }
 
-fn serialize_json_param(
-    py: Python<'_>,
-    types: &PyCodecTypes,
-    obj: &Bound<'_, PyAny>,
-) -> Result<String, Db2Error> {
-    let encoded = types
-        .encode_json
-        .bind(py)
-        .call1((obj,))
-        .map_err(|err| Db2Error::data(err.to_string()))?;
-    if let Ok(s) = encoded.cast::<PyString>() {
-        return s
-            .to_str()
-            .map(ToString::to_string)
-            .map_err(|err| Db2Error::data(err.to_string()));
-    }
-    if let Ok(b) = encoded.cast::<PyBytes>() {
-        return std::str::from_utf8(b.as_bytes())
-            .map(ToString::to_string)
-            .map_err(|err| Db2Error::data(err.to_string()));
-    }
-    Err(Db2Error::data(
-        "JSON encoder must return str or UTF-8 bytes for Db2 parameters",
-    ))
+fn serialize_json_param(obj: &Bound<'_, PyAny>) -> Result<String, Db2Error> {
+    vertebra_db::py_cursor::encode_json_param(obj).map_err(|err| Db2Error::data(err.to_string()))
 }
 
 fn is_rejected_param_container(py: Python<'_>, obj: &Bound<'_, PyAny>) -> bool {
@@ -263,7 +235,7 @@ pub fn py_any_to_db2_param(py: Python<'_>, obj: &Bound<'_, PyAny>) -> Result<Db2
     }
 
     if obj.is_instance_of::<PyDict>() || obj.is_instance_of::<PyList>() {
-        return Ok(Db2Param::String(serialize_json_param(py, types, obj)?));
+        return Ok(Db2Param::String(serialize_json_param(obj)?));
     }
 
     match copy_contiguous_buffer(obj) {
@@ -439,19 +411,13 @@ pub fn rows_to_py_dicts(
     cols: &[Db2ColumnMeta],
     rows: &[Vec<Db2CellValue>],
 ) -> PyResult<Py<PyAny>> {
-    let keys: Vec<Bound<'_, PyString>> = cols
-        .iter()
-        .map(|col| PyString::new(py, col.name.as_str()))
-        .collect();
-    let mut dicts = Vec::with_capacity(rows.len());
-    for row in rows {
-        let dict = PyDict::new(py);
-        for (key, cell) in keys.iter().zip(row.iter()) {
-            dict.set_item(key, cell_to_py(py, cell)?)?;
-        }
-        dicts.push(dict);
-    }
-    Ok(PyList::new(py, dicts)?.into_any().unbind())
+    vertebra_db::py_cursor::rows_to_dicts(
+        py,
+        cols.iter().map(|col| col.name.as_str()),
+        rows,
+        |py, _, cell| cell_to_py(py, cell),
+    )
+    .map(|list| list.into_any().unbind())
 }
 
 #[cfg(test)]
