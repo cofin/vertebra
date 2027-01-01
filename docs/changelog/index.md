@@ -2,19 +2,6 @@
 
 All notable changes to Vertebra are documented on this page.
 
-## Unreleased
-
-### Changed
-
-- Moved the repository to a flat layout: Rust crates in `crates/`, the Python package in `python/vertebra/`, tests in `tests/`, and `@vertebra/client` in `js/vertebra-client/`, with the Cargo workspace at the repository root. Published package names and import paths are unchanged. Builds that install from a Git checkout need the new `crates/vertebra-<name>` paths.
-- Standardized the README for every standalone database, cache, and storage package, covering the `vertebra-core` extras, adding `vertebra-server` later, and the Linux musl and Windows ARM64 wheels.
-- `make install` and `make upgrade` no longer build the native packages twice.
-- Each package now publishes to PyPI from its own `pypi-<package>` GitHub environment.
-
-### Fixed
-
-- Corrected the database guide on `autocommit=False` for BigQuery and Spanner and on MySQL statement batching, and the storage guide on offline verification of GCS, Azure, and OCI signed URLs.
-
 ## 0.14.0 (2026-12-30)
 
 ### Added
@@ -56,6 +43,10 @@ All notable changes to Vertebra are documented on this page.
 - Upgraded Python, Rust, and TypeScript dependencies (`sqlspec` 0.78.0, `granian` 3.0.0, `litestar-queues` 0.21.0, `litestar-vite` 0.38.0, `litestar-asyncapi` 0.5.0, `websockets` 17.4, `webauthn` 3.1.0, `fastapi` 0.170.8, `numpy` 2.6.0, `boto3`/`botocore` 1.44.23, `tower-http` 0.7.1, `aws-sigv4` 1.8.0, `reqwest` 0.13.6, `svelte` 5.64.0).
 - **Breaking (SQLSpec storage adapter):** Aligned `SQLSpecObjectStoreBackend.delete_many_sync` and `delete_many_async` with SQLSpec 0.78.0 `ObjectStoreBase` (`paths: Iterable[str | Path]`, `missing_ok: bool = True`, `batch_size: int = 1000`, `**kwargs`, returning `None`). `SyncObjectStore.delete_many` and `AsyncObjectStore.delete_many` still return `int`.
 - Wrapped custom `json_serializer` values for `declared_json_coercer` in value-comparable `DeclaredJsonCoercer` so SQLSpec `StatementConfig` equality and hashing remain stable across repeated calls.
+- Moved the repository to a flat layout: Rust crates in `crates/`, the Python package in `python/vertebra/`, tests in `tests/`, and `@vertebra/client` in `js/vertebra-client/`, with the Cargo workspace at the repository root. Published package names and import paths are unchanged. Builds that install from a Git checkout need the new `crates/vertebra-<name>` paths ([#711](https://github.com/cofin/vertebra/pull/711)).
+- Standardized the README for every standalone database, cache, and storage package, covering the `vertebra-core` extras, adding `vertebra-server` later, and the Linux musl and Windows ARM64 wheels ([#711](https://github.com/cofin/vertebra/pull/711)).
+- `make install` and `make upgrade` no longer build the native packages twice ([#711](https://github.com/cofin/vertebra/pull/711)).
+- Each package now publishes to PyPI from its own `pypi-<package>` GitHub environment ([#711](https://github.com/cofin/vertebra/pull/711)).
 
 ### Fixed
 
@@ -69,6 +60,7 @@ All notable changes to Vertebra are documented on this page.
 - Fixed `WASMClient` error masking and safe-integer pointer checks, `LiveStateClient` pending-action and HLC carry handling, `HotReloadClient` ping guards, `installPreloadErrorRecovery` re-entrancy and clock-skew guards, `FormData` JSON `content-type` stripping, fractional `Retry-After` parsing, and `.wasm` service-worker builds ([#695](https://github.com/cofin/vertebra/pull/695)).
 - Fixed macOS Bash 3.2 parsing in `release.yaml` `test_wheels`, moved `verify_dists` and `upload_release` to `ubuntu-latest` with `gzip -1`, synchronized `EmbeddingBroker` bulk chunks with interactive drains, and isolated xdist server integration ports ([#690](https://github.com/cofin/vertebra/pull/690)).
 - Removed timing races in Discord gateway, PostgreSQL cursor `executemany` timeout, and SHM rate-limit expiry unit tests ([#699](https://github.com/cofin/vertebra/pull/699), [#702](https://github.com/cofin/vertebra/pull/702)).
+- Corrected the database guide on `autocommit=False` for BigQuery and Spanner and on MySQL statement batching, and the storage guide on offline verification of GCS, Azure, and OCI signed URLs ([#711](https://github.com/cofin/vertebra/pull/711)).
 
 ## 0.13.0
 
