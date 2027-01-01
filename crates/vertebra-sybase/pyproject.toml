@@ -9,7 +9,7 @@ description = "Standalone SAP ASE / Sybase (TDS 5.0) driver, DB-API 2.0, SQLAlch
 readme = "README.md"
 requires-python = ">=3.12"
 license = "MIT"
-authors = [{ name = "Vertebra Contributors" }]
+authors = [{ name = "Cody Fincher" }]
 dependencies = ["vertebra-core==0.14.0"]
 keywords = [
     "sybase",
@@ -26,8 +26,13 @@ keywords = [
     "rust",
     "free-threaded",
     "vertebra",
+    "python",
+    "pyo3",
+    "apache-arrow",
 ]
 classifiers = [
+    "Development Status :: 4 - Beta",
+    "Framework :: AsyncIO",
     "Intended Audience :: Developers",
     "Operating System :: MacOS",
     "Operating System :: Microsoft :: Windows",
@@ -41,13 +46,15 @@ classifiers = [
     "Programming Language :: Python :: Implementation :: CPython",
     "Programming Language :: Rust",
     "Topic :: Database",
+    "Topic :: Database :: Front-Ends",
+    "Topic :: Software Development :: Libraries :: Python Modules",
     "Typing :: Typed",
 ]
 
 [project.urls]
 Homepage = "https://cofin.github.io/vertebra/"
-Documentation = "https://cofin.github.io/vertebra/"
-Source = "https://github.com/cofin/vertebra/tree/main/crates/vertebra-sybase"
+Documentation = "https://cofin.github.io/vertebra/usage/databases/#supported-engines"
+Repository = "https://github.com/cofin/vertebra/tree/main/crates/vertebra-sybase"
 Issues = "https://github.com/cofin/vertebra/issues"
 Changelog = "https://cofin.github.io/vertebra/changelog/"
 

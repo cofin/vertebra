@@ -10,22 +10,10 @@ HTTP/1.1, HTTP/2, HTTP/3, and gRPC/gRPC-Web server binary, Python web framework 
 uv add vertebra-server
 ```
 
-Or with pip:
-
-```bash
-pip install vertebra-server
-```
-
 Add any of the 16 mirrored native companion packages as extras:
 
 ```bash
 uv add "vertebra-server[postgres,storage]"
-```
-
-Or with pip:
-
-```bash
-pip install "vertebra-server[postgres,storage]"
 ```
 
 Available companion extras:
@@ -38,8 +26,6 @@ Install other third-party frameworks or libraries directly alongside `vertebra-s
 
 ## Quickstart
 
-Create an application in `app.py`:
-
 ```python
 from vertebra import Vertebra, get
 
@@ -51,8 +37,6 @@ async def hello() -> dict[str, str]:
 
 app = Vertebra(route_handlers=[hello])
 ```
-
-Run in production or development mode with live reload:
 
 ```bash
 vtb run app:app --host 0.0.0.0 --port 8000 --workers 4

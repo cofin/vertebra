@@ -5,6 +5,7 @@ edition.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
+documentation.workspace = true
 description = "Multi-backend cloud object storage and V4 presigning for Vertebra"
 
 [lib]

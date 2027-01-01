@@ -5,6 +5,7 @@ edition.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
+documentation.workspace = true
 description = "SQLite 3.45+ native client and Arrow SHM bridge for Vertebra"
 
 [lib]

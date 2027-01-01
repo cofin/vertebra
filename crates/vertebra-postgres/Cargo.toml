@@ -5,6 +5,7 @@ edition.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
+documentation.workspace = true
 description = "Standalone native PostgreSQL Protocol 3.0 client and pool extension for Vertebra"
 
 [lib]

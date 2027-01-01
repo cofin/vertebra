@@ -10,23 +10,11 @@ Standalone multi-cloud object storage client for Python. Supports Amazon S3, Goo
 uv add vertebra-storage
 ```
 
-Or with pip:
-
-```bash
-pip install vertebra-storage
-```
-
 `uv add "vertebra-core[storage]"` installs the same three packages.
 
 ### Add the server later
 
-To add the Vertebra web server to the same project, run:
-
-```bash
-uv add vertebra-server
-```
-
-`uv add "vertebra-core[server]"` does the same.
+Add `vertebra-server` (`uv add vertebra-server` or `uv add "vertebra-core[server]"`) in the same project to include the HTTP/gRPC server, web framework, and `vtb` CLI.
 
 The web framework, the `vtb` command, and the Litestar, FastAPI, Flask, Django, and Starlette integrations need `vertebra-server`. So does `StoragePlugin` from `vertebra.framework.storage`.
 
@@ -36,12 +24,6 @@ For Arrow IPC and Parquet streaming methods (`write_parquet`, `iter_parquet_batc
 
 ```bash
 uv add vertebra-storage pyarrow
-```
-
-Or with pip:
-
-```bash
-pip install vertebra-storage pyarrow
 ```
 
 With `advanced-alchemy` or `sqlspec` installed, `vertebra.extensions.alchemy.storage` and `vertebra.extensions.sqlspec.storage` connect stores to those libraries.

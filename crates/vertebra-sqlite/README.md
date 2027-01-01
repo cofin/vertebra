@@ -10,25 +10,13 @@ Install `vertebra-sqlite` directly for standalone database access:
 uv add vertebra-sqlite
 ```
 
-Or with pip:
-
-```bash
-pip install vertebra-sqlite
-```
-
 Installing `vertebra-sqlite` pulls only `vertebra-sqlite`, its matching `vertebra-core`, and `msgspec` (3 packages total) with no web framework, HTTP server, `click`, or system SQLite shared library.
 
 `uv add "vertebra-core[sqlite]"` installs the same three packages.
 
 ### Add the server later
 
-To add the Vertebra web server to the same project, run:
-
-```bash
-uv add vertebra-server
-```
-
-`uv add "vertebra-core[server]"` does the same.
+Add `vertebra-server` (`uv add vertebra-server` or `uv add "vertebra-core[server]"`) in the same project to include the HTTP/gRPC server, web framework, and `vtb` CLI.
 
 The web framework, the `vtb` command, and the Litestar, FastAPI, Flask, Django, and Starlette integrations need `vertebra-server`. So do `AlchemyPlugin`, `SQLSpecPlugin`, `BrokerPlugin`, `SQLAlchemyStore`, and `SQLSpecStore`.
 

@@ -5,6 +5,7 @@ edition.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
+documentation.workspace = true
 description = "Standalone native Oracle Thin 26ai client and pool extension for Vertebra"
 
 [lib]

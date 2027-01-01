@@ -9,7 +9,7 @@ description = "Standalone PostgreSQL driver for Python: sync, async, DB-API 2.0,
 readme = "README.md"
 requires-python = ">=3.12"
 license = "MIT"
-authors = [{ name = "Vertebra Contributors" }]
+authors = [{ name = "Cody Fincher" }]
 keywords = [
     "postgresql",
     "postgres",
@@ -23,9 +23,16 @@ keywords = [
     "pgvector",
     "free-threaded",
     "vertebra",
+    "python",
+    "pyo3",
+    "cloud-sql",
+    "alloydb",
+    "apache-arrow",
 ]
 dependencies = ["vertebra-core==0.14.0"]
 classifiers = [
+    "Development Status :: 4 - Beta",
+    "Framework :: AsyncIO",
     "Intended Audience :: Developers",
     "Operating System :: MacOS",
     "Operating System :: Microsoft :: Windows",
@@ -39,13 +46,15 @@ classifiers = [
     "Programming Language :: Python :: Implementation :: CPython",
     "Programming Language :: Rust",
     "Topic :: Database",
+    "Topic :: Database :: Front-Ends",
+    "Topic :: Software Development :: Libraries :: Python Modules",
     "Typing :: Typed",
 ]
 
 [project.urls]
 Homepage = "https://cofin.github.io/vertebra/"
-Documentation = "https://cofin.github.io/vertebra/"
-Source = "https://github.com/cofin/vertebra/tree/main/crates/vertebra-postgres"
+Documentation = "https://cofin.github.io/vertebra/usage/databases/#postgresql"
+Repository = "https://github.com/cofin/vertebra/tree/main/crates/vertebra-postgres"
 Issues = "https://github.com/cofin/vertebra/issues"
 Changelog = "https://cofin.github.io/vertebra/changelog/"
 

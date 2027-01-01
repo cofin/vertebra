@@ -66,7 +66,7 @@ Bodies above 256 KiB (`STREAM_THRESHOLD_BYTES`) stream from disk in frames of up
 
 ## Package a Tauri sidecar
 
-Install the `pack` extra (`uv add 'vertebra-server[pack]'` or `pip install 'vertebra-server[pack]'`) to build Tauri sidecar executables backed by `vacpack` (`>=0.3.0`). For shared `--onefile` flags, offline cache prefetching, compression, bytecode precompilation, signing modes, and `--entry-kind` behavior, see [Packaging & Deployment](packaging-and-deployment.md).
+Install the `pack` extra (`uv add "vertebra-server[pack]"`) to build Tauri sidecar executables backed by `vacpack` (`>=0.3.0`). For shared `--onefile` flags, offline cache prefetching, compression, bytecode precompilation, signing modes, and `--entry-kind` behavior, see [Packaging & Deployment](packaging-and-deployment.md).
 
 For online builds on a connected host:
 

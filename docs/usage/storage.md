@@ -17,31 +17,11 @@ Output: `b'hello world'`.
 
 ## Install
 
-=== "uv"
+```bash
+uv add vertebra-storage
+```
 
-    ```bash
-    uv add "vertebra-core[storage]"
-    ```
-
-=== "pip"
-
-    ```bash
-    pip install "vertebra-core[storage]"
-    ```
-
-=== "pdm"
-
-    ```bash
-    pdm add "vertebra-core[storage]"
-    ```
-
-=== "poetry"
-
-    ```bash
-    poetry add "vertebra-core[storage]"
-    ```
-
-Install `pyarrow` alongside `vertebra-core[storage]` if you use the Arrow IPC or Parquet methods.
+`uv add "vertebra-core[storage]"` or `uv add "vertebra-server[storage]"` installs the same backend. Install `pyarrow` alongside `vertebra-storage` if you use the Arrow IPC or Parquet methods.
 
 ## Choose an explicit backend
 

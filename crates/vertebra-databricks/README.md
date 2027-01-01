@@ -10,23 +10,13 @@ Install `vertebra-databricks` directly for standalone lakehouse jobs, analytics 
 uv add vertebra-databricks
 ```
 
-```bash
-pip install vertebra-databricks
-```
-
 Installing `vertebra-databricks` pulls in only three packages: `vertebra-databricks`, its pinned `vertebra-core` runtime, and `msgspec`. It installs no web framework, HTTP server, `click`, ODBC drivers, or vendor Python SDKs.
 
 `uv add "vertebra-core[databricks]"` installs the same three packages.
 
 ### Add the server later
 
-To add the Vertebra web server to the same project, run:
-
-```bash
-uv add vertebra-server
-```
-
-`uv add "vertebra-core[server]"` does the same.
+Add `vertebra-server` (`uv add vertebra-server` or `uv add "vertebra-core[server]"`) in the same project to include the HTTP/gRPC server, web framework, and `vtb` CLI.
 
 The web framework, the `vtb` command, and the Litestar, FastAPI, Flask, Django, and Starlette integrations need `vertebra-server`. So do `AlchemyPlugin`, `SQLSpecPlugin`, `BrokerPlugin`, `SQLAlchemyStore`, and `SQLSpecStore`.
 

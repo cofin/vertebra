@@ -5,6 +5,7 @@ edition.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
+documentation.workspace = true
 description = "Native pure-Rust Sybase (TDS 5.0) client extension for Vertebra"
 
 [lib]

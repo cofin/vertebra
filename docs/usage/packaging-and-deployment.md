@@ -6,29 +6,9 @@ Deploy Vertebra applications as standard Python packages (`vtb run`), containers
 
 Install the optional `pack` extra to enable `vacpack`-backed single-file executables and reproducible runtime archives:
 
-=== "uv"
-
-    ```bash
-    uv add 'vertebra-server[pack]'
-    ```
-
-=== "pip"
-
-    ```bash
-    pip install 'vertebra-server[pack]'
-    ```
-
-=== "pdm"
-
-    ```bash
-    pdm add 'vertebra-server[pack]'
-    ```
-
-=== "poetry"
-
-    ```bash
-    poetry add 'vertebra-server[pack]'
-    ```
+```bash
+uv add "vertebra-server[pack]"
+```
 
 Build a relocatable directory (`--standalone`), a `VACPCK01` single-file executable (`--onefile`), or a reproducible `.tar.gz` or `.tar.zst` runtime archive (`--archive`). Pass `--target` more than once to emit separate executables for multiple platforms in one command, sharing `--cache-dir`:
 

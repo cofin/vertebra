@@ -9,7 +9,7 @@ description = "Optional Oxc JavaScript/TypeScript/JSX bundler, CSS minifier, ass
 readme = "README.md"
 requires-python = ">=3.12"
 license = "MIT"
-authors = [{ name = "Vertebra Contributors" }]
+authors = [{ name = "Cody Fincher" }]
 keywords = [
     "vertebra",
     "bundler",
@@ -22,9 +22,15 @@ keywords = [
     "assets",
     "rust",
     "pyo3",
+    "python",
+    "free-threaded",
+    "javascript",
+    "inertia",
+    "frontend",
 ]
 dependencies = ["vertebra-core==0.14.0"]
 classifiers = [
+    "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
     "Operating System :: MacOS",
     "Operating System :: Microsoft :: Windows",
@@ -37,14 +43,17 @@ classifiers = [
     "Programming Language :: Python :: Free Threading :: 3 - Stable",
     "Programming Language :: Python :: Implementation :: CPython",
     "Programming Language :: Rust",
+    "Topic :: Internet :: WWW/HTTP",
     "Topic :: Software Development :: Build Tools",
+    "Topic :: Software Development :: Compilers",
+    "Topic :: Software Development :: Libraries :: Python Modules",
     "Typing :: Typed",
 ]
 
 [project.urls]
 Homepage = "https://cofin.github.io/vertebra/"
-Documentation = "https://cofin.github.io/vertebra/"
-Source = "https://github.com/cofin/vertebra/tree/main/crates/vertebra-bundler"
+Documentation = "https://cofin.github.io/vertebra/usage/frontend-and-ssr/"
+Repository = "https://github.com/cofin/vertebra/tree/main/crates/vertebra-bundler"
 Issues = "https://github.com/cofin/vertebra/issues"
 Changelog = "https://cofin.github.io/vertebra/changelog/"
 

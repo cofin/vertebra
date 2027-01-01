@@ -5,6 +5,7 @@ edition.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
+documentation.workspace = true
 description = "Standalone PyO3 native extension for Redis 7.2+/8.0 wire protocol, Sentinel, Cluster, CLIENT TRACKING, Streams, and Memorystore IAM."
 
 [lib]

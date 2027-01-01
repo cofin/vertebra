@@ -5,6 +5,7 @@ edition.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
+documentation.workspace = true
 description = "Databricks SQL Statement Execution REST v2.0 and HiveServer2 Thrift native client for Vertebra"
 
 [lib]

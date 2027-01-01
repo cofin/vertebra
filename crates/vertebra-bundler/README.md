@@ -10,22 +10,10 @@ Optional frontend asset bundler, CSS minifier, asset precompressor, `.d.ts` decl
 uv add vertebra-bundler
 ```
 
-Or with pip:
-
-```bash
-pip install vertebra-bundler
-```
-
 When pairing the bundler with the Vertebra HTTP server, `vertebra.build` orchestrator (`ImportMapGenerator`, `BuildOrchestrator`, `AssetManifest`), Inertia v3 SSR, and the `vtb build` / `vtb js` CLI commands, install the matching extra on `vertebra-server`:
 
 ```bash
 uv add "vertebra-server[bundler]"
-```
-
-Or with pip:
-
-```bash
-pip install "vertebra-server[bundler]"
 ```
 
 ## Standalone vs. Server-Paired APIs

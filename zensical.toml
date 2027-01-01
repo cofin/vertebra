@@ -1,6 +1,6 @@
 [project]
 site_name = "Vertebra"
-site_description = "HTTP and gRPC server, standalone database drivers, object storage, and frontend bundler for Python."
+site_description = "Modular Python and Rust monorepo of standalone database drivers, object storage, HTTP/3 and gRPC server, and framework tools for data-intensive applications."
 site_url = "https://cofin.github.io/vertebra/"
 repo_url = "https://github.com/cofin/vertebra"
 repo_name = "cofin/vertebra"

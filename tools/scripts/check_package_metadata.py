@@ -8,7 +8,7 @@ import tomllib
 from collections.abc import Sequence
 from pathlib import Path
 
-REQUIRED_URLS: tuple[str, ...] = ("Homepage", "Documentation", "Source", "Issues", "Changelog")
+REQUIRED_URLS: tuple[str, ...] = ("Homepage", "Documentation", "Repository", "Issues", "Changelog")
 _VERSION_RE = re.compile(r'^__version__\s*=\s*"([^"]+)"', re.MULTILINE)
 
 
@@ -44,13 +44,31 @@ def find_metadata_problems(pyproject_path: Path) -> list[str]:
     license_val = project.get("license")
     if not isinstance(license_val, str) or not license_val.strip():
         problems.append("expected PEP 639 SPDX string for [project] license")
+    license_files = project.get("license-files")
+    if license_files is not None:
+        if not isinstance(license_files, list) or not license_files:
+            problems.append("expected non-empty list for [project] license-files")
+        else:
+            problems.extend(
+                f"[project] license-files pattern {pattern!r} matched no files"
+                for pattern in license_files
+                if not isinstance(pattern, str) or not list(pyproject_path.parent.glob(pattern))
+            )
+    elif (pyproject_path.parent / "LICENSE").is_file():
+        problems.append("missing [project] license-files for repository LICENSE")
     if not project.get("authors"):
         problems.append("missing [project] authors")
+    keywords = project.get("keywords")
+    if not isinstance(keywords, list) or not keywords:
+        problems.append("missing [project] keywords")
     classifiers = project.get("classifiers")
     if not classifiers:
         problems.append("missing [project] classifiers")
-    elif any(str(c).startswith("License ::") for c in classifiers):
-        problems.append("deprecated License classifier conflicts with PEP 639 [project] license")
+    else:
+        if any(str(c).startswith("License ::") for c in classifiers):
+            problems.append("deprecated License classifier conflicts with PEP 639 [project] license")
+        if not any(str(c).startswith("Development Status ::") for c in classifiers):
+            problems.append("missing Development Status classifier")
 
     readme = project.get("readme")
     readme_file = readme.get("file") if isinstance(readme, dict) else readme
@@ -140,6 +158,41 @@ def find_parity_problems(repo_root: Path, *, expected_version: str | None = None
     return problems
 
 
+def find_workspace_metadata_problems(repo_root: Path) -> list[str]:
+    """Return problems with root LICENSE, Cargo workspace inheritance, and TypeScript package metadata.
+
+    Args:
+        repo_root: Repository root containing ``LICENSE``, ``Cargo.toml``, and ``js/vertebra-client``.
+
+    Returns:
+        Problem descriptions, empty when workspace metadata is complete.
+    """
+    problems: list[str] = []
+    if not (repo_root / "LICENSE").is_file():
+        problems.append("LICENSE: missing repository root LICENSE file")
+
+    for crate_pyproject in sorted((repo_root / "crates").glob("vertebra-*/pyproject.toml")):
+        cargo_toml = crate_pyproject.parent / "Cargo.toml"
+        if not cargo_toml.is_file():
+            continue
+        pkg = tomllib.loads(cargo_toml.read_text(encoding="utf-8")).get("package", {})
+        rel = cargo_toml.relative_to(repo_root)
+        for field in ("license", "repository", "documentation"):
+            val = pkg.get(field)
+            if not (isinstance(val, dict) and val.get("workspace") is True):
+                problems.append(f"{rel}: expected [package] {field}.workspace = true")
+
+    ts_pkg_path = repo_root / "js" / "vertebra-client" / "package.json"
+    if ts_pkg_path.is_file():
+        ts_pkg = json.loads(ts_pkg_path.read_text(encoding="utf-8"))
+        problems.extend(
+            f"js/vertebra-client/package.json: missing {field!r}"
+            for field in ("license", "homepage", "repository", "bugs", "keywords")
+            if not ts_pkg.get(field)
+        )
+    return problems
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI entrypoint verifying metadata and cross-package parity for every published package."""
     parser = argparse.ArgumentParser(description="Verify PyPI-facing metadata for every published package.")
@@ -162,6 +215,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             sys.stderr.write(f"{pyproject_path.relative_to(repo_root)}: {problem}\n")
             failures += 1
     for problem in find_parity_problems(repo_root, expected_version=args.expected_version):
+        sys.stderr.write(f"{problem}\n")
+        failures += 1
+    for problem in find_workspace_metadata_problems(repo_root):
         sys.stderr.write(f"{problem}\n")
         failures += 1
     return 1 if failures else 0

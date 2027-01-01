@@ -4,29 +4,9 @@
 
 Install the frameworks and libraries your app uses; Vertebra has no extras for them:
 
-=== "uv"
-
-    ```bash
-    uv add vertebra-core sqlspec advanced-alchemy
-    ```
-
-=== "pip"
-
-    ```bash
-    pip install vertebra-core sqlspec advanced-alchemy
-    ```
-
-=== "pdm"
-
-    ```bash
-    pdm add vertebra-core sqlspec advanced-alchemy
-    ```
-
-=== "poetry"
-
-    ```bash
-    poetry add vertebra-core sqlspec advanced-alchemy
-    ```
+```bash
+uv add vertebra-core sqlspec advanced-alchemy
+```
 
 ## Litestar Integration
 
@@ -97,29 +77,9 @@ app = Litestar(
 
 `vertebra.extensions.sqlspec` provides per-engine adapters for SQLSpec 0.77.0+, statement pipelining, shared-memory connection proxying, and Events and Litestar stores.
 
-=== "uv"
-
-    ```bash
-    uv add sqlspec
-    ```
-
-=== "pip"
-
-    ```bash
-    pip install sqlspec
-    ```
-
-=== "pdm"
-
-    ```bash
-    pdm add sqlspec
-    ```
-
-=== "poetry"
-
-    ```bash
-    poetry add sqlspec
-    ```
+```bash
+uv add sqlspec
+```
 
 - [SQLSpec sessions and responses](databases.md#sqlspec-sessions-and-responses) covers pool lifecycle, injected sessions, and transaction timing. Pass `*configs` (or a `SQLSpec` container), `store=`, `storage_alias=`, and typed options (or per-config `SQLSpecBindingOptions`) directly to `SQLSpecPlugin`. The plugin auto-discovers `BrokerPlugin` and `StoragePlugin` from application state and registers migrations under `vtb db`.
 - **Type injection**: Each driver or connection type held by one `SQLSpecPlugin` config injects by bare type annotation (such as `db_session: PostgresAsyncDriver`) or `TypeDependency`. A type shared by several configs injects by type only for the default binding (`bind_key` of `None`, `""`, `"default"`, or `"primary"`, else the first config of that sync/async kind); the others inject by name.

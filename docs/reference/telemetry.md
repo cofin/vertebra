@@ -12,29 +12,9 @@
 
 Install `opentelemetry-api` to emit GenAI metrics from `AgentTelemetryRecorder` and event-loop metrics from `EventLoopRecorder`.
 
-=== "uv"
-
-    ```bash
-    uv add opentelemetry-api
-    ```
-
-=== "pip"
-
-    ```bash
-    pip install opentelemetry-api
-    ```
-
-=== "pdm"
-
-    ```bash
-    pdm add opentelemetry-api
-    ```
-
-=== "poetry"
-
-    ```bash
-    poetry add opentelemetry-api
-    ```
+```bash
+uv add opentelemetry-api
+```
 
 ## Tracing & Span Export
 

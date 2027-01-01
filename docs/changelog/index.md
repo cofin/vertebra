@@ -1,7 +1,5 @@
 # Changelog
 
-All notable changes to Vertebra are documented on this page.
-
 ## Unreleased
 
 ### Added

@@ -23,29 +23,9 @@ Database backends build their queue store automatically from the configured driv
 
 Install the extra for your chosen backend:
 
-=== "uv"
-
-    ```bash
-    uv add "vertebra-core[postgres]"
-    ```
-
-=== "pip"
-
-    ```bash
-    pip install "vertebra-core[postgres]"
-    ```
-
-=== "pdm"
-
-    ```bash
-    pdm add "vertebra-core[postgres]"
-    ```
-
-=== "poetry"
-
-    ```bash
-    poetry add "vertebra-core[postgres]"
-    ```
+```bash
+uv add "vertebra-core[postgres]"
+```
 
 Replace `postgres` with `sqlite`, `oracle`, `redis`, `valkey`, or `spanner` for other backends. Register `QueuePlugin` on `Vertebra(plugins=[...])` to bind `QueueService` to the application DI container, register `@task` definitions, and wire worker shutdown:
 

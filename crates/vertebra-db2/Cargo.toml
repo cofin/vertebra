@@ -6,6 +6,7 @@ rust-version = "1.98.1"
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
+documentation.workspace = true
 description = "Native pure-Rust IBM Db2 LUW (DRDA) client extension for Vertebra"
 
 [lib]

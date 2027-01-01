@@ -10,23 +10,13 @@ Install `vertebra-mongodb` directly for standalone services, data pipelines, and
 uv add vertebra-mongodb
 ```
 
-```bash
-pip install vertebra-mongodb
-```
-
 Installing `vertebra-mongodb` pulls in only three packages: `vertebra-mongodb`, its pinned `vertebra-core` runtime, and `msgspec`. It installs no web framework, HTTP server, `click`, C client libraries, or `pymongo`.
 
 `uv add "vertebra-core[mongodb]"` installs the same three packages.
 
 ### Add the server later
 
-To add the Vertebra web server to the same project, run:
-
-```bash
-uv add vertebra-server
-```
-
-`uv add "vertebra-core[server]"` does the same.
+Add `vertebra-server` (`uv add vertebra-server` or `uv add "vertebra-core[server]"`) in the same project to include the HTTP/gRPC server, web framework, and `vtb` CLI.
 
 The web framework, the `vtb` command, and the Litestar, FastAPI, Flask, Django, and Starlette integrations need `vertebra-server`. So does `MongoDBQueueBackend` from `vertebra.framework.queues`. `SyncMongoDBQueueStore` and `AsyncMongoDBQueueStore` work without it.
 

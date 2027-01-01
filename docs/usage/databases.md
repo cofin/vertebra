@@ -6,31 +6,11 @@ See the focused guides for [Cloud SQL & AlloyDB Dialers](cloud-dialers.md), [RLS
 
 ## Optional Engine Extras
 
-Core database configuration contracts ship in `vertebra-core`. Install only the engine extras you need:
+Core database configuration contracts ship in `vertebra-core`. Install a standalone driver package or add it as an extra:
 
-=== "uv"
-
-    ```bash
-    uv add "vertebra-core[postgres]"
-    ```
-
-=== "pip"
-
-    ```bash
-    pip install "vertebra-core[postgres]"
-    ```
-
-=== "pdm"
-
-    ```bash
-    pdm add "vertebra-core[postgres]"
-    ```
-
-=== "poetry"
-
-    ```bash
-    poetry add "vertebra-core[postgres]"
-    ```
+```bash
+uv add vertebra-postgres
+```
 
 Available extras cover PostgreSQL (`postgres`), MySQL (`mysql`), SQL Server (`mssql`), Oracle (`oracle`), SQLite (`sqlite`), DuckDB (`duckdb`), BigQuery (`bigquery`), Spanner (`spanner`), Databricks (`databricks`), MongoDB (`mongodb`), IBM Db2 (`db2`), Sybase (`sybase`), Redis (`redis`), and Valkey (`valkey`).
 

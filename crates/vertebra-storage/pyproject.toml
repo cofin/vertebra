@@ -9,7 +9,7 @@ description = "Standalone multi-cloud object storage client (S3, GCS, Azure Blob
 readme = "README.md"
 requires-python = ">=3.12"
 license = "MIT"
-authors = [{ name = "Vertebra Contributors" }]
+authors = [{ name = "Cody Fincher" }]
 keywords = [
     "vertebra",
     "object-storage",
@@ -23,9 +23,17 @@ keywords = [
     "arrow",
     "rust",
     "pyo3",
+    "python",
+    "async",
+    "free-threaded",
+    "aws-s3",
+    "google-cloud-storage",
+    "adls",
 ]
 dependencies = ["vertebra-core==0.14.0"]
 classifiers = [
+    "Development Status :: 4 - Beta",
+    "Framework :: AsyncIO",
     "Intended Audience :: Developers",
     "Operating System :: MacOS",
     "Operating System :: Microsoft :: Windows",
@@ -38,14 +46,16 @@ classifiers = [
     "Programming Language :: Python :: Free Threading :: 3 - Stable",
     "Programming Language :: Python :: Implementation :: CPython",
     "Programming Language :: Rust",
+    "Topic :: Internet :: WWW/HTTP",
+    "Topic :: Software Development :: Libraries :: Python Modules",
     "Topic :: System :: Filesystems",
     "Typing :: Typed",
 ]
 
 [project.urls]
 Homepage = "https://cofin.github.io/vertebra/"
-Documentation = "https://cofin.github.io/vertebra/"
-Source = "https://github.com/cofin/vertebra/tree/main/crates/vertebra-storage"
+Documentation = "https://cofin.github.io/vertebra/usage/storage/"
+Repository = "https://github.com/cofin/vertebra/tree/main/crates/vertebra-storage"
 Issues = "https://github.com/cofin/vertebra/issues"
 Changelog = "https://cofin.github.io/vertebra/changelog/"
 
