@@ -1221,20 +1221,6 @@ class RESPQueueStoreBase[NotificationSourceT: SyncNotificationSource | AsyncNoti
                 return
 
     @staticmethod
-    def _slice_ordered_chunk[T](
-        items: list[T],
-        first_id: str,
-        offset: int,
-        chunk: int,
-        prev_first_id: str | None,
-    ) -> tuple[list[T], str, bool]:
-        if len(items) > chunk:
-            return items[offset : offset + chunk], first_id, False
-        if prev_first_id is not None and first_id == prev_first_id:
-            return [], prev_first_id, True
-        return items, first_id, len(items) < chunk
-
-    @staticmethod
     def _decode_reservation_if_active(raw: Any, now_ms: int) -> QueueReservation | None:
         decoded = _decode_json_value(raw)
         if not isinstance(decoded, dict):
@@ -1519,20 +1505,14 @@ class SyncRESPQueueStore(
             return matched
 
         offset = 0
-        prev_first_id: str | None = None
         while len(matched) < limit:
             ordered_ids = self._driver.execute_command("ZRANGE", self._order_key, offset, offset + _LIST_CHUNK_SIZE - 1)
             if not ordered_ids:
                 break
             str_ids = [_decode_str(jid) for jid in ordered_ids]
-            batch_ids, prev_first_id, done = self._slice_ordered_chunk(
-                str_ids, str_ids[0], offset, _LIST_CHUNK_SIZE, prev_first_id
-            )
-            if not batch_ids:
-                break
-            raw_records = self._driver.execute_command("HMGET", self._jobs_key, *batch_ids)
+            raw_records = self._driver.execute_command("HMGET", self._jobs_key, *str_ids)
             self._filter_entries_into(matched, raw_records, queue=queue, status=status, limit=limit)
-            if done:
+            if len(str_ids) < _LIST_CHUNK_SIZE:
                 break
             offset += _LIST_CHUNK_SIZE
         return matched
@@ -1672,7 +1652,6 @@ class SyncRESPQueueStore(
         queue_set = frozenset(queues)
         now_ms = int(time.time() * 1000)
         offset = 0
-        prev_first_id: str | None = None
         while True:
             zrange_raw = self._driver.execute_command(
                 "ZRANGE", self._scheduled_key, offset, offset + _LIST_CHUNK_SIZE - 1, "WITHSCORES"
@@ -1680,17 +1659,12 @@ class SyncRESPQueueStore(
             pairs = _parse_zrange_withscores(zrange_raw)
             if not pairs:
                 return None
-            batch_pairs, prev_first_id, done = self._slice_ordered_chunk(
-                pairs, pairs[0][0], offset, _LIST_CHUNK_SIZE, prev_first_id
-            )
-            if not batch_pairs:
-                return None
-            jids = [jid for jid, _ in batch_pairs]
+            jids = [jid for jid, _ in pairs]
             raw_records = self._driver.execute_command("HMGET", self._jobs_key, *jids)
-            delay = self._first_due_delay_in_chunk(batch_pairs, raw_records, queue_set, now_ms)
+            delay = self._first_due_delay_in_chunk(pairs, raw_records, queue_set, now_ms)
             if delay is not None:
                 return delay
-            if done:
+            if len(pairs) < _LIST_CHUNK_SIZE:
                 return None
             offset += _LIST_CHUNK_SIZE
 
@@ -1951,7 +1925,6 @@ class AsyncRESPQueueStore(
             return matched
 
         offset = 0
-        prev_first_id: str | None = None
         while len(matched) < limit:
             ordered_ids = await self._driver.execute_command(
                 "ZRANGE", self._order_key, offset, offset + _LIST_CHUNK_SIZE - 1
@@ -1959,14 +1932,9 @@ class AsyncRESPQueueStore(
             if not ordered_ids:
                 break
             str_ids = [_decode_str(jid) for jid in ordered_ids]
-            batch_ids, prev_first_id, done = self._slice_ordered_chunk(
-                str_ids, str_ids[0], offset, _LIST_CHUNK_SIZE, prev_first_id
-            )
-            if not batch_ids:
-                break
-            raw_records = await self._driver.execute_command("HMGET", self._jobs_key, *batch_ids)
+            raw_records = await self._driver.execute_command("HMGET", self._jobs_key, *str_ids)
             self._filter_entries_into(matched, raw_records, queue=queue, status=status, limit=limit)
-            if done:
+            if len(str_ids) < _LIST_CHUNK_SIZE:
                 break
             offset += _LIST_CHUNK_SIZE
         return matched
@@ -2106,7 +2074,6 @@ class AsyncRESPQueueStore(
         queue_set = frozenset(queues)
         now_ms = int(time.time() * 1000)
         offset = 0
-        prev_first_id: str | None = None
         while True:
             zrange_raw = await self._driver.execute_command(
                 "ZRANGE", self._scheduled_key, offset, offset + _LIST_CHUNK_SIZE - 1, "WITHSCORES"
@@ -2114,17 +2081,12 @@ class AsyncRESPQueueStore(
             pairs = _parse_zrange_withscores(zrange_raw)
             if not pairs:
                 return None
-            batch_pairs, prev_first_id, done = self._slice_ordered_chunk(
-                pairs, pairs[0][0], offset, _LIST_CHUNK_SIZE, prev_first_id
-            )
-            if not batch_pairs:
-                return None
-            jids = [jid for jid, _ in batch_pairs]
+            jids = [jid for jid, _ in pairs]
             raw_records = await self._driver.execute_command("HMGET", self._jobs_key, *jids)
-            delay = self._first_due_delay_in_chunk(batch_pairs, raw_records, queue_set, now_ms)
+            delay = self._first_due_delay_in_chunk(pairs, raw_records, queue_set, now_ms)
             if delay is not None:
                 return delay
-            if done:
+            if len(pairs) < _LIST_CHUNK_SIZE:
                 return None
             offset += _LIST_CHUNK_SIZE
 

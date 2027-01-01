@@ -78,3 +78,18 @@ async def test_fallback_provider_contextvar_count_invariant_across_1000_instance
         active_map = _ACTIVE_INDICES.get()
         assert active_map is not None
         assert len(active_map) == 1
+
+
+async def test_fallback_provider_aclose_clears_active_index() -> None:
+    """Closing a failed-over FallbackModelProvider drops its ContextVar entry immediately."""
+    messages = (AgentMessage(role="user", content="ping"),)
+    provider = FallbackModelProvider(
+        (_StubProvider("primary", fail_with=_RetryableError(503)), _StubProvider("secondary"))
+    )
+    async for _ in provider.stream_chat_batches(messages, (), "sys"):
+        pass
+    assert provider.model == "secondary-model"
+    assert _ACTIVE_INDICES.get() is not None
+    await provider.aclose()
+    assert _ACTIVE_INDICES.get() is None
+    assert provider.model == "primary-model"

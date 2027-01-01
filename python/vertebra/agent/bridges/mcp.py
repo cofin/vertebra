@@ -851,7 +851,7 @@ def _workflow_output_to_blocks(value: Any) -> tuple[tuple[ContentBlock, ...], di
                 else:
                     blocks.append(TextContent(text=encode_json_bytes(to_json_builtins(item)).decode("utf-8")))
             return tuple(blocks), None
-    if isinstance(value, Mapping) or msgspec.inspect.is_struct(value):
+    if isinstance(value, (Mapping, msgspec.Struct)):
         normalized = to_json_builtins(value)
         structured = dict(normalized) if isinstance(normalized, Mapping) else {"output": normalized}
         return (TextContent(text=encode_json_bytes(normalized).decode("utf-8")),), structured

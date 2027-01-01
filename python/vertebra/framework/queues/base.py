@@ -20,7 +20,7 @@ from vertebra.utils.module_loader import ensure_module
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-    from vertebra.framework.queues.task import task as task
+    from vertebra.framework.queues.tasks import task as task
 
 __all__ = (
     "QUEUE_SERVICE_STATE_KEY",
@@ -761,9 +761,9 @@ TASK_RELEASED: Final[_TaskReleasedSentinel] = _TaskReleasedSentinel()
 
 
 def __getattr__(name: str) -> Any:
-    """Lazily re-export the ``task`` decorator from ``vertebra.framework.queues.task``."""
+    """Lazily re-export the ``task`` decorator from ``vertebra.framework.queues.tasks``."""
     if name == "task":
-        value = ensure_module("vertebra.framework.queues.task").task
+        value = ensure_module("vertebra.framework.queues.tasks").task
         globals()["task"] = value
         return value
     msg = f"module {__name__!r} has no attribute {name!r}"

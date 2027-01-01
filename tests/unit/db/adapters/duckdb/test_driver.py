@@ -1752,7 +1752,7 @@ def test_duckdb_native_lazy_pool_scales_and_recycles_preserving_memory_data() ->
         assert client.open_connections >= 2
         assert threading.active_count() == baseline_threads
 
-        time.sleep(1.1)
+        cast("Any", native_duckdb_mod)._testing.evict_idle_readers_after_seconds(client, 1.1)
         assert client.fetch_value("SELECT sum(id) FROM lazy_items") == 60
         assert client.open_connections == 1
         assert threading.active_count() == baseline_threads

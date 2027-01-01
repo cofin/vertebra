@@ -113,7 +113,10 @@ def expand_type_alias(annotation: Any, seen_aliases: set[int]) -> Any:
         if alias_id in seen_aliases:
             return annotation
         seen_aliases.add(alias_id)
-        return annotation.__value__
+        try:
+            return annotation.__value__
+        except NameError:
+            return annotation
 
     origin = get_origin(annotation)
     if isinstance(origin, TypeAliasType):
@@ -123,7 +126,10 @@ def expand_type_alias(annotation: Any, seen_aliases: set[int]) -> Any:
         seen_aliases.add(alias_id)
         type_params = origin.__type_params__
         args = get_args(annotation)
-        value = origin.__value__
+        try:
+            value = origin.__value__
+        except NameError:
+            return annotation
         if type_params:
             param_map = dict(zip(type_params, args, strict=False))
             if value in param_map:

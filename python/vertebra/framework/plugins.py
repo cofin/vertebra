@@ -26,10 +26,10 @@ from typing import (
 )
 
 import msgspec
-from msgspec.inspect import is_struct_type
 
 from vertebra.typing import Empty, ImproperConfigurationError
 from vertebra.utils.serializers import schema_components
+from vertebra.utils.type_guards import is_msgspec_struct_type
 
 if TYPE_CHECKING:
     import click
@@ -499,7 +499,7 @@ class MsgspecDIPlugin(DIPlugin, OpenAPISchemaPlugin, SerializationPlugin):
 
     def has_typed_init(self, type_: Any) -> bool:
         """Return True when ``type_`` is a concrete ``msgspec.Struct`` subclass."""
-        return is_struct_type(type_) and type_ is not msgspec.Struct
+        return is_msgspec_struct_type(type_) and type_ is not msgspec.Struct
 
     def get_typed_init(self, type_: Any) -> tuple[inspect.Signature, dict[str, Any]]:
         """Synthesize an ``inspect.Signature`` and resolved type hints for a ``msgspec.Struct``."""

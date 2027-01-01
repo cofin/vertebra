@@ -12,7 +12,6 @@ from typing import TYPE_CHECKING, Any
 
 import msgspec
 import msgspec.inspect
-from msgspec.inspect import is_struct_type
 
 from vertebra.build.codegen.protobuf import (
     PROTO_MAX_TAG,
@@ -28,6 +27,7 @@ from vertebra.build.codegen.protobuf import (
 )
 from vertebra.extensions.grpc.status import GrpcMethodKind
 from vertebra.utils.text import snake_case
+from vertebra.utils.type_guards import is_msgspec_struct_type
 
 if TYPE_CHECKING:
     from vertebra.extensions.grpc.registry import GrpcServiceRegistry
@@ -57,7 +57,7 @@ _SCALAR_PROTO_TYPES: dict[type[msgspec.inspect.Type], str] = {
 
 
 def _is_empty_struct(cls: type[Any]) -> bool:
-    if not is_struct_type(cls):
+    if not is_msgspec_struct_type(cls):
         return False
     info = msgspec.inspect.type_info(cls)
     return isinstance(info, msgspec.inspect.StructType) and len(info.fields) == 0
@@ -119,7 +119,7 @@ class ProtobufSchemaGenerator:
                     seen_types.add(tp)
                     discovered_enums.append(tp)
                 return
-            if isinstance(tp, type) and is_struct_type(tp):
+            if is_msgspec_struct_type(tp):
                 if _is_empty_struct(tp):
                     _add_import(_EMPTY_IMPORT)
                     return
@@ -140,7 +140,9 @@ class ProtobufSchemaGenerator:
             if unwrapped is datetime.datetime or isinstance(inspected, msgspec.inspect.DateTimeType):
                 _add_import(_TIMESTAMP_IMPORT)
                 return
-            if isinstance(unwrapped, type) and (issubclass(unwrapped, enum.IntEnum) or is_struct_type(unwrapped)):
+            if isinstance(unwrapped, type) and (
+                issubclass(unwrapped, enum.IntEnum) or is_msgspec_struct_type(unwrapped)
+            ):
                 _walk_type(unwrapped)
                 return
             if isinstance(inspected, msgspec.inspect.StructType) or (

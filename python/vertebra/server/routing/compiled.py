@@ -12,7 +12,6 @@ from decimal import Decimal, InvalidOperation
 from typing import Any, Protocol, Union, get_args, get_origin, runtime_checkable
 
 import msgspec
-from msgspec.inspect import is_struct
 
 from vertebra._vertebra import ArrowCursor as RustArrowCursor
 from vertebra._vertebra import RawJsonResponse, RawMsgPackResponse
@@ -126,7 +125,7 @@ def serialize_fastpath_special_result(
             ],
             raw_arrow,
         )
-    if is_struct(result):
+    if isinstance(result, msgspec.Struct):
         to_fastpath_tuple = getattr(type(result), "to_fastpath_tuple", None)
         if to_fastpath_tuple is not None:
             serialized: tuple[int, list[tuple[bytes, bytes]], bytes | memoryview] = to_fastpath_tuple(result)

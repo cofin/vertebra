@@ -57,7 +57,7 @@ if TYPE_CHECKING:
     from vertebra.di import DIRegistry
     from vertebra.framework.queues.base import QueueBackend
     from vertebra.framework.queues.scheduler import CronScheduler
-    from vertebra.framework.queues.task import Task
+    from vertebra.framework.queues.tasks import Task
 
 __all__ = (
     "QueueService",

@@ -12,7 +12,6 @@ from typing import TYPE_CHECKING, Any, ClassVar, Final, NamedTuple, Self, cast
 from urllib.parse import parse_qs, urlsplit
 
 import msgspec
-from msgspec.inspect import is_struct
 
 from vertebra.db.arrow import ARROW_SHM_THRESHOLD_ROWS
 from vertebra.db.registry import DatabaseRegistry
@@ -853,7 +852,7 @@ class AdapterLifecycleMixin:
     def _build_standalone_driver_config(driver_config: Any) -> Any:
         """Return `driver_config` with any shared `broker` cleared for standalone connection creation."""
         if (
-            is_struct(driver_config)
+            isinstance(driver_config, msgspec.Struct)
             and "broker" in driver_config.__struct_fields__
             and getattr(driver_config, "broker", None) is not None
         ):
@@ -941,7 +940,7 @@ class AdapterLifecycleMixin:
                 if broker is not None and "broker" not in extra_fields and hasattr(base_cfg, "broker"):
                     extra_fields["broker"] = broker
                 if extra_fields:
-                    if is_struct(base_cfg):
+                    if isinstance(base_cfg, msgspec.Struct):
                         return msgspec.structs.replace(base_cfg, **extra_fields)
                     return build_fn(raw_url, None, extra_fields)
                 return base_cfg
@@ -965,7 +964,7 @@ class AdapterLifecycleMixin:
                     base_from_url = from_url_fn(url_val)
                     if broker is not None and "broker" not in merged_kwargs and "broker" in struct_fields:
                         merged_kwargs["broker"] = broker
-                    if merged_kwargs and is_struct(base_from_url):
+                    if merged_kwargs and isinstance(base_from_url, msgspec.Struct):
                         return msgspec.structs.replace(base_from_url, **merged_kwargs)
                     return base_from_url
                 if "dsn" in struct_fields and "dsn" not in merged_kwargs:
@@ -1019,7 +1018,7 @@ class AdapterLifecycleMixin:
         cfg_overrides.update({k: v for k, v in overrides.items() if k not in cls._ADAPTER_META_KEYS})
 
         has_url_override = any(alias in cfg_overrides for alias in cls._URL_ALIAS_KEYS)
-        if not has_url_override and is_struct(adapter.driver_config):
+        if not has_url_override and isinstance(adapter.driver_config, msgspec.Struct):
             struct_fields = set(adapter.driver_config.__struct_fields__)
             struct_updates = {k: v for k, v in cfg_overrides.items() if k in struct_fields}
             extra_kwargs = {k: v for k, v in cfg_overrides.items() if k not in struct_fields}

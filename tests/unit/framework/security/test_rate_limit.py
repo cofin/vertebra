@@ -1,7 +1,6 @@
 """Unit tests for RateLimitGuard token buckets, eviction, and SecurityPlugin rate-limit enforcement."""
 
 import asyncio
-import time
 import uuid
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any
@@ -9,6 +8,7 @@ from typing import TYPE_CHECKING, Any
 import pytest
 
 from tests._support.http import status_route
+from vertebra._testing import advance_rate_limiter_clock
 from vertebra._vertebra import Request, SharedCache
 from vertebra.cache import AsyncCacheStore
 from vertebra.extensions.sqlspec.adapters.sqlite import SQLiteAsyncConfig, SQLiteSyncConfig
@@ -42,7 +42,7 @@ def test_rate_limit_guard_refills_up_to_capacity_over_real_time() -> None:
     assert [limiter.allow("client") for _ in range(3)] == [True, True, False]
     assert limiter.remaining("client") == 0
     assert limiter.reset_after("client") > 0.0
-    time.sleep(0.06)
+    advance_rate_limiter_clock(limiter._native, 0.06)
     assert limiter.remaining("client") == 2
     assert limiter.reset_after("client") == 0.0
     assert [limiter.allow("client") for _ in range(3)] == [True, True, False]
@@ -154,7 +154,7 @@ def test_rate_limit_guard_refills_and_caps_at_capacity() -> None:
     assert guard.allow("client-1") is True
     assert guard.allow("client-1") is False
     assert guard.remaining("client-1") == 0
-    time.sleep(0.06)
+    advance_rate_limiter_clock(guard._native, 0.06)
     assert guard.remaining("client-1") == 2
     assert guard.reset_after("client-1") == 0.0
     assert [guard.allow("client-1") for _ in range(3)] == [True, True, False]
@@ -177,7 +177,7 @@ def test_rate_limit_guard_fails_closed_at_max_keys_until_refill() -> None:
     assert refilling.allow("client-a") is True
     assert refilling.allow("client-b") is True
     assert refilling.allow("client-c") is False
-    time.sleep(0.03)
+    advance_rate_limiter_clock(refilling._native, 0.03)
     assert refilling.allow("client-c") is True
 
 

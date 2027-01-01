@@ -11,7 +11,6 @@ from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Annotated, Any, Final, NoReturn, Union, cast, get_args, get_origin
 
 import msgspec
-from msgspec.inspect import is_struct
 
 from vertebra.agent.core.context import (
     AgentContext,
@@ -1345,7 +1344,7 @@ class ToolHandlers(CoreBase):
         if isinstance(raw_result, (TextContent, BlobContent, ResourceLinkContent, EmbeddedResourceContent)):
             return {"content": [self._format_content(raw_result)], "isError": is_error}
 
-        if is_struct(raw_result):
+        if isinstance(raw_result, msgspec.Struct):
             encoded = encode_json_bytes(raw_result)
             structured = decode_json(encoded)
             content.append({"type": "text", "text": encoded.decode("utf-8")})

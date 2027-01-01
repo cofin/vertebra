@@ -534,6 +534,7 @@ known-first-party = ["vertebra"]
 [tool.pytest.ini_options]
 addopts = ["-p", "no:anyio", "--strict-markers", "--strict-config"]
 xfail_strict = true
+norecursedirs = [".git", ".venv", ".mypy_cache", ".pytest_cache", ".ruff_cache", "node_modules", "dist", "target", "crates", "js", "site", ".*"]
 testpaths = ["tests"]
 pythonpath = [".", "python"]
 markers = [

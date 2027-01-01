@@ -655,7 +655,37 @@ class InMemoryRESPQueueStoreDriver:
             return 1 if self.kv.pop(str(parts[1]), None) is not None else 0
         if cmd == "ZRANGE":
             ordered = sorted(self.zsets[str(parts[1])].items(), key=lambda pair: (pair[1], pair[0]))
+            if len(parts) >= 4:
+                length = len(ordered)
+                start = int(parts[2])
+                stop = int(parts[3])
+                if start < 0:
+                    start = max(0, length + start)
+                if stop < 0:
+                    stop = length + stop
+                ordered = [] if (start >= length or stop < start) else ordered[start : min(stop + 1, length)]
             return [x for m, s in ordered for x in (m, s)] if "WITHSCORES" in parts else [m for m, _ in ordered]
+        if cmd == "ZRANGEBYSCORE":
+            ordered = sorted(self.zsets[str(parts[1])].items(), key=lambda pair: (pair[1], pair[0]))
+            min_raw = str(parts[2])
+            max_raw = str(parts[3])
+            min_excl = min_raw.startswith("(")
+            max_excl = max_raw.startswith("(")
+            min_val = float(min_raw[1:] if min_excl else min_raw)
+            max_val = float(max_raw[1:] if max_excl else max_raw)
+            filtered = [
+                (m, s)
+                for m, s in ordered
+                if ((s > min_val) if min_excl else (s >= min_val)) and ((s < max_val) if max_excl else (s <= max_val))
+            ]
+            tail = [str(p) for p in parts[4:]]
+            upper_tail = [p.upper() for p in tail]
+            if "LIMIT" in upper_tail:
+                lim_idx = upper_tail.index("LIMIT")
+                offset = max(0, int(tail[lim_idx + 1]))
+                count = int(tail[lim_idx + 2])
+                filtered = [] if count == 0 else (filtered[offset:] if count < 0 else filtered[offset : offset + count])
+            return [x for m, s in filtered for x in (m, s)] if "WITHSCORES" in upper_tail else [m for m, _ in filtered]
         msg = f"Unsupported command {cmd}"
         raise NotImplementedError(msg)
 

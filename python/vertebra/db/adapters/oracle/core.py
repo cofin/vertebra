@@ -10,7 +10,6 @@ from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Final, Literal
 
 import msgspec
-from msgspec.inspect import is_struct
 
 import vertebra._vertebra as _vertebra_mod
 from vertebra._vertebra import VectorView
@@ -520,7 +519,7 @@ class OracleCore:
             return value.bytes if enable_uuid else str(value)
         if isinstance(value, VectorView):
             return OracleCore.encode_vector(value)
-        if isinstance(value, dict) or is_struct(value):
+        if isinstance(value, (dict, msgspec.Struct)):
             return OracleCore.encode_oson(value)
         return value
 

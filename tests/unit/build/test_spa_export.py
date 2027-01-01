@@ -867,7 +867,7 @@ output = "sw.js"
     result = CliRunner().invoke(build_cmd, ["--target", "static"])
 
     assert result.exit_code == 0, result.output
-    output = tmp_path / "src" / "py" / "app" / "static" / "dist"
+    output = tmp_path / "python" / "app" / "static" / "dist"
     entry_bundle = next(output.glob("main-*.js")).read_text(encoding="utf-8")
     assert "from-src-js-node-modules" in entry_bundle
     assert "shadowed-caller-pkg" not in entry_bundle

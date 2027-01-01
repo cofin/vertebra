@@ -5,14 +5,12 @@ from collections.abc import Iterable, Mapping, Sequence
 from types import GenericAlias
 from typing import Any, Final, cast
 
-from msgspec.inspect import is_struct_type
-
 from vertebra._vertebra import hydrate_one_vectorcall, hydrate_rows_vectorcall, orm_to_struct_vectorcall
 from vertebra.typing import LazyLoadError
 from vertebra.utils.schema import can_vectorcall_hydrate_schema, to_schema
 from vertebra.utils.serializers import get_pydantic_type_adapter
 from vertebra.utils.serializers.pydantic import get_pydantic_validator
-from vertebra.utils.type_guards import is_dataclass, is_pydantic_model
+from vertebra.utils.type_guards import is_dataclass, is_msgspec_struct_type, is_pydantic_model
 from vertebra.utils.weak_cache import CopyOnWriteBoundedCache
 
 __all__ = (
@@ -56,7 +54,7 @@ def model_to_struct[T](
                 else {name: instance[name] for name in field_names if name in instance}
             )
             return cast("T", validator.validate_python(projected))
-        if is_struct_type(target_cls):
+        if is_msgspec_struct_type(target_cls):
             if fields is not None:
                 return to_schema(
                     {name: instance[name] for name in field_names if name in instance},
@@ -80,7 +78,7 @@ def model_to_struct[T](
         if fields is None and is_pydantic_model(target_cls) and not is_dataclass(target_cls):
             return cast("T", validator.validate_python(instance, from_attributes=True))
         return cast("T", validator.validate_python({name: getattr(instance, name) for name in field_names}))
-    if is_struct_type(target_cls):
+    if is_msgspec_struct_type(target_cls):
         if fields is not None:
             return to_schema({name: getattr(instance, name) for name in field_names}, schema_type=struct_type)
         source_obj: object = instance
@@ -117,7 +115,7 @@ def models_to_structs[T](
             "list[T]",
             adapter.validate_python([{name: getattr(inst, name) for name in field_names} for inst in items]),
         )
-    if is_struct_type(target_cls):
+    if is_msgspec_struct_type(target_cls):
         if fields is not None:
             return cast(
                 "list[T]",
@@ -164,7 +162,7 @@ def rows_to_structs[T](
             "list[T]",
             adapter.validate_python([dict(zip(field_names, row, strict=False)) for row in seq_rows]),
         )
-    if is_struct_type(target_cls):
+    if is_msgspec_struct_type(target_cls):
         if isinstance(first, Mapping):
             mapping_rows = cast("Sequence[Mapping[str, Any]]", rows)
             if columns is not None:

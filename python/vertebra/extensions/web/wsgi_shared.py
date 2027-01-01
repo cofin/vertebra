@@ -4,9 +4,8 @@ import inspect
 from collections.abc import Mapping, Sequence
 from typing import Any, get_type_hints
 
-from msgspec.inspect import is_struct_type
-
 from vertebra.utils.serializers import schema_components
+from vertebra.utils.type_guards import is_msgspec_struct_type
 
 __all__ = (
     "build_openapi_operation",
@@ -24,7 +23,7 @@ def schema_for_type(tp: Any) -> dict[str, Any]:
         return {"type": "boolean"}
     if tp is str:
         return {"type": "string"}
-    if is_struct_type(tp):
+    if is_msgspec_struct_type(tp):
         schemas, defs = schema_components((tp,))
         out = dict(schemas[0])
         if defs:

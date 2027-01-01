@@ -25,6 +25,7 @@ TAURI_TARGET_ENV: str = "VERTEBRA_TAURI_TARGET"
 
 _PROTECTED_TOP_LEVEL_DIRS: tuple[str, ...] = (
     "src",
+    "python",
     "public",
     ".git",
     "node_modules",

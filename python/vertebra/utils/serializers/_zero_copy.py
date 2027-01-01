@@ -7,7 +7,6 @@ import threading
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, cast
 
 import msgspec
-from msgspec.inspect import is_struct_type
 
 from vertebra._vertebra import (
     hydrate_one_vectorcall,
@@ -26,6 +25,7 @@ from vertebra.utils.serializers.pydantic import (
     get_pydantic_type_adapter,
     is_pydantic_schema_type,
 )
+from vertebra.utils.type_guards import is_msgspec_struct_type
 from vertebra.utils.weak_cache import CopyOnWriteBoundedCache
 
 if TYPE_CHECKING:
@@ -344,7 +344,7 @@ class TypeCodecRegistry:
         json_dec: Callable[[Any], Any]
         mp_dec: Callable[[Any], Any]
 
-        if is_struct_type(target_type):
+        if is_msgspec_struct_type(target_type):
             json_dec = msgspec.json.Decoder(target_type).decode
             mp_dec = msgspec.msgpack.Decoder(target_type, dec_hook=normalize_msgpack_dec_value).decode
             return TypeCodecPlan(

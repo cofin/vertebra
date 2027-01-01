@@ -1479,6 +1479,9 @@ def test_vertebra_plugin_binds_installed_litestar_bases() -> None:
     assert isinstance(plugin, VertebraPlugin)
     assert isinstance(plugin, InitPlugin)
     assert isinstance(plugin, CLIPlugin)
+    assert type(plugin) is VertebraPlugin
+    app = Litestar(plugins=[plugin])
+    assert app.plugins.get(VertebraPlugin) is plugin
 
 
 @pytest.mark.parametrize("mode", ["plain_v3", "cli_inherits_init", "missing_module"])

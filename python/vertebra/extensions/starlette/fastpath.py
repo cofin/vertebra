@@ -2,7 +2,7 @@
 
 from typing import TYPE_CHECKING, Any, ClassVar, Self, cast
 
-from msgspec.inspect import is_struct
+import msgspec
 
 from vertebra.extensions.web.asgi_headers import set_content_length
 from vertebra.extensions.web.asgi_plugin import AsgiRouterTable as RouterTable
@@ -222,7 +222,7 @@ async def dispatch_handler_direct(
     if special is not None:
         return _strip_head_body(special, method)
 
-    if isinstance(response, (dict, list)) or is_struct(response):
+    if isinstance(response, (dict, list, msgspec.Struct)):
         payload = encode_json_bytes(response)
         return _strip_head_body(
             (

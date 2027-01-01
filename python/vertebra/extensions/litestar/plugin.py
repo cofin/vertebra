@@ -91,19 +91,9 @@ def _resolve_litestar_cli_builder() -> "LitestarCliBuilder | None":
 
 
 class VertebraPlugin:
-    """Litestar plugin enabling zero-GIL Rust offload, direct handler dispatch, and CLI lifespans.
-
-    Because Litestar plugin bases are bound dynamically when ``litestar.plugins`` is imported,
-    retrieve the active instance via ``app.plugins.get("VertebraPlugin")`` or
-    ``app.state["vertebra_plugin"]`` rather than ``app.plugins.get(VertebraPlugin)``.
-    """
+    """Litestar plugin enabling zero-GIL Rust offload, direct handler dispatch, and CLI lifespans."""
 
     __slots__ = ("_compiled_routes", "_config", "_finalize_lock", "_finalized_app", "_offload_plan", "_router_table")
-
-    def __new__(cls, *args: Any, **kwargs: Any) -> Self:
-        """Lazily bind Litestar InitPlugin and CLIPlugin bases without eager module imports."""
-        _ = (args, kwargs)
-        return super().__new__(_resolve_plugin_subclass(cls))
 
     def __init__(self, config: VertebraConfig | None = None) -> None:
         framework_stores._register_stores()

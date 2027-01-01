@@ -178,7 +178,8 @@ def register_plugin(app: "Vertebra", target: Any) -> None:
             if app._dependency_context is not None:
                 app._dependency_context.rebind_registry(new_registry)
             app._dependency_registry = new_registry
-            app._procedure_router._di_registry = new_registry
+            if app._procedure_router is not None:
+                app._procedure_router._di_registry = new_registry
     except Exception:
         app._plugins = prev_plugins
         raise
@@ -228,7 +229,7 @@ def register_plugin(app: "Vertebra", target: Any) -> None:
         else CrossOriginIsolationPolicy(mode=live_config.cross_origin_isolation)
     )
 
-    if app._guards != prev_guards:
+    if app._guards != prev_guards and app._procedure_router is not None:
         app._procedure_router.rebind_guards(app._guards)
 
     if (

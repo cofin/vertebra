@@ -8,7 +8,6 @@ import logging
 from typing import TYPE_CHECKING, Any, cast, get_args, get_origin, get_type_hints
 
 import msgspec
-from msgspec.inspect import is_struct_type
 
 from vertebra._vertebra import encode_gemini_embed_grpc_response_frame
 from vertebra.agent.core.context import AgentContext, bind_agent_context, reset_agent_context
@@ -51,6 +50,7 @@ from vertebra.utils.serializers import (
     encode_msgpack_bytes,
 )
 from vertebra.utils.text import pascalize
+from vertebra.utils.type_guards import is_msgspec_struct_type
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Coroutine, Generator, Sequence
@@ -721,7 +721,7 @@ class GrpcServiceRegistry:
             except Exception as exc:
                 raise GrpcError(GrpcStatus.INVALID_ARGUMENT, str(exc)) from exc
         if codec == "json":
-            if is_struct_type(msg_cls):
+            if is_msgspec_struct_type(msg_cls):
                 try:
                     return decode_json(payload, type=msg_cls)
                 except (msgspec.DecodeError, msgspec.ValidationError, ValueError) as exc:
@@ -745,7 +745,7 @@ class GrpcServiceRegistry:
             registered = self._proto_codecs.get(msg_cls)
             return bytes(registered[0](obj) if registered is not None else obj.SerializeToString())
         if codec == "json":
-            if is_struct_type(msg_cls):
+            if is_msgspec_struct_type(msg_cls):
                 return encode_json_bytes(obj)
             if _is_google_protobuf_type(msg_cls):
                 rendered: str = _require_protobuf_json_format().MessageToJson(obj, indent=None)
@@ -785,9 +785,9 @@ class GrpcServiceRegistry:
         if supported is None:
             supported = {
                 "proto": self._supports_protobuf(spec.input_type) and self._supports_protobuf(spec.output_type),
-                "msgpack": is_struct_type(spec.input_type) and is_struct_type(spec.output_type),
-                "json": (is_struct_type(spec.input_type) or _is_google_protobuf_type(spec.input_type))
-                and (is_struct_type(spec.output_type) or _is_google_protobuf_type(spec.output_type)),
+                "msgpack": is_msgspec_struct_type(spec.input_type) and is_msgspec_struct_type(spec.output_type),
+                "json": (is_msgspec_struct_type(spec.input_type) or _is_google_protobuf_type(spec.input_type))
+                and (is_msgspec_struct_type(spec.output_type) or _is_google_protobuf_type(spec.output_type)),
             }
             self._supported_codecs[spec.full_path] = supported
         if requested_codec in supported:
@@ -1105,11 +1105,11 @@ def _unwrap_stream_type(annotation: Any) -> tuple[bool, type[Any]]:
                 f"Streaming gRPC annotation {annotation!r} must specify a msgspec.Struct or Protobuf item type"
             )
         inner = args[0]
-        if is_struct_type(inner) or _is_protobuf_type(inner):
+        if is_msgspec_struct_type(inner) or _is_protobuf_type(inner):
             return True, inner
         raise TypeError(f"Streaming gRPC item type {inner!r} must be a msgspec.Struct or Protobuf message class")
 
-    if is_struct_type(annotation) or _is_protobuf_type(annotation):
+    if is_msgspec_struct_type(annotation) or _is_protobuf_type(annotation):
         return False, annotation
 
     raise TypeError(

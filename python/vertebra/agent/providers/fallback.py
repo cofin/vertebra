@@ -139,8 +139,17 @@ class FallbackModelProvider(BatchStreamMixin):
             next_map[self_ref] = idx
         _ACTIVE_INDICES.set(next_map or None)
 
+    def _clear_active_index(self) -> None:
+        current = _ACTIVE_INDICES.get()
+        if not current:
+            return
+        self_ref = weakref.ref(self)
+        next_map = {ref: val for ref, val in current.items() if ref is not self_ref and ref() is not None}
+        _ACTIVE_INDICES.set(next_map or None)
+
     async def aclose(self) -> None:
-        """Close every wrapped provider quietly."""
+        """Close every wrapped provider quietly and clear this provider's active failover index."""
+        self._clear_active_index()
         for provider in self._providers:
             await aclose_quietly(provider)
 

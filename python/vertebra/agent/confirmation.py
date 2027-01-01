@@ -11,7 +11,6 @@ from functools import partial
 from typing import Any, Literal, Protocol, cast
 
 import msgspec
-from msgspec.inspect import is_struct
 
 from vertebra.agent.core.validation import require_positive_finite, require_positive_int
 from vertebra.cache import SyncCacheStore
@@ -468,7 +467,7 @@ class SyncConfirmationGate:
             return len(left) == len(right) and all(
                 item in right_items and SyncConfirmationGate.arguments_equal(item, right_items[item]) for item in left
             )
-        if is_struct(left):
+        if isinstance(left, msgspec.Struct):
             return all(
                 SyncConfirmationGate.arguments_equal(getattr(left, field_name), getattr(right, field_name))
                 for field_name in type(left).__struct_fields__

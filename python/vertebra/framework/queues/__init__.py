@@ -2,7 +2,6 @@
 
 from typing import TYPE_CHECKING
 
-from vertebra.framework.queues.task import task
 from vertebra.utils.module_loader import lazy_exports
 
 if TYPE_CHECKING:
@@ -98,7 +97,7 @@ if TYPE_CHECKING:
         CronScheduler,
     )
     from vertebra.framework.queues.service import QueueService
-    from vertebra.framework.queues.task import (
+    from vertebra.framework.queues.tasks import (
         ScheduleConfig,
         Task,
         TaskResult,
@@ -110,6 +109,7 @@ if TYPE_CHECKING:
         load_task_modules,
         reset_default_queue_service,
         set_default_queue_service,
+        task,
     )
 
 __all__ = (
@@ -242,11 +242,11 @@ _EXPORT_MAP: dict[str, tuple[str, str]] = {
     "QueuedBackgroundTask": ("vertebra.framework.queues.background", "QueuedBackgroundTask"),
     "RedisQueueBackend": ("vertebra.framework.queues.backends.redis", "RedisQueueBackend"),
     "SQLiteQueueBackend": ("vertebra.framework.queues.backends.sqlite", "SQLiteQueueBackend"),
-    "ScheduleConfig": ("vertebra.framework.queues.task", "ScheduleConfig"),
+    "ScheduleConfig": ("vertebra.framework.queues.tasks", "ScheduleConfig"),
     "SharedQueueBackend": ("vertebra.framework.queues.backends.core", "SharedQueueBackend"),
     "SpannerQueueBackend": ("vertebra.framework.queues.backends.spanner", "SpannerQueueBackend"),
     "SyncRESPStreamClient": ("vertebra.framework.queues.backends.resp", "SyncRESPStreamClient"),
-    "Task": ("vertebra.framework.queues.task", "Task"),
+    "Task": ("vertebra.framework.queues.tasks", "Task"),
     "TaskDef": ("vertebra.framework.queues.base", "TaskDef"),
     "TaskEnvelope": ("vertebra.framework.queues.base", "TaskEnvelope"),
     "TaskExecutionContext": ("vertebra.framework.queues.events", "TaskExecutionContext"),
@@ -256,7 +256,7 @@ _EXPORT_MAP: dict[str, tuple[str, str]] = {
     "TaskListPage": ("vertebra.framework.queues.base", "TaskListPage"),
     "TaskRecord": ("vertebra.framework.queues.base", "TaskRecord"),
     "TaskReleasedError": ("vertebra.framework.queues.base", "TaskReleasedError"),
-    "TaskResult": ("vertebra.framework.queues.task", "TaskResult"),
+    "TaskResult": ("vertebra.framework.queues.tasks", "TaskResult"),
     "TaskResultRecord": ("vertebra.framework.queues.base", "TaskResultRecord"),
     "TaskRetryPolicy": ("vertebra.framework.queues.base", "TaskRetryPolicy"),
     "TaskStatus": ("vertebra.framework.queues.base", "TaskStatus"),
@@ -266,16 +266,16 @@ _EXPORT_MAP: dict[str, tuple[str, str]] = {
     "attach_queue_service": ("vertebra.framework.queues._asgi", "attach_queue_service"),
     "beat": ("vertebra.framework.queues.events", "beat"),
     "bind_task_context": ("vertebra.framework.queues.events", "bind_task_context"),
-    "clear_task_registry": ("vertebra.framework.queues.task", "clear_task_registry"),
-    "discover_tasks": ("vertebra.framework.queues.task", "discover_tasks"),
+    "clear_task_registry": ("vertebra.framework.queues.tasks", "clear_task_registry"),
+    "discover_tasks": ("vertebra.framework.queues.tasks", "discover_tasks"),
     "format_sse_event": ("vertebra.framework.queues.events", "format_sse_event"),
     "get_current_task_context": ("vertebra.framework.queues.events", "get_current_task_context"),
-    "get_default_queue_service": ("vertebra.framework.queues.task", "get_default_queue_service"),
+    "get_default_queue_service": ("vertebra.framework.queues.tasks", "get_default_queue_service"),
     "get_queue_service": ("vertebra.framework.queues._asgi", "get_queue_service"),
-    "get_scheduled_tasks": ("vertebra.framework.queues.task", "get_scheduled_tasks"),
-    "get_task_registry": ("vertebra.framework.queues.task", "get_task_registry"),
+    "get_scheduled_tasks": ("vertebra.framework.queues.tasks", "get_scheduled_tasks"),
+    "get_task_registry": ("vertebra.framework.queues.tasks", "get_task_registry"),
     "job_cancelled": ("vertebra.framework.queues.base", "job_cancelled"),
-    "load_task_modules": ("vertebra.framework.queues.task", "load_task_modules"),
+    "load_task_modules": ("vertebra.framework.queues.tasks", "load_task_modules"),
     "non_retryable": ("vertebra.framework.queues.base", "non_retryable"),
     "parse_lanes": ("vertebra.framework.queues.runner", "parse_lanes"),
     "publish_task_event": ("vertebra.framework.queues.events", "publish_task_event"),
@@ -283,9 +283,10 @@ _EXPORT_MAP: dict[str, tuple[str, str]] = {
     "publish_task_progress": ("vertebra.framework.queues.events", "publish_task_progress"),
     "queue_lifespan": ("vertebra.framework.queues._asgi", "queue_lifespan"),
     "require_current_task_context": ("vertebra.framework.queues.events", "require_current_task_context"),
-    "reset_default_queue_service": ("vertebra.framework.queues.task", "reset_default_queue_service"),
+    "reset_default_queue_service": ("vertebra.framework.queues.tasks", "reset_default_queue_service"),
     "run_oneshot": ("vertebra.framework.queues.runner", "run_oneshot"),
-    "set_default_queue_service": ("vertebra.framework.queues.task", "set_default_queue_service"),
+    "set_default_queue_service": ("vertebra.framework.queues.tasks", "set_default_queue_service"),
+    "task": ("vertebra.framework.queues.tasks", "task"),
     "task_identity": ("vertebra.framework.queues.identity", "task_identity"),
 }
 

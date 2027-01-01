@@ -106,7 +106,7 @@ class QueuedBackgroundTask:
         bound = getattr(self._task, "bound_service", None)
         if bound is not None:
             return cast("QueueService", bound)
-        task_mod = ensure_module("vertebra.framework.queues.task")
+        task_mod = ensure_module("vertebra.framework.queues.tasks")
         default_svc: QueueService | None = task_mod.get_default_queue_service()
         if default_svc is not None:
             return default_svc

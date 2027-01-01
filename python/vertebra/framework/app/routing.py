@@ -3,6 +3,7 @@
 import functools
 import inspect
 import os
+import sys
 from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import parse_qsl
@@ -18,7 +19,6 @@ from vertebra.framework.exceptions import (
     RouteNameCollisionError,
 )
 from vertebra.framework.params import coerce_layer_parameters
-from vertebra.framework.routing.procedures import Procedure, ProcedureRouter
 from vertebra.framework.routing.response_cache import (
     CacheExpiration,
     CompiledRouteCache,
@@ -862,9 +862,10 @@ def _format_subscription_stream(
     return _stream()
 
 
-def register_procedure_and_mount(app: "Vertebra", proc: Procedure, *, prefix: str) -> None:
+def register_procedure_and_mount(app: "Vertebra", proc: Any, *, prefix: str) -> None:
     """Register a Procedure in the app's ProcedureRouter and mount its HTTP, SSE, and gRPC endpoints."""
-    bound = app._procedure_router.register(proc)
+    proc_router = app._ensure_procedure_router()
+    bound = proc_router.register(proc)
     norm_prefix = normalize_prefix(prefix) or "/_rpc"
     rpc_path = f"{norm_prefix}/{bound.name}"
     grpc_path = f"/vertebra.rpc.ProcedureService/{bound.name}"
@@ -873,7 +874,7 @@ def register_procedure_and_mount(app: "Vertebra", proc: Procedure, *, prefix: st
     if bound.kind == "subscription":
 
         async def _rpc_subscription_handler(request: Request) -> Any:
-            result = await app._procedure_router.call(
+            result = await proc_router.call(
                 proc_name,
                 None,
                 request=request,
@@ -924,7 +925,7 @@ def register_procedure_and_mount(app: "Vertebra", proc: Procedure, *, prefix: st
         return
 
     async def _rpc_http_handler(request: Request) -> Any:
-        result = await app._procedure_router.call(
+        result = await proc_router.call(
             proc_name,
             None,
             request=request,
@@ -963,16 +964,17 @@ def register_target(app: "Vertebra", target: Any) -> Any:
         for route in target.routes:
             _add_route_unchecked(app, bind_route_path_converters(route, converters=converters))
         for proc in target.procedures:
-            register_procedure_and_mount(app, proc, prefix=app._procedure_router.prefix)
+            register_procedure_and_mount(app, proc, prefix=app._ensure_procedure_router().prefix)
         return target
 
-    if isinstance(target, ProcedureRouter):
+    procs_mod = sys.modules.get("vertebra.framework.routing.procedures")
+    if procs_mod is not None and isinstance(target, procs_mod.ProcedureRouter):
         for proc in target.procedures.values():
             register_procedure_and_mount(app, proc, prefix=target.prefix)
         return target
 
-    if isinstance(target, Procedure):
-        register_procedure_and_mount(app, target, prefix=app._procedure_router.prefix)
+    if procs_mod is not None and isinstance(target, procs_mod.Procedure):
+        register_procedure_and_mount(app, target, prefix=app._ensure_procedure_router().prefix)
         return target
 
     if isinstance(target, Controller):
@@ -984,7 +986,7 @@ def register_target(app: "Vertebra", target: Any) -> Any:
         for route in ctrl_routes:
             _add_route_unchecked(app, bind_route_path_converters(route, converters=converters))
         for proc in ctrl_cls.get_procedures(target):
-            register_procedure_and_mount(app, proc, prefix=app._procedure_router.prefix)
+            register_procedure_and_mount(app, proc, prefix=app._ensure_procedure_router().prefix)
         return target
 
     if isinstance(target, type) and issubclass(target, Controller):
@@ -996,7 +998,7 @@ def register_target(app: "Vertebra", target: Any) -> Any:
         for route in ctrl_routes:
             _add_route_unchecked(app, bind_route_path_converters(route, converters=converters))
         for proc in ctrl_type.get_procedures(None):
-            register_procedure_and_mount(app, proc, prefix=app._procedure_router.prefix)
+            register_procedure_and_mount(app, proc, prefix=app._ensure_procedure_router().prefix)
         return target
 
     if callable(target):
