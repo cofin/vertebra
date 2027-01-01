@@ -24,25 +24,6 @@ Available companion extras:
 
 Install other third-party frameworks or libraries directly alongside `vertebra-server` (for example `uv add vertebra-server litestar sqlalchemy pyarrow uvloop`).
 
-## Quickstart
-
-```python
-from vertebra import Vertebra, get
-
-
-@get("/hello")
-async def hello() -> dict[str, str]:
-    return {"hello": "world"}
-
-
-app = Vertebra(route_handlers=[hello])
-```
-
-```bash
-vtb run app:app --host 0.0.0.0 --port 8000 --workers 4
-vtb dev app:app --port 8000
-```
-
 ## Serving Existing ASGI, WSGI, and RSGI Apps
 
 `vertebra-server` runs unmodified Litestar, FastAPI, Starlette, Flask, and Django applications over HTTP/1.1, HTTP/2, HTTP/3, TLS, WebSockets, and SSE. On free-threaded Python (`3.14t`/`3.15t`) it scales across threads inside one process (`--topology embedded`); on standard GIL-enabled Python it scales across worker processes over lock-free POSIX shared memory (`--topology shm`).
@@ -82,6 +63,25 @@ app = Vertebra(
 ```
 
 For zero-copy Protobuf routes over native ingress framing, register `grpc_unary_route` or `grpc_stream_route` (from `vertebra.extensions.grpc.routes`) on `GrpcPlugin(routes=[...])`.
+
+## Optional Vertebra Web Framework
+
+```python
+from vertebra import Vertebra, get
+
+
+@get("/hello")
+async def hello() -> dict[str, str]:
+    return {"hello": "world"}
+
+
+app = Vertebra(route_handlers=[hello])
+```
+
+```bash
+vtb run app:app --host 0.0.0.0 --port 8000 --workers 4
+vtb dev app:app --port 8000
+```
 
 ## Features
 

@@ -13,7 +13,7 @@
   </p>
 </div>
 
-Vertebra is a monorepo of interconnected Python and Rust packages: core runtime patterns, standalone database and cache drivers, multi-cloud object storage, an HTTP/3 and gRPC server, a web framework, and frontend tooling. Every package works on its own with minimal dependencies, and they share one runtime when you combine them.
+Vertebra is a monorepo of interconnected Python and Rust packages: standalone database and cache drivers, multi-cloud object storage, an HTTP/3 and gRPC server for ASGI, WSGI, and RSGI apps, core runtime patterns, frontend tooling, and an optional web framework. Every package works on its own with minimal dependencies, and they share one runtime when you combine them.
 
 Supports Python 3.12 through 3.15, including free-threaded builds (`3.14t` and `3.15t`), on Linux, macOS, and Windows.
 
@@ -21,10 +21,10 @@ Supports Python 3.12 through 3.15, including free-threaded builds (`3.14t` and `
 
 | Area | Package | Install | What it includes |
 | --- | --- | --- | --- |
-| Core runtime | `vertebra-core` | `uv add vertebra-core` | Shared IPC, cloud auth, HTTP client, DI, caches, and SQLAlchemy and SQLSpec dialects (`msgspec` only). |
-| Server and framework | `vertebra-server` | `uv add vertebra-server` | HTTP/1.1, HTTP/2, HTTP/3, TLS, WebSocket, SSE, and gRPC server for ASGI, WSGI, and RSGI apps, `Vertebra` framework, MCP, A2A, and ACP runtimes, and `vtb` CLI. |
-| Database and cache drivers | `vertebra-<engine>` | `uv add vertebra-postgres` | Standalone sync and async drivers for 15 engines with Arrow support and no C client libraries. |
+| Database and cache drivers | `vertebra-<engine>` | `uv add vertebra-postgres` | Standalone sync and async drivers for 15 engines with Arrow, DB-API 2.0, SQLAlchemy, and SQLSpec support and no C client libraries. |
 | Object storage | `vertebra-storage` | `uv add vertebra-storage` | Sync and async client for S3, GCS, Azure Blob, Cloudflare R2, OCI, HTTP, local files, and in-memory stores with streaming, presigning, and Parquet range reads. |
+| HTTP and gRPC server | `vertebra-server` | `uv add vertebra-server` | Host Litestar, FastAPI, Starlette, Flask, or Django over HTTP/1.1, HTTP/2, HTTP/3, TLS, WebSocket, SSE, and gRPC (ASGI, WSGI, RSGI 2.0), plus `vtb` CLI, MCP, A2A, and ACP runtimes, and the optional `Vertebra` web framework. |
+| Core runtime | `vertebra-core` | `uv add vertebra-core` | Shared IPC, cloud auth, HTTP client, dependency injection, caches, and base contracts (depends only on `msgspec`). |
 | Frontend and client SDK | `vertebra-bundler` | `uv add vertebra-bundler` | Oxc JavaScript, TypeScript, and JSX bundler, CSS minifier, and QuickJS SSR. `@vertebra/client` ships inside `vertebra-server`. |
 
 Every companion package is also available as an extra on `vertebra-server` and `vertebra-core` (for example `uv add "vertebra-server[postgres,storage]"`), and `[pack]` adds single-file executable builds with `vacpack`.
@@ -53,11 +53,22 @@ with SyncObjectStore(MemoryConfig(namespace="exports")) as store:
 
 Driver packages: `vertebra-postgres`, `vertebra-mysql` (MySQL and MariaDB), `vertebra-sqlite`, `vertebra-oracle`, `vertebra-mssql`, `vertebra-duckdb`, `vertebra-bigquery`, `vertebra-spanner`, `vertebra-databricks`, `vertebra-mongodb`, `vertebra-db2`, `vertebra-sybase`, `vertebra-redis`, and `vertebra-valkey`.
 
-## Build or host a web app
+## Serve an ASGI, WSGI, or RSGI app
+
+Host existing Litestar, FastAPI, Starlette, Flask, or Django apps over HTTP/1.1, HTTP/2, HTTP/3, WebSocket, SSE, and gRPC, or mount multiple apps under one server:
 
 ```bash
 uv add vertebra-server
+vtb run myapp:app --host 0.0.0.0 --port 8000 --workers 4
+vtb run flask_app:app --interface wsgi --workers 4
+vtb run litestar_app:app --mount /admin=django_app:application --workers 4
 ```
+
+See [Benchmarks](https://cofin.github.io/vertebra/architecture/benchmarks/) for throughput and latency measurements.
+
+## Build with the optional Vertebra framework
+
+`vertebra-server` also includes a typed Python web framework when you want to write routes directly on the runtime:
 
 ```python
 from vertebra import Request, Response, Vertebra, get
@@ -75,22 +86,14 @@ app = Vertebra(route_handlers=[hello])
 vtb dev app:app --port 8000
 ```
 
-Host existing Litestar, FastAPI, Starlette, Flask, or Django apps over ASGI, WSGI, or RSGI 2.0, or mount multiple apps under one server:
-
-```bash
-vtb run myapp:app --host 0.0.0.0 --port 8000 --workers 4
-vtb run litestar_app:app --mount /admin=django_app:application --workers 4
-```
-
-See [Benchmarks](https://cofin.github.io/vertebra/architecture/benchmarks/) for throughput and latency measurements.
-
 ## Documentation
 
-- [Server, protocols, and framework hosting](https://cofin.github.io/vertebra/usage/server-and-workers/)
 - [Database and cache drivers](https://cofin.github.io/vertebra/usage/databases/)
 - [Object storage backends](https://cofin.github.io/vertebra/usage/storage/)
+- [Server, protocols, and ASGI/WSGI/RSGI hosting](https://cofin.github.io/vertebra/usage/server-and-workers/)
 - [Frontend bundler, SSR, and TypeScript SDK](https://cofin.github.io/vertebra/usage/frontend-and-ssr/)
 - [MCP, A2A, ACP, and agent workflows](https://cofin.github.io/vertebra/usage/agent-protocols/)
+- [Web framework and routing](https://cofin.github.io/vertebra/usage/routing-and-handlers/)
 - [Architecture and benchmarks](https://cofin.github.io/vertebra/architecture/)
 
 ## License

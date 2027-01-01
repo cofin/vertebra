@@ -23,18 +23,18 @@ hide:
   </div>
 </div>
 
-Vertebra is a monorepo of interconnected Python and Rust packages: core runtime patterns, standalone database and cache drivers, multi-cloud object storage, an HTTP/3 and gRPC server, a web framework, and frontend tooling. Every package works on its own with minimal dependencies, and they share one runtime when you combine them.
+Vertebra is a monorepo of interconnected Python and Rust packages: standalone database and cache drivers, multi-cloud object storage, an HTTP/3 and gRPC server for ASGI, WSGI, and RSGI apps, core runtime patterns, frontend tooling, and an optional web framework. Every package works on its own with minimal dependencies, and they share one runtime when you combine them.
 
 ## Packages
 
 | Area | Package | Install | Guide |
 | --- | --- | --- | --- |
-| Core runtime | `vertebra-core` | `uv add vertebra-core` | [Architecture](architecture/runtime-and-ipc.md) · [DI](reference/di.md) · [Caches](reference/cache.md) |
-| Server and framework | `vertebra-server` | `uv add vertebra-server` | [Server and Workers](usage/server-and-workers.md) · [Routing](usage/routing-and-handlers.md) |
 | Database and cache drivers | `vertebra-<engine>` | `uv add vertebra-postgres` | [15 Engines](usage/databases.md) · [Cloud Dialers](usage/cloud-dialers.md) · [SQLSpec and SQLAlchemy](usage/extensions.md) |
 | Object storage | `vertebra-storage` | `uv add vertebra-storage` | [8 Backends](usage/storage.md) · [Parquet and Arrow](usage/storage-parquet-and-orm.md) |
+| HTTP and gRPC server | `vertebra-server` | `uv add vertebra-server` | [ASGI, WSGI, and RSGI Hosting](usage/server-and-workers.md) · [MCP and ACP](usage/agent-protocols.md) · [A2A](usage/a2a-and-workflows.md) |
+| Core runtime | `vertebra-core` | `uv add vertebra-core` | [Architecture](architecture/runtime-and-ipc.md) · [DI](reference/di.md) · [Caches](reference/cache.md) |
 | Frontend and client SDK | `vertebra-bundler` | `uv add vertebra-bundler` | [Bundler and QuickJS SSR](usage/frontend-and-ssr.md) · [TypeScript SDK](usage/typescript-sdk.md) |
-| AI and agents | `vertebra-server` | `uv add vertebra-server` | [MCP and ACP](usage/agent-protocols.md) · [A2A and Workflows](usage/a2a-and-workflows.md) |
+| Optional web framework | `vertebra-server` | `uv add vertebra-server` | [Routing](usage/routing-and-handlers.md) · [DI and Security](usage/framework-features.md) · [Queues and LiveState](usage/queues-and-realtime.md) |
 
 Every companion package is also exposed as an extra on `vertebra-server` and `vertebra-core` (for example `uv add "vertebra-server[postgres,storage]"`). `@vertebra/client` ships inside `vertebra-server` and is served directly without npm.
 
@@ -60,11 +60,16 @@ with SyncObjectStore(MemoryConfig(namespace="exports")) as store:
     payload = store.get("summary.txt")
 ```
 
-Or build an application and host ASGI, WSGI, or RSGI apps on `vertebra-server`:
+Host an existing ASGI, WSGI, or RSGI 2.0 app (Litestar, FastAPI, Starlette, Flask, or Django), or mount apps side by side:
 
 ```bash
 uv add vertebra-server
+vtb run myapp:app --host 0.0.0.0 --port 8000 --workers 4
+vtb run flask_app:app --interface wsgi --workers 4
+vtb run litestar_app:app --mount /admin=django_app:application --workers 4
 ```
+
+Or build directly with the optional `Vertebra` framework:
 
 ```python
 from vertebra import Vertebra, get
@@ -79,7 +84,7 @@ app = Vertebra(route_handlers=[health])
 ```
 
 ```bash
-vtb run app:app --host 127.0.0.1 --port 8000
+vtb dev app:app --port 8000
 ```
 
 ## Documentation
