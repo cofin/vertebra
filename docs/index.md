@@ -29,65 +29,99 @@ Everything is optional. Install only the packages you need with minimal dependen
 
 ## Packages
 
-| Area | Package | Install | Guide |
-| --- | --- | --- | --- |
-| Database and cache drivers | `vertebra-<engine>` | `uv add vertebra-postgres` | [15 Engines](usage/databases.md) · [Cloud Dialers](usage/cloud-dialers.md) · [SQLSpec and SQLAlchemy](usage/extensions.md) |
-| Object storage | `vertebra-storage` | `uv add vertebra-storage` | [8 Backends](usage/storage.md) · [Parquet and Arrow](usage/storage-parquet-and-orm.md) |
-| HTTP and gRPC server | `vertebra-server` | `uv add vertebra-server` | [ASGI, WSGI, and RSGI Hosting](usage/server-and-workers.md) · [MCP and ACP](usage/agent-protocols.md) · [A2A](usage/a2a-and-workflows.md) |
-| Core runtime | `vertebra-core` | `uv add vertebra-core` | [Architecture](architecture/runtime-and-ipc.md) · [DI](reference/di.md) · [Caches](reference/cache.md) |
-| Frontend and client SDK | `vertebra-bundler` | `uv add vertebra-bundler` | [Bundler and QuickJS SSR](usage/frontend-and-ssr.md) · [TypeScript SDK](usage/typescript-sdk.md) |
-| Optional web framework | `vertebra-server` | `uv add vertebra-server` | [Routing](usage/routing-and-handlers.md) · [DI and Security](usage/framework-features.md) · [Queues and LiveState](usage/queues-and-realtime.md) |
+=== "Databases"
 
-Every companion package is also exposed as an extra on `vertebra-server` and `vertebra-core` (for example `uv add "vertebra-server[postgres,storage]"`). `@vertebra/client` ships inside `vertebra-server` and is served directly without npm.
+    Standalone sync and async drivers for 15 database and cache engines with Arrow, DB-API 2.0, SQLAlchemy, and SQLSpec support and no C client libraries.
 
-## Quick start
+    ```bash
+    uv add vertebra-sqlite
+    ```
 
-Use a driver or object store on its own:
+    ```python
+    from vertebra.db import dbapi
 
-```bash
-uv add vertebra-sqlite vertebra-storage
-```
+    with dbapi.connect("sqlite:///:memory:") as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT 1 + 1")
+        total = cursor.fetchone()
+    ```
 
-```python
-from vertebra.db import dbapi
-from vertebra.storage import MemoryConfig, SyncObjectStore
+    Guides: [15 Engines](usage/databases.md) · [Cloud Dialers](usage/cloud-dialers.md) · [SQLSpec and SQLAlchemy](usage/extensions.md)
 
-with dbapi.connect("sqlite:///:memory:") as conn:
-    cursor = conn.cursor()
-    cursor.execute("SELECT 1 + 1")
-    total = cursor.fetchone()
+=== "Object storage"
 
-with SyncObjectStore(MemoryConfig(namespace="exports")) as store:
-    store.put("summary.txt", f"total={total}\n".encode())
-    payload = store.get("summary.txt")
-```
+    Sync and async client for S3, GCS, Azure Blob, Cloudflare R2, OCI, HTTP, local files, and in-memory stores with streaming, presigning, and Parquet range reads.
 
-Host an existing ASGI, WSGI, or RSGI 2.0 app (Litestar, FastAPI, Starlette, Flask, or Django), or mount apps side by side:
+    ```bash
+    uv add vertebra-storage
+    ```
 
-```bash
-uv add vertebra-server
-vtb run myapp:app --host 0.0.0.0 --port 8000 --workers 4
-vtb run flask_app:app --interface wsgi --workers 4
-vtb run litestar_app:app --mount /admin=django_app:application --workers 4
-```
+    ```python
+    from vertebra.storage import MemoryConfig, SyncObjectStore
 
-Or build directly with the optional `Vertebra` framework:
+    with SyncObjectStore(MemoryConfig(namespace="exports")) as store:
+        store.put("summary.txt", b"ok\n")
+        payload = store.get("summary.txt")
+    ```
 
-```python
-from vertebra import Vertebra, get
+    Guides: [8 Backends](usage/storage.md) · [Parquet and Arrow](usage/storage-parquet-and-orm.md)
+
+=== "HTTP and gRPC server"
+
+    Host Litestar, FastAPI, Starlette, Flask, or Django over HTTP/1.1, HTTP/2, HTTP/3, TLS, WebSocket, SSE, and gRPC (ASGI, WSGI, RSGI 2.0), or mount apps side by side. Also includes the `vtb` CLI and MCP, A2A, and ACP runtimes.
+
+    ```bash
+    uv add vertebra-server
+    vtb run myapp:app --host 0.0.0.0 --port 8000 --workers 4
+    vtb run flask_app:app --interface wsgi --workers 4
+    vtb run litestar_app:app --mount /admin=django_app:application --workers 4
+    ```
+
+    Guides: [Server and Workers](usage/server-and-workers.md) · [MCP and ACP](usage/agent-protocols.md) · [A2A](usage/a2a-and-workflows.md) · [Benchmarks](architecture/benchmarks.md)
+
+=== "Core runtime"
+
+    Shared IPC, cloud auth, HTTP client, dependency injection, caches, and base contracts. Depends only on `msgspec`, and is pulled in automatically by every other package.
+
+    ```bash
+    uv add vertebra-core
+    ```
+
+    Guides: [Runtime and IPC](architecture/runtime-and-ipc.md) · [DI](reference/di.md) · [Caches](reference/cache.md)
+
+=== "Frontend and SDK"
+
+    Oxc JavaScript, TypeScript, and JSX bundler, CSS minifier, and QuickJS SSR. `@vertebra/client` ships inside `vertebra-server` and is served directly without npm.
+
+    ```bash
+    uv add vertebra-bundler
+    ```
+
+    Guides: [Bundler and QuickJS SSR](usage/frontend-and-ssr.md) · [TypeScript SDK](usage/typescript-sdk.md)
+
+=== "Web framework"
+
+    Typed Python routing, controllers, dependency injection, OpenAPI, queues, and live state included in `vertebra-server`.
+
+    ```python
+    from vertebra import Vertebra, get
 
 
-@get("/health")
-async def health() -> dict[str, str]:
-    return {"status": "ok"}
+    @get("/health")
+    async def health() -> dict[str, str]:
+        return {"status": "ok"}
 
 
-app = Vertebra(route_handlers=[health])
-```
+    app = Vertebra(route_handlers=[health])
+    ```
 
-```bash
-vtb dev app:app --port 8000
-```
+    ```bash
+    vtb dev app:app --port 8000
+    ```
+
+    Guides: [Routing](usage/routing-and-handlers.md) · [DI and Security](usage/framework-features.md) · [Queues and LiveState](usage/queues-and-realtime.md)
+
+Every companion package is also exposed as an extra on `vertebra-server` and `vertebra-core` (for example `uv add "vertebra-server[postgres,storage]"`).
 
 ## Documentation
 
