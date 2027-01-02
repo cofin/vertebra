@@ -6,7 +6,7 @@ chapter_id: ch07-wire-pgwire-and-delta-sharing
 title: "Shared PG Codecs and vertebra-wire (PGWire + Delta Sharing)"
 description: "Lift pure-Rust PostgreSQL codecs and Arrow row encoders into vertebra-db, create companion crate and wheel vertebra-wire implementing PGWire v3 and Delta Sharing REST servers, and ship Python bindings and docs."
 status: stable
-state: planned
+state: completed
 planning_quality: standard
 planning_degraded_reason: null
 planning_status: complete
@@ -17,13 +17,16 @@ depends_on_chapters:
 replan_trigger: null
 plan_revision: 2
 plan_commit: "9e85026a8"
-current_task: "ch07:t01"
-last_verified_checkpoint: null
-last_reviewed_commit: null
+current_task: null
+last_verified_checkpoint: "3d2bd9b15"
+last_reviewed_commit: 3d2bd9b15
 generated:
   by: "flow/0.30.1"
   at: "2027-01-01T22:30:00Z"
 verified:
+  - by: "agent:code-reviewer"
+    at: "2027-01-02T04:50:00Z"
+    commit: "3d2bd9b15"
   - by: "agent:spec-reviewer"
     at: "2027-01-01T23:21:01Z"
     commit: "9e85026a8"
@@ -121,7 +124,7 @@ This chapter lifts shared PostgreSQL wire codecs out of `vertebra-postgres` into
 - `pub enum PgCodecError { Data(String), Protocol(String) }`: pure-Rust codec error mapped via `From<PgCodecError> for PostgresError` in `crates/vertebra-postgres/src/errors.rs`.
 - Lifted target-kind enums, epoch constants, and decoupled `CodecContext`: lift `IntTargetKind`, `FloatTargetKind`, `StringTargetKind`, `DictKeyType`, `UNIX_TO_PG_EPOCH_DAYS` (`10_957`), `UNIX_TO_PG_EPOCH_MICROS` (`946_684_800_000_000`), `MILLIS_PER_DAY` (`86_400_000`), and pure-Rust `CodecContext` (decoupled from `PostgresConnection` and `postgres-protocol`) into `crates/vertebra-db/src/postgres/` and re-export them in `vertebra-postgres`.
 - `pub struct PgTypeDescriptor { pub oid: u32, pub typlen: i16, pub typmod: i32 }`: returned by `arrow_field_to_pg_type(field: &arrow_schema::Field) -> Result<PgTypeDescriptor, PgCodecError>`.
-- Bounded `VARCHAR(N)` metadata resolution: checks `postgres.typmod` (`i32` parsed directly when paired with `VARCHAR_OID`/`BPCHAR_OID`) or `vertebra.pg.max_length` / `max_length` (`N > 0` -> `oid = VARCHAR_OID (1043)`, `typlen = -1`, `typmod = N + 4`); unbounded UTF-8 maps to `oid = TEXT_OID (25)`, `typlen = -1`, `typmod = -1`; `Decimal128(p, s)` maps to `oid = NUMERIC_OID (1700)`, `typlen = -1`, `typmod = (((p as i32) << 16) | ((s as i32) & 0xFFFF)) + 4`.
+- Bounded `VARCHAR(N)` metadata resolution: checks `postgres.typmod` (`i32` parsed directly when paired with `VARCHAR_OID`/`BPCHAR_OID`) or `vertebra.pg.max_length` / `max_length` (`N > 0` -> `oid = VARCHAR_OID (1043)`, `typlen = -1`, `typmod = N + 4`); unbounded UTF-8 maps to `oid = TEXT_OID (25)`, `typlen = -1`, `typmod = -1`; `Decimal128(p, s)` maps to `oid = NUMERIC_OID (1700)`, `typlen = -1`, `typmod = (((p as i32) << 16) | ((s as i32) & 0x7FF)) + 4`.
 - `BoundBatchEncoder<'a>` (`all(feature = "codecs-pg", feature = "arrow-ffi")`): keeps binary `COPY` tuple encoding untouched for `vertebra-postgres` (`COPY ... FROM STDIN (FORMAT binary)`) with bounded `max_field_bytes` / `max_row_bytes` checks and a pluggable fallback encoder hook for driver-specific composite/array paths.
 - `BoundTextBatchEncoder<'a>` (`all(feature = "codecs-pg", feature = "arrow-ffi")`): encodes `Format::Text` cells directly into `&mut BytesMut` using `itoa`, `ryu`, `pg_days_to_ymd`, `encode_numeric_text`, hex `\x` `BYTEA`, and `t`/`f` booleans with zero per-cell `String` heap allocations.
 - `PgDataRowEncoder<'a>` (`all(feature = "codecs-pg", feature = "arrow-ffi")`): unified PGWire `DataRow` encoder binding a `RecordBatch` once and accepting per-column `column_formats: &[Format]` so a single portal emits all-Text, all-Binary, or mixed per-column `Format::Binary`/`Format::Text` `DataRow` messages directly into `&mut BytesMut` while keeping binary `COPY` tuple encoding in `BoundBatchEncoder` untouched.
@@ -174,7 +177,7 @@ This chapter lifts shared PostgreSQL wire codecs out of `vertebra-postgres` into
 
 ## 3. Documentation & OKF Knowledge Plan
 
-Status: `[0/11 files documented]`
+Status: `[11/11 files documented]`
 
 | Target File | Kind | Owning Task | Update Summary |
 | --- | --- | --- | --- |
@@ -201,10 +204,10 @@ Status: `[0/11 files documented]`
 
 ## 5. Implementation Plan
 
-- [ ] `ch07:t01` — Lift shared PG codecs, `TypeCatalog` core, and `BoundBatchEncoder` into `vertebra-db::postgres` and add text row encoder + `VARCHAR(N)` typmod mapper ([`tasks/t01-lift-pg-codecs-and-arrow-encoders.md`](tasks/t01-lift-pg-codecs-and-arrow-encoders.md))
-- [ ] `ch07:t02` — Scaffold `crates/vertebra-wire` and implement `vertebra_wire::pgwire` server, SCRAM-SHA-256 auth, and portal state machine ([`tasks/t02-scaffold-vertebra-wire-and-pgwire.md`](tasks/t02-scaffold-vertebra-wire-and-pgwire.md))
-- [ ] `ch07:t03` — Implement feature-gated `vertebra_wire::delta_sharing` REST server, auth, and multi-cloud presigning ([`tasks/t03-delta-sharing-rest-server.md`](tasks/t03-delta-sharing-rest-server.md))
-- [ ] `ch07:t04` — Add `python/vertebra/extensions/wire/`, PyO3 bridge, companion wheel manifests, OKF chapter, and user docs ([`tasks/t04-wire-python-bindings-packaging-and-docs.md`](tasks/t04-wire-python-bindings-packaging-and-docs.md))
+- [x] [3d2bd9b] `ch07:t01` — Lift shared PG codecs, `TypeCatalog` core, and `BoundBatchEncoder` into `vertebra-db::postgres` and add text row encoder + `VARCHAR(N)` typmod mapper ([`tasks/t01-lift-pg-codecs-and-arrow-encoders.md`](tasks/t01-lift-pg-codecs-and-arrow-encoders.md))
+- [x] [3d2bd9b] `ch07:t02` — Scaffold `crates/vertebra-wire` and implement `vertebra_wire::pgwire` server, SCRAM-SHA-256 auth, and portal state machine ([`tasks/t02-scaffold-vertebra-wire-and-pgwire.md`](tasks/t02-scaffold-vertebra-wire-and-pgwire.md))
+- [x] [3d2bd9b] `ch07:t03` — Implement feature-gated `vertebra_wire::delta_sharing` REST server, auth, and multi-cloud presigning ([`tasks/t03-delta-sharing-rest-server.md`](tasks/t03-delta-sharing-rest-server.md))
+- [x] [3d2bd9b] `ch07:t04` — Add `python/vertebra/extensions/wire/`, PyO3 bridge, companion wheel manifests, OKF chapter, and user docs ([`tasks/t04-wire-python-bindings-packaging-and-docs.md`](tasks/t04-wire-python-bindings-packaging-and-docs.md))
 
 ### Build Pre-Step (After Rust Changes)
 
@@ -222,9 +225,9 @@ Reserve slow release verification—including `make wire-wheel-check`, `make cor
 
 ## 6. Current State & Remaining Plan Snapshot
 
-- **State**: `planned` (`status: stable`, `plan_revision: 2`, `plan_commit: "9e85026a8"`).
-- **Progress**: `0/4` tasks completed (`ch07:t01` through `ch07:t04` pending).
-- **Next Active Task**: `ch07:t01` (lift shared PG codecs and Arrow binary/text row encoders into `crates/vertebra-db/src/postgres/`).
+- **State**: `completed` (`status: stable`, `plan_revision: 2`, `plan_commit: "9e85026a8"`, `last_verified_checkpoint: "3d2bd9b15"`, `last_reviewed_commit: "3d2bd9b15"`).
+- **Progress**: `4/4` tasks completed (`#722` and `#723` resolved).
+- **Next Active Task**: None (chapter completed and verified).
 
 [^pg-encoder]: `crates/vertebra-postgres/src/arrow/import/encoder.rs::BoundBatchEncoder` — Zero-allocation Arrow-to-PostgreSQL binary row encoder.
 [^pg-numeric]: `crates/vertebra-postgres/src/codecs/numeric.rs::encode_decimal128_binary` — PostgreSQL base-10000 `NUMERIC` binary and text codecs.

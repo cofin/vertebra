@@ -14,9 +14,9 @@ generated:
   by: flow/0.30.1
   at: "2027-01-02T04:05:00Z"
 verified:
-  - by: agent:executor
-    at: "2027-01-02T04:05:00Z"
-    commit: "f7613b2a1"
+  - by: agent:code-reviewer
+    at: "2027-01-02T04:50:00Z"
+    commit: "3d2bd9b15"
 sources:
   - id: db-pg-arrow-encode
     resource: repo:crates/vertebra-db/src/postgres/arrow_encode.rs::PgDataRowEncoder
