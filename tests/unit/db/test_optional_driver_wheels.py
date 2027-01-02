@@ -48,6 +48,7 @@ from vertebra.db.adapters.sqlite import AsyncSQLiteDriver, SyncSQLiteDriver
 from vertebra.db.adapters.sybase import AsyncSybaseDriver, SyncSybaseDriver
 from vertebra.db.adapters.sybase.core import SybaseCore
 from vertebra.db.adapters.valkey import AsyncValkeyDriver, SyncValkeyDriver
+from vertebra.extensions.wire import ensure_native_module as wire_ensure_native
 from vertebra.framework.queues.backends.postgres import PostgreSQLQueueBackend
 from vertebra.storage.signing import ensure_native_module as storage_ensure_native
 from vertebra.typing import MissingDependencyError
@@ -148,6 +149,12 @@ SIBLING_WHEEL_MANIFESTS: tuple[tuple[str, str, str, str], ...] = (
         "vertebra.db.adapters.valkey._native",
         "db/adapters/valkey/_native.pyi",
     ),
+    (
+        "vertebra-wire",
+        "crates/vertebra-wire/pyproject.toml",
+        "vertebra.extensions.wire._native",
+        "extensions/wire/_native.pyi",
+    ),
 )
 
 
@@ -196,6 +203,7 @@ def test_vertebra_duckdb_wheel_pyproject_includes_only_duckdb_stub() -> None:
     assert "**/python/vertebra/_testing.py*" in excludes
     assert "**/python/vertebra/build/**" in excludes
     assert "**/python/vertebra/storage/**" in excludes
+    assert "**/python/vertebra/extensions/**" in excludes
     assert any("bigquery" in pat and "duckdb" not in pat for pat in excludes)
 
 
@@ -421,6 +429,12 @@ _OPTIONAL_NATIVE_MISSING_PROBES: tuple[tuple[str, str, str, Callable[[], Any]], 
         "vertebra-core[valkey]",
         AsyncValkeyDriver,
     ),
+    (
+        "wire",
+        "vertebra.extensions.wire._native",
+        "vertebra-core[wire]",
+        wire_ensure_native,
+    ),
 )
 
 
@@ -480,6 +494,8 @@ def test_optional_wheel_pyproject_isolation_and_exclusions(
     assert "**/python/vertebra/py.typed" in excludes
     assert "**/python/vertebra/_vertebra.pyi" in excludes
     assert "**/python/vertebra/_testing.py*" in excludes
+    if pkg_name != "vertebra-wire":
+        assert "**/python/vertebra/extensions/**" in excludes
     stub_file = _REPO_ROOT / "python" / "vertebra" / own_stub
     assert stub_file.is_file()
 
@@ -521,7 +537,7 @@ def _write_sdist_archive(path: Path, prefix: str, entries: dict[str, bytes]) -> 
 
 @pytest.mark.parametrize(
     "package",
-    ["storage", "bigquery", "databricks", "db2", "spanner", "bundler", "oracle", "postgres"],
+    ["storage", "bigquery", "databricks", "db2", "spanner", "bundler", "oracle", "postgres", "wire"],
 )
 def test_companion_wheel_and_sdist_isolation_verifier(tmp_path: Path, package: CompanionPackage) -> None:
     """verify_wheels accepts clean companion/core archives and rejects leaks or missing stubs."""
@@ -674,6 +690,7 @@ def test_standalone_wheel_verifier_checks_isolation_and_cli(
         "bundler",
         "oracle",
         "postgres",
+        "wire",
         "sqlite",
         "duckdb",
         "mysql",
@@ -798,6 +815,7 @@ _CORE_EXTENSION_FILES: tuple[str, ...] = (
     "vertebra/extensions/sqlspec/__init__.py",
     "vertebra/extensions/alchemy/__init__.py",
     "vertebra/extensions/broker/__init__.py",
+    "vertebra/extensions/wire/__init__.py",
 )
 
 _SERVER_ONLY_EXTENSION_FILES: tuple[str, ...] = (

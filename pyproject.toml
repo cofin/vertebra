@@ -144,6 +144,9 @@ sybase = [
 valkey = [
     "vertebra-valkey==0.14.0",
 ]
+wire = [
+    "vertebra-wire==0.14.0",
+]
 
 [dependency-groups]
 # Fine-grained test subgroups composed into `test`
@@ -315,6 +318,7 @@ vertebra-sqlite = { path = "crates/vertebra-sqlite", editable = true }
 vertebra-storage = { path = "crates/vertebra-storage", editable = true }
 vertebra-sybase = { path = "crates/vertebra-sybase", editable = true }
 vertebra-valkey = { path = "crates/vertebra-valkey", editable = true }
+vertebra-wire = { path = "crates/vertebra-wire", editable = true }
 
 [tool.maturin]
 python-source = "python"

@@ -12,7 +12,9 @@ use vertebra_postgres::config::RawPostgresOptions;
 use vertebra_postgres::errors::PostgresError;
 use vertebra_postgres::result::{Format, PgValue};
 use vertebra_postgres::session::{ExchangeState, SessionHandle};
-use vertebra_postgres::types::{CompositeField, TypeCatalog, TypeInfo, TypeKind};
+use vertebra_postgres::types::{
+    CompositeField, TypeCatalog, TypeCatalogDiscoverExt, TypeInfo, TypeKind,
+};
 
 fn frame(tag: u8, body: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(5 + body.len());

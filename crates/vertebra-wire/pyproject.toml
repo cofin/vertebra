@@ -1,0 +1,81 @@
+[build-system]
+requires = ["maturin>=1.12,<2"]
+build-backend = "maturin"
+
+[project]
+name = "vertebra-wire"
+version = "0.14.0"
+description = "Optional PostgreSQL Wire Protocol v3.0 (PGWire) and Delta Sharing REST server extension for Python."
+readme = "README.md"
+requires-python = ">=3.12"
+license = "MIT"
+authors = [{ name = "Cody Fincher" }]
+keywords = [
+    "vertebra",
+    "wire-protocol",
+    "pgwire",
+    "postgresql",
+    "delta-sharing",
+    "arrow",
+    "apache-arrow",
+    "lakehouse",
+    "presigned-url",
+    "rust",
+    "pyo3",
+    "python",
+    "async",
+    "free-threaded",
+]
+dependencies = ["vertebra-core==0.14.0"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Framework :: AsyncIO",
+    "Intended Audience :: Developers",
+    "Operating System :: MacOS",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
+    "Programming Language :: Python :: Free Threading :: 3 - Stable",
+    "Programming Language :: Python :: Implementation :: CPython",
+    "Programming Language :: Rust",
+    "Topic :: Database",
+    "Topic :: Internet :: WWW/HTTP",
+    "Topic :: Software Development :: Libraries :: Python Modules",
+    "Typing :: Typed",
+]
+
+[project.urls]
+Homepage = "https://cofin.github.io/vertebra/"
+Documentation = "https://cofin.github.io/vertebra/usage/wire-protocols/"
+Repository = "https://github.com/cofin/vertebra/tree/main/crates/vertebra-wire"
+Issues = "https://github.com/cofin/vertebra/issues"
+Changelog = "https://cofin.github.io/vertebra/changelog/"
+
+[tool.maturin]
+python-source = "../../python"
+python-packages = []
+module-name = "vertebra.extensions.wire._native"
+features = ["extension-module", "pgwire", "delta-sharing"]
+include = [
+    { path = "vertebra/extensions/wire/_native.pyi", format = ["sdist", "wheel"] },
+]
+exclude = [
+    "**/__pycache__/**",
+    "**/*.pyc",
+    "**/python/vertebra/**/*.py",
+    "**/python/vertebra/**/*.so",
+    "**/python/vertebra/**/*.pyd",
+    "**/python/vertebra/**/*.dylib",
+    "**/python/vertebra/py.typed",
+    "**/python/vertebra/_vertebra.pyi",
+    "**/python/vertebra/_testing.py*",
+    "**/python/vertebra/framework/**",
+    "**/python/vertebra/server/**",
+    "**/python/vertebra/build/**",
+    "**/python/vertebra/storage/**",
+    "**/python/vertebra/db/**",
+]

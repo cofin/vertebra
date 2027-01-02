@@ -48,8 +48,8 @@ WARN := $(shell printf "$(YELLOW)⚠$(NC)")
 ERROR := $(shell printf "$(RED)✖$(NC)")
 RUST_ENV := $(HOME)/.cargo/env
 DB_EXTENSIONS := mysql bigquery databricks db2 mssql spanner duckdb oracle postgres sqlite redis valkey mongodb sybase
-EXTENSIONS := bundler storage $(DB_EXTENSIONS)
-STUBTEST_MODULES := vertebra._vertebra vertebra._testing vertebra.build._native vertebra.storage._native $(foreach db,$(DB_EXTENSIONS),vertebra.db.adapters.$(db)._native)
+EXTENSIONS := bundler storage wire $(DB_EXTENSIONS)
+STUBTEST_MODULES := vertebra._vertebra vertebra._testing vertebra.build._native vertebra.storage._native vertebra.extensions.wire._native $(foreach db,$(DB_EXTENSIONS),vertebra.db.adapters.$(db)._native)
 WORKSPACE_EXCLUDES := $(addprefix --exclude vertebra-,py test-support $(EXTENSIONS))
 DEV_EXT_FLAGS_mysql := --features test-server
 PY_LINT_PATHS := conftest.py python/vertebra tests tools docs/examples
@@ -237,14 +237,14 @@ define rust_test_env
 endef
 
 define rust_test_run_nextest
-	cargo nextest run --locked --workspace --features tls,http3,compression,gcp,vertebra-mysql/test-server,vertebra-http/otel-otlp --no-fail-fast
-	cargo test --locked --doc --workspace --features tls,http3,compression,gcp,vertebra-mysql/test-server,vertebra-http/otel-otlp
+	cargo nextest run --locked --workspace --features tls,http3,compression,gcp,vertebra-mysql/test-server,vertebra-http/otel-otlp,vertebra-wire/delta-sharing --no-fail-fast
+	cargo test --locked --doc --workspace --features tls,http3,compression,gcp,vertebra-mysql/test-server,vertebra-http/otel-otlp,vertebra-wire/delta-sharing
 	cargo nextest run --locked -p vertebra-http --features tls,compression --lib config::tests
 	cargo nextest run --locked -p vertebra-http --features tls,compression --test it test_run_with_listener_fails_loud_without_http3_feature
 endef
 
 define rust_test_run_cargo
-	cargo test --locked --workspace --features tls,http3,compression,gcp,vertebra-mysql/test-server,vertebra-http/otel-otlp
+	cargo test --locked --workspace --features tls,http3,compression,gcp,vertebra-mysql/test-server,vertebra-http/otel-otlp,vertebra-wire/delta-sharing
 	cargo test --locked -p vertebra-http --features tls,compression --lib config::tests
 	cargo test --locked -p vertebra-http --features tls,compression --test it test_run_with_listener_fails_loud_without_http3_feature
 endef
@@ -452,9 +452,9 @@ rs-coverage:                                        ## Run Rust workspace covera
 		export CARGO_LLVM_COV_TARGET_DIR="$(CURDIR)/target/llvm-cov-target"
 		$(rust_test_env)
 		if command -v cargo-nextest >/dev/null 2>&1; then
-			NEXTEST_HIDE_PROGRESS_BAR="$${NEXTEST_HIDE_PROGRESS_BAR:-1}" NEXTEST_FAILURE_OUTPUT="$${NEXTEST_FAILURE_OUTPUT:-immediate-final}" cargo llvm-cov nextest --locked --workspace --features tls,http3,compression,gcp,vertebra-mysql/test-server,vertebra-http/otel-otlp --no-fail-fast --lcov --output-path lcov.info
+			NEXTEST_HIDE_PROGRESS_BAR="$${NEXTEST_HIDE_PROGRESS_BAR:-1}" NEXTEST_FAILURE_OUTPUT="$${NEXTEST_FAILURE_OUTPUT:-immediate-final}" cargo llvm-cov nextest --locked --workspace --features tls,http3,compression,gcp,vertebra-mysql/test-server,vertebra-http/otel-otlp,vertebra-wire/delta-sharing --no-fail-fast --lcov --output-path lcov.info
 		else
-			cargo llvm-cov --locked --workspace --features tls,http3,compression,gcp,vertebra-mysql/test-server,vertebra-http/otel-otlp --no-fail-fast --lcov --output-path lcov.info
+			cargo llvm-cov --locked --workspace --features tls,http3,compression,gcp,vertebra-mysql/test-server,vertebra-http/otel-otlp,vertebra-wire/delta-sharing --no-fail-fast --lcov --output-path lcov.info
 		fi
 	)
 	uv run --no-sync python tools/scripts/check_coverage_thresholds.py \
@@ -485,7 +485,7 @@ _lint-fix: ts-lint
 	@echo "${INFO} Linting and fixing Rust (Fmt & Clippy)..."
 	@if [ -f "$(RUST_ENV)" ]; then . "$(RUST_ENV)"; fi
 	@(cargo fmt --all)
-	@((cargo clippy --workspace --all-targets --features tls,http3,compression,gcp,vertebra-mysql/test-server,vertebra-http/otel-otlp -- -D warnings || cargo clippy --fix --allow-dirty --allow-staged --workspace --all-targets --features tls,http3,compression,gcp,vertebra-mysql/test-server,vertebra-http/otel-otlp -- -D warnings))
+	@((cargo clippy --workspace --all-targets --features tls,http3,compression,gcp,vertebra-mysql/test-server,vertebra-http/otel-otlp,vertebra-wire/delta-sharing -- -D warnings || cargo clippy --fix --allow-dirty --allow-staged --workspace --all-targets --features tls,http3,compression,gcp,vertebra-mysql/test-server,vertebra-http/otel-otlp,vertebra-wire/delta-sharing -- -D warnings))
 	$(lint_py_check)
 
 .PHONY: lint
@@ -509,7 +509,7 @@ lint-rs:                                            ## Check Rust formatting and
 	@echo "${INFO} Checking Rust (Fmt & Clippy)..."
 	@if [ -f "$(RUST_ENV)" ]; then . "$(RUST_ENV)"; fi
 	@(cargo fmt --all -- --check)
-	@(cargo clippy --locked --workspace --all-targets --features tls,http3,compression,gcp,vertebra-mysql/test-server,vertebra-http/otel-otlp -- -D warnings)
+	@(cargo clippy --locked --workspace --all-targets --features tls,http3,compression,gcp,vertebra-mysql/test-server,vertebra-http/otel-otlp,vertebra-wire/delta-sharing -- -D warnings)
 
 .PHONY: lint-all
 lint-all: lint-ts lint-py stubtest lint-rs review-check ## Check formatting, linting, and types without mutating files (CI)
@@ -822,4 +822,4 @@ _release-finish:
 	@echo "  2. Commit: git commit -S -am 'chore(release): bump to v$$version'"
 	@echo "  3. Push the branch and open a pull request"
 	@echo "  4. After it merges, publish: gh release create v$$version --target main --generate-notes$$prerelease --title v$$version"
-	@echo "     The Release workflow builds every wheel and publishes all 18 packages to PyPI"
+	@echo "     The Release workflow builds every wheel and publishes all 19 packages to PyPI"

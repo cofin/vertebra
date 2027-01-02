@@ -792,7 +792,8 @@ fn extract_py_decimal(py: Python<'_>, obj: &Bound<'_, PyAny>) -> Result<PgNumeri
     if let Ok(exp_str) = exp_obj.extract::<String>() {
         return match exp_str.as_str() {
             "n" => Ok(PgNumeric::NaN),
-            "N" => PgNumeric::from_decimal_parts(negative, &digits, 0, true),
+            "N" => PgNumeric::from_decimal_parts(negative, &digits, 0, true)
+                .map_err(PostgresError::from),
             "F" => Ok(if negative {
                 PgNumeric::NegInf
             } else {
@@ -807,7 +808,7 @@ fn extract_py_decimal(py: Python<'_>, obj: &Bound<'_, PyAny>) -> Result<PgNumeri
     let exponent: i32 = exp_obj.extract::<i32>().map_err(|_| {
         PostgresError::Data("Decimal exponent overflows 32-bit signed integer".to_string())
     })?;
-    PgNumeric::from_decimal_parts(negative, &digits, exponent, false)
+    PgNumeric::from_decimal_parts(negative, &digits, exponent, false).map_err(PostgresError::from)
 }
 
 fn extract_py_datetime(

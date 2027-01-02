@@ -68,6 +68,7 @@ Vertebra names classes, structs, and functions directly after their domain role 
 - [Advanced Alchemy & Cache Limitations](extensions/alchemy-limitations.md) — Process-local query caching, SHM cache key/value size bounds, missing invalidation rings, and Advanced Alchemy compatibility caveats.
 - [Oracle ORDS, 26ai Duality View & Opt-In APEX Integration](extensions/oracle-ords.md) — First-class ORDS REST client, 26ai JSON Relational Duality Views, and opt-in APEX session auth, reactive islands, offline HLC sync, federated queries, and client integration.
 - [gRPC Services & Wire Framing](extensions/grpc.md) — Rust gRPC wire framing, service registration, status codes, and Protobuf schema generation.
+- [Wire Protocols: PGWire v3.0 and Delta Sharing REST](extensions/wire-protocols.md) — Native PostgreSQL Wire Protocol v3.0 (SCRAM-SHA-256, STARTTLS, cursor streaming, cancel routing) and Delta Sharing REST servers (`crates/vertebra-wire`, `vertebra.extensions.wire`).
 - [Codegen, gRPC, Oracle ORDS/APEX, and Broker Limitations](extensions/codegen-grpc-apex-broker-limitations.md) — Operational limits and gaps across `build/codegen`, `extensions/grpc`, `extensions/ords`, and `extensions/broker`.
 
 ## Audit Coverage

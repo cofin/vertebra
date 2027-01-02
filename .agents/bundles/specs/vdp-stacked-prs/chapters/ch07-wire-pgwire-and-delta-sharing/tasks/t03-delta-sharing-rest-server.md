@@ -5,7 +5,7 @@ chapter_id: ch07-wire-pgwire-and-delta-sharing
 title: "Implement Feature-Gated Delta Sharing REST Server"
 description: "Add vertebra_wire::delta_sharing behind Cargo feature delta-sharing implementing all Delta Sharing REST endpoints, NDJSON query responses with predicate/limit/version/timestamp hints, ShareTableProvider, JWKS/Bearer/.share auth, and vertebra-storage presigned URLs."
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: behavior_tdd
 worksheet_format: full
@@ -35,9 +35,12 @@ tests:
 estimated_loc: 1150
 plan_revision: 2
 plan_commit: "9e85026a8"
-claimed_by: null
-claimed_at: null
-commit: null
+claimed_by: "agent:executor"
+claimed_at: "2027-01-02T03:45:00Z"
+commit: "3d2bd9b15"
+last_verified_at: "2027-01-02T04:50:00Z"
+last_verified_commit: "3d2bd9b15"
+verification_evidence: "Implemented feature-gated Delta Sharing REST server (all 8 endpoints, fallible progressive NDJSON /query streaming, JWKS/StaticTokens/.share auth, strict control-char path checks, Slowloris timeouts + TokioTimer, and S3 STS/GCS/Azure UDK/OCI static+dynamic/HMAC presigners); verified via 13/13 unsandboxed unit tests and 3/3 unsandboxed delta_sharing_integration tests (incl. loopback HTTPS)."
 sources:
   - id: http-jwks
     resource: repo:crates/vertebra-http/src/jwks.rs::JwksVerifier

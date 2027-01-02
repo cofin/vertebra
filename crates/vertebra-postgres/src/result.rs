@@ -1,50 +1,12 @@
 //! Owned Rust result and lossless PostgreSQL value models (`QueryResult`, `Column`, `PgValue`).
 
+pub use vertebra_db::postgres::{
+    Format, PG_DATE_NEG_INF, PG_DATE_POS_INF, PG_INTERVAL_NEG_INF, PG_INTERVAL_POS_INF,
+    PG_TIME_MAX_MICROS, PG_TS_NEG_INF, PG_TS_POS_INF, PgNumeric, TemporalKind, VectorKind,
+};
+
 use crate::errors::PostgresError;
 pub use crate::session::TransactionStatus;
-
-/// Maximum valid PostgreSQL `TIME` value (`24:00:00.000000` in microseconds).
-pub const PG_TIME_MAX_MICROS: i64 = 86_400_000_000;
-/// Positive infinity sentinel for PostgreSQL `DATE` (`i32::MAX`).
-pub const PG_DATE_POS_INF: i32 = i32::MAX;
-/// Negative infinity sentinel for PostgreSQL `DATE` (`i32::MIN`).
-pub const PG_DATE_NEG_INF: i32 = i32::MIN;
-/// Positive infinity sentinel for PostgreSQL `TIMESTAMP` and `TIMESTAMPTZ` (`i64::MAX`).
-pub const PG_TS_POS_INF: i64 = i64::MAX;
-/// Negative infinity sentinel for PostgreSQL `TIMESTAMP` and `TIMESTAMPTZ` (`i64::MIN`).
-pub const PG_TS_NEG_INF: i64 = i64::MIN;
-/// Positive infinity sentinel triple `(months, days, microseconds)` for PostgreSQL 18 `INTERVAL`.
-pub const PG_INTERVAL_POS_INF: (i32, i32, i64) = (i32::MAX, i32::MAX, i64::MAX);
-/// Negative infinity sentinel triple `(months, days, microseconds)` for PostgreSQL 18 `INTERVAL`.
-pub const PG_INTERVAL_NEG_INF: (i32, i32, i64) = (i32::MIN, i32::MIN, i64::MIN);
-
-/// PostgreSQL wire format code (`0` = text, `1` = binary).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(i16)]
-pub enum Format {
-    /// Text wire representation (`0`).
-    Text = 0,
-    /// Binary wire representation (`1`).
-    Binary = 1,
-}
-
-impl Format {
-    /// Parse a wire format code (`0` or `1`).
-    pub fn from_code(code: i16) -> Result<Self, PostgresError> {
-        match code {
-            0 => Ok(Self::Text),
-            1 => Ok(Self::Binary),
-            other => Err(PostgresError::Protocol(format!(
-                "invalid PostgreSQL column format code {other}"
-            ))),
-        }
-    }
-
-    /// Return the wire integer code (`0` or `1`).
-    pub const fn code(self) -> i16 {
-        self as i16
-    }
-}
 
 /// Owned column descriptor from a PostgreSQL `RowDescription` frame.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -130,68 +92,6 @@ impl QueryResult {
             transaction_status,
         })
     }
-}
-
-/// Arbitrary-precision PostgreSQL `NUMERIC` value in base-10000 digit groups.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum PgNumeric {
-    /// Finite decimal value with base-10000 `digits` (`0..=9999`), base-10000 `weight`, and display scale `dscale`.
-    Finite {
-        negative: bool,
-        weight: i16,
-        dscale: u16,
-        digits: Vec<i16>,
-    },
-    /// Quiet `NaN`.
-    NaN,
-    /// Positive `Infinity`.
-    PosInf,
-    /// Negative `-Infinity`.
-    NegInf,
-}
-
-impl PgNumeric {
-    /// Construct a [`PgNumeric`] from base-10 digits and a base-10 exponent (matching Python `Decimal.as_tuple()`).
-    pub fn from_decimal_parts(
-        negative: bool,
-        base10_digits: &[u8],
-        exponent: i32,
-        signaling_nan: bool,
-    ) -> Result<Self, PostgresError> {
-        crate::codecs::numeric::numeric_from_decimal_parts(
-            negative,
-            base10_digits,
-            exponent,
-            signaling_nan,
-        )
-    }
-
-    /// Render the exact canonical decimal string preserving `dscale` trailing zeros.
-    pub fn to_canonical_string(&self) -> String {
-        crate::codecs::numeric::encode_numeric_text(self)
-    }
-}
-
-/// Discriminant for PostgreSQL temporal types.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TemporalKind {
-    /// PostgreSQL `DATE` (`OID 1082`).
-    Date,
-    /// PostgreSQL `TIME` (`OID 1083`).
-    Time,
-    /// PostgreSQL `TIMESTAMP WITHOUT TIME ZONE` (`OID 1114`).
-    Timestamp,
-    /// PostgreSQL `TIMESTAMP WITH TIME ZONE` (`OID 1184`).
-    TimestampTz,
-}
-
-/// Discriminant for `pgvector` vector types.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum VectorKind {
-    /// 32-bit float `vector`.
-    Vector,
-    /// 16-bit IEEE-754 float `halfvec`.
-    HalfVec,
 }
 
 /// Owned, lossless PostgreSQL value representation.

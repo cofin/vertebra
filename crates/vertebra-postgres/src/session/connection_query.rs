@@ -8,6 +8,7 @@ use tokio::time::Instant;
 
 use crate::errors::PostgresError;
 use crate::protocol::read_message;
+use crate::types::TypeCatalogDiscoverExt;
 
 use super::statements::{self, StatementKey};
 use super::{CommandBudget, ExchangeState, PostgresConnection, TransactionStatus};

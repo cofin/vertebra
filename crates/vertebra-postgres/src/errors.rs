@@ -2,6 +2,8 @@
 
 use std::fmt;
 
+pub use vertebra_db::postgres::PgCodecError;
+
 #[cfg(feature = "pyo3")]
 use pyo3::exceptions::PyOSError;
 #[cfg(feature = "pyo3")]
@@ -80,6 +82,15 @@ pub enum PostgresError {
     },
     #[error("pipeline failed at operation {}: {}", .0.failing_index, .0.first_error)]
     PipelineAborted(Box<crate::pipeline::PipelineFailure>),
+}
+
+impl From<PgCodecError> for PostgresError {
+    fn from(err: PgCodecError) -> Self {
+        match err {
+            PgCodecError::Data(msg) => Self::Data(msg),
+            PgCodecError::Protocol(msg) => Self::Protocol(msg),
+        }
+    }
 }
 
 impl PostgresError {

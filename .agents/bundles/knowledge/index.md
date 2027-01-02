@@ -86,6 +86,7 @@ Curated current-state engineering documentation for Vertebra (`python/vertebra/`
   - [Advanced Alchemy & Cache Limitations](domains/extensions/alchemy-limitations.md)
   - [Oracle ORDS, 26ai Duality View & Opt-In APEX Integration](domains/extensions/oracle-ords.md)
   - [gRPC Services & Wire Framing](domains/extensions/grpc.md)
+  - [Wire Protocols: PGWire v3.0 and Delta Sharing REST](domains/extensions/wire-protocols.md)
   - [Codegen, gRPC, Oracle APEX, and Broker Limitations](domains/extensions/codegen-grpc-apex-broker-limitations.md)
 - **Audit Coverage**:
   - [Unreviewed Limitations](domains/unreviewed-limitations.md)

@@ -74,7 +74,7 @@ broker = ["arrow-shm", "dep:rustc-hash"]
 codecs-duckdb = ["arrow-shm"]
 codecs-mssql = []
 codecs-oracle = ["dep:bytes"]
-codecs-pg = ["dep:bytes", "dep:half"]
+codecs-pg = ["dep:bytes", "dep:half", "dep:rustc-hash"]
 dialer = [
     "dep:bytes",
     "dep:chrono",

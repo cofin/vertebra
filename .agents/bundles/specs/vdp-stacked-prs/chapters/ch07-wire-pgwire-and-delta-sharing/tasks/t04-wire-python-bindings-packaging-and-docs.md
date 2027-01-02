@@ -5,7 +5,7 @@ chapter_id: ch07-wire-pgwire-and-delta-sharing
 title: "Add Wire Python Package, Wheel Manifests, and Docs"
 description: "Expose vertebra.extensions.wire._native PyO3 bindings and core-owned python/vertebra/extensions/wire/ facades, wire all companion-wheel manifests, release workflow, and tests, and publish OKF wire-protocols.md plus docs/usage/wire-protocols.md."
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: integration_acceptance
 worksheet_format: full
@@ -71,9 +71,12 @@ tests:
 estimated_loc: 950
 plan_revision: 2
 plan_commit: "9e85026a8"
-claimed_by: null
-claimed_at: null
-commit: null
+claimed_by: "agent:executor"
+claimed_at: "2027-01-02T04:00:00Z"
+commit: "3d2bd9b15"
+last_verified_at: "2027-01-02T04:50:00Z"
+last_verified_commit: "3d2bd9b15"
+verification_evidence: "Wired vertebra.extensions.wire._native PyO3 extension, python/vertebra/extensions/wire/, companion wheel manifests (p1: wire) + 16 sibling excludes, release.yaml, runtime.rs, OKF wire-protocols.md, and docs/usage/wire-protocols.md; verified via mypy.stubtest vertebra.extensions.wire._native (0 errors), 310/310 unsandboxed wire/GIL/wheel/packaging pytest tests, check_extras, check_package_metadata, flow okf validate (191/0/0), and make review-check."
 sources:
   - id: root-pyproject
     resource: repo:pyproject.toml

@@ -169,9 +169,15 @@ pub use oracle::{
     decode_oson_payload, encode_oracle_vector_binary, encode_oracle_vector_f32,
     encode_oracle_vector_f64, encode_oracle_vector_i8, encode_oson_payload,
 };
+#[cfg(all(feature = "codecs-pg", feature = "arrow-ffi"))]
+pub use postgres::{
+    BoundBatchEncoder, BoundTextBatchEncoder, PgDataRowEncoder, PgTypeDescriptor,
+    arrow_field_to_pg_type,
+};
 #[cfg(feature = "codecs-pg")]
 pub use postgres::{
-    PGCOPY_SIGNATURE, PoolerMode, compute_worker_pool_budget, decode_pgcopy_binary_rows,
-    encode_pg_jsonb, encode_pgcopy_binary_rows, strip_pg_jsonb_header,
+    CodecContext, CompositeField, Format, PGCOPY_SIGNATURE, PgCodecError, PgNumeric, PoolerMode,
+    TemporalKind, TypeCatalog, TypeInfo, TypeKind, VectorKind, compute_worker_pool_budget,
+    decode_pgcopy_binary_rows, encode_pg_jsonb, encode_pgcopy_binary_rows, strip_pg_jsonb_header,
 };
 pub use temp_secret::TempSecretFile;

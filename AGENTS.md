@@ -1,6 +1,6 @@
 # Vertebra — Agent Instructions
 
-Vertebra is a Python web framework and server powered by a Rust runtime (`vertebra-core`, `vertebra-http`, `vertebra-py`, `vertebra-bundler`, `vertebra-storage`, `vertebra-db`, `vertebra-mysql`, `vertebra-bigquery`, `vertebra-databricks`, `vertebra-db2`, `vertebra-mongodb`, `vertebra-mssql`, `vertebra-spanner`, `vertebra-duckdb`, `vertebra-oracle`, `vertebra-postgres`, `vertebra-sqlite`, `vertebra-sybase`, `vertebra-redis`, `vertebra-valkey`, plus dev-only test-support crate `vertebra-test-support`) and a TypeScript SDK (`@vertebra/client`), supporting Python 3.12–3.15 and free-threaded 3.14t/3.15t.
+Vertebra is a Python web framework and server powered by a Rust runtime (`vertebra-core`, `vertebra-http`, `vertebra-py`, `vertebra-bundler`, `vertebra-storage`, `vertebra-wire`, `vertebra-db`, `vertebra-mysql`, `vertebra-bigquery`, `vertebra-databricks`, `vertebra-db2`, `vertebra-mongodb`, `vertebra-mssql`, `vertebra-spanner`, `vertebra-duckdb`, `vertebra-oracle`, `vertebra-postgres`, `vertebra-sqlite`, `vertebra-sybase`, `vertebra-redis`, `vertebra-valkey`, plus dev-only test-support crate `vertebra-test-support`) and a TypeScript SDK (`@vertebra/client`), supporting Python 3.12–3.15 and free-threaded 3.14t/3.15t.
 
 ## Flow Operational Rule
 
@@ -33,19 +33,19 @@ Commits remain local unless the user explicitly asks for delivery. Never create,
 ```bash
 make setup-env   # Configure public uv, bun/npm, and cargo registries on hosts whose mirrors replace them; no-op elsewhere
 make install     # Fresh setup: destroy .venv + clean, setup-env, pin Python 3.12, uv sync --no-install-local --all-extras --dev --group doc --group polars, bun install/build, make dev
-make dev         # Build non-extension Rust crates and install debug vertebra-server + 17 PyO3 extensions (vertebra._vertebra, vertebra.build._native, vertebra.storage._native, and 14 vertebra.db.adapters.<engine>._native)
-make lint        # Auto-fix TS (Biome), Python (Ruff), Rust (rustfmt + Clippy --features tls,http3,compression,gcp,vertebra-mysql/test-server), and run TS typecheck (tsc --noEmit + tsconfig.test.json) + Mypy + pyright --threads (conftest.py, python/vertebra, tools) + check_extras + check_package_metadata + 17-extension fail-loud stubtest + review-check
-make lint-all    # Composed read-only CI gate (lint-ts lint-py stubtest lint-rs): Biome, tsc --noEmit + tsconfig.test.json, Ruff, Mypy, pyright --threads (conftest.py, python/vertebra, tools), check_extras, check_package_metadata, 17-extension fail-loud stubtest, rustfmt, and Clippy (--features tls,http3,compression,gcp,vertebra-mysql/test-server)
+make dev         # Build non-extension Rust crates and install debug vertebra-server + 18 PyO3 extensions (vertebra._vertebra, vertebra.build._native, vertebra.storage._native, vertebra.extensions.wire._native, and 14 vertebra.db.adapters.<engine>._native)
+make lint        # Auto-fix TS (Biome), Python (Ruff), Rust (rustfmt + Clippy --features tls,http3,compression,gcp,vertebra-mysql/test-server,vertebra-http/otel-otlp,vertebra-wire/delta-sharing), and run TS typecheck (tsc --noEmit + tsconfig.test.json) + Mypy + pyright --threads (conftest.py, python/vertebra, tools) + check_extras + check_package_metadata + 18-extension fail-loud stubtest + review-check
+make lint-all    # Composed read-only CI gate (lint-ts lint-py stubtest lint-rs): Biome, tsc --noEmit + tsconfig.test.json, Ruff, Mypy, pyright --threads (conftest.py, python/vertebra, tools), check_extras, check_package_metadata, 18-extension fail-loud stubtest, rustfmt, and Clippy (--features tls,http3,compression,gcp,vertebra-mysql/test-server,vertebra-http/otel-otlp,vertebra-wire/delta-sharing)
 make review-check # Validate agentic review setup, skills, and manifests
 make review-route # Route changed files to owning review areas and shards (BASE=origin/main)
 flow okf validate --strict --json # Validate OKF v0.3 bundle schemas, frontmatter, repo: citations, and relative links
-make rs-test     # Remove /dev/shm/test-* and /dev/shm/*vertebra*, then run Rust workspace tests (auto-detects cargo nextest via RS_TEST_RUNNER=auto|nextest|cargo; --features tls,http3,compression,gcp,vertebra-mysql/test-server) + non-http3 fail-loud check
+make rs-test     # Remove /dev/shm/test-* and /dev/shm/*vertebra*, then run Rust workspace tests (auto-detects cargo nextest via RS_TEST_RUNNER=auto|nextest|cargo; --features tls,http3,compression,gcp,vertebra-mysql/test-server,vertebra-http/otel-otlp,vertebra-wire/delta-sharing) + non-http3 fail-loud check
 make py-test     # Run Python pytest suite in 3 parallel -n auto --dist loadscope stages (unit isolated from integration) against already-built native extensions (run make dev after Rust changes)
 make <engine>-test # Unified per-engine Rust, stubtest, and Python suite rule for sqlite, duckdb, mysql, mssql, oracle, postgres, redis, valkey, databricks, mongodb, db2, sybase, bigquery, spanner, and datafusion (e.g., make postgres-test, make bigquery-test, make spanner-test, make datafusion-test; make <pkg>-wheel-check verifies wheel isolation)
 make db-conformance # Run live database conformance suite (ENGINE=<duckdb|mysql|mariadb|mssql|oracle|redis|sqlite|valkey|mongodb|db2|sybase|cockroachdb|bigquery|spanner> [VERSION=<v>] required)
 make live-cloud-test # Run opt-in live cloud and GCP integration tests (`-m "live_cloud or live_gcp"`)
 make postgres-bench-check # Run Criterion postgres_native benches in test mode
-make core-wheel-check # Build slim vertebra-core wheel (includes framework-free sqlalchemy/sqlspec/alchemy/broker extensions, storage_common, and sqlalchemy.dialects; plus make server-wheel-check for vertebra-server + vtb run smoke test, and make <pkg>-wheel-check via verify_wheels.py for all 16 companion crates, 18 total wheel checks)
+make core-wheel-check # Build slim vertebra-core wheel (includes framework-free sqlalchemy/sqlspec/alchemy/broker/wire extensions, storage_common, and sqlalchemy.dialects; plus make server-wheel-check for vertebra-server + vtb run smoke test, and make <pkg>-wheel-check via verify_wheels.py for all 17 companion crates, 19 total wheel checks)
 make ts-test     # Run the TypeScript Vitest suite with isolated localstorage
 make ts-coverage # Run TypeScript Vitest V8 coverage gate (vitest.config.ts: lines >= 85, branches >= 80)
 make test        # Run all Rust, Python, and TypeScript test suites

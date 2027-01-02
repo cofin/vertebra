@@ -25,8 +25,8 @@ chapters:
   - ch14-cdc-durable-checkpoints
   - ch15-ords-clean-break-and-api
   - ch16-datafusion-federation
-current_chapter: ch07-wire-pgwire-and-delta-sharing
-current_task: "ch07:t01"
+current_chapter: ch08-wire-arrow-flight-sql
+current_task: "ch08:t01"
 parent_flow: null
 chapter_id: null
 planning_status: complete
@@ -34,13 +34,16 @@ depends_on_chapters: []
 replan_trigger: null
 plan_revision: 2
 plan_commit: "9e85026a8"
-last_verified_checkpoint: "4f63977c1"
-last_reviewed_chapter: ch03-streaming-arrow-wire-vre2
-last_reviewed_commit: "4f63977c1"
+last_verified_checkpoint: "3d2bd9b15"
+last_reviewed_chapter: ch07-wire-pgwire-and-delta-sharing
+last_reviewed_commit: "3d2bd9b15"
 generated:
   by: "flow/0.30.1"
   at: "2027-01-01T22:28:00Z"
 verified:
+  - by: "agent:code-reviewer"
+    at: "2027-01-02T04:50:00Z"
+    commit: "3d2bd9b15"
   - by: "agent:code-reviewer"
     at: "2027-01-02T04:29:00Z"
     commit: "4f63977c1"
@@ -406,7 +409,7 @@ Status: `[19/39 files documented]` (each owning chapter updates its correspondin
 - [x] [48de802] `ch04-ipc-cross-uid-slab-dbrpc` — Add cross-UID broker attach, `ArrowSlabRing` with spill fallback, and cross-process DBRPC (`chapters/ch04-ipc-cross-uid-slab-dbrpc/spec.md`)
 - [x] [f5b9ec4] `ch05-http-lame-duck-h2-otlp` — Add HTTP lame-duck drain, streaming HTTP/2 gRPC pass-through, ALPN config, and Rust OTLP (`chapters/ch05-http-lame-duck-h2-otlp/spec.md`)
 - [x] [d979a13] `ch06-storage-enterprise-signing` — Add S3 STS tokens, Azure User Delegation SAS, and dynamic OCI PAR creation (`chapters/ch06-storage-enterprise-signing/spec.md`)
-- [ ] `ch07-wire-pgwire-and-delta-sharing` — Lift PG codecs to `vertebra-db` and add `vertebra-wire` (`pgwire` + `delta-sharing`) (`chapters/ch07-wire-pgwire-and-delta-sharing/spec.md`)
+- [x] [3d2bd9b] `ch07-wire-pgwire-and-delta-sharing` — Lift PG codecs to `vertebra-db` and add `vertebra-wire` (`pgwire` + `delta-sharing`) (`chapters/ch07-wire-pgwire-and-delta-sharing/spec.md`)
 - [ ] `ch08-wire-arrow-flight-sql` — Add Arrow Flight and Flight SQL server module to `vertebra-wire` over HTTP/2 (`chapters/ch08-wire-arrow-flight-sql/spec.md`)
 - [x] [9ffab3f] `ch09-oracle-ecid-describe-wallet` — Forward Oracle ECID and add `Describe`, wallets/TLS, `proxy_user`, and `session_timezone` (`chapters/ch09-oracle-ecid-describe-wallet/spec.md`)
 - [x] [182b1be] `ch10-bigquery-streaming-jobs-cancel` — Add BigQuery streaming Storage Read, LZ4/ZSTD IPC, `DestinationTableRef`, cancel, and TLS (`chapters/ch10-bigquery-streaming-jobs-cancel/spec.md`)
@@ -429,9 +432,9 @@ Reserve slow release gates (full workspace tests, wheel isolation verification, 
 
 ## 6. Current State & Remaining Plan Snapshot
 
-- **State**: `active` (`status: stable`, `plan_revision: 2`, `plan_commit: "9e85026a8"`, `last_verified_checkpoint: "4f63977c1"`, `last_reviewed_chapter: ch03-streaming-arrow-wire-vre2`, `last_reviewed_commit: "4f63977c1"`).
-- **Progress**: `11/16` chapters completed (`ch01` `#718` at `b28f0f11b`, `ch02` `#733`/`#736` at `4ad1d2188`, `ch03` `#720` at `4f63977c1`, `ch04` `#725` at `48de80298`, `ch05` `#726` at `f5b9ec4d9`, `ch06` `#724` at `d979a1354`, `ch09` `#719`/`#732` at `9ffab3f05`, `ch10` `#721` at `182b1beef`, `ch11` `#735` at `dd33aaeda`, `ch14` `#734` at `b6340af54`, `ch15` `#729`/`#730` at `ae546338e`).
-- **Active Chapter**: `ch07-wire-pgwire-and-delta-sharing` (next stacked chapter in integration queue).
+- **State**: `active` (`status: stable`, `plan_revision: 2`, `plan_commit: "9e85026a8"`, `last_verified_checkpoint: "3d2bd9b15"`, `last_reviewed_chapter: ch07-wire-pgwire-and-delta-sharing`, `last_reviewed_commit: "3d2bd9b15"`).
+- **Progress**: `12/16` chapters completed (`ch01` `#718` at `b28f0f11b`, `ch02` `#733`/`#736` at `4ad1d2188`, `ch03` `#720` at `4f63977c1`, `ch04` `#725` at `48de80298`, `ch05` `#726` at `f5b9ec4d9`, `ch06` `#724` at `d979a1354`, `ch07` `#722`/`#723` at `3d2bd9b15`, `ch09` `#719`/`#732` at `9ffab3f05`, `ch10` `#721` at `182b1beef`, `ch11` `#735` at `dd33aaeda`, `ch14` `#734` at `b6340af54`, `ch15` `#729`/`#730` at `ae546338e`).
+- **Active Chapter**: `ch12-snowflake-driver-and-wheel` (next stacked chapter in integration queue; `ch08`, `ch13`, and `ch16` remaining).
 
 [^root-pyproject]: `pyproject.toml` — Root `vertebra-core` manifest, extras, and tool configuration.
 [^server-pyproject]: `crates/vertebra-http/pyproject.toml` — `vertebra-server` package manifest and wheel include/exclude boundaries.

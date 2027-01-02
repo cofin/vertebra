@@ -5,7 +5,7 @@ chapter_id: ch07-wire-pgwire-and-delta-sharing
 title: "Scaffold vertebra-wire Crate and Implement PGWire v3 Server"
 description: "Create crates/vertebra-wire with modular features and implement vertebra_wire::pgwire covering SSLRequest/CancelRequest/Startup v3.0 demuxing, non-panicking SCRAM-SHA-256 auth, simple and extended query portals streaming ArrowStreamSource, and pluggable catalog/executor traits."
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: behavior_tdd
 worksheet_format: full
@@ -39,9 +39,12 @@ tests:
 estimated_loc: 1500
 plan_revision: 2
 plan_commit: "9e85026a8"
-claimed_by: null
-claimed_at: null
-commit: null
+claimed_by: "agent:executor"
+claimed_at: "2027-01-02T03:30:00Z"
+commit: "3d2bd9b15"
+last_verified_at: "2027-01-02T04:50:00Z"
+last_verified_commit: "3d2bd9b15"
+verification_evidence: "Scaffolded crates/vertebra-wire and implemented PGWire v3.0 server with bounded framing, startup timeouts, STARTTLS ALPN=[], SCRAM-SHA-256 anti-enumeration, portal streaming, and race-free CancelRequest routing; verified via zero-libpython --no-default-features --features pgwire build, clippy, and 9/9 unsandboxed pgwire_integration tests (including tokio-postgres SCRAM/STARTTLS/CancelRequest)."
 sources:
   - id: root-cargo
     resource: repo:Cargo.toml

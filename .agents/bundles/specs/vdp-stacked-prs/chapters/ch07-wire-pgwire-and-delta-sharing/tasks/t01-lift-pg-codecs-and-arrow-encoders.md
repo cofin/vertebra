@@ -5,7 +5,7 @@ chapter_id: ch07-wire-pgwire-and-delta-sharing
 title: "Lift PG Codecs and Arrow Row Encoders to vertebra-db"
 description: "Move pure-Rust PostgreSQL numeric, temporal, OID, TypeCatalog core, and BoundBatchEncoder into crates/vertebra-db/src/postgres/, re-export them in vertebra-postgres with zero behavior change, and add a zero-alloc text row encoder plus bounded VARCHAR(N) typmod mapper."
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: regression_tdd
 worksheet_format: full
@@ -51,9 +51,12 @@ tests:
 estimated_loc: 1100
 plan_revision: 2
 plan_commit: "9e85026a8"
-claimed_by: null
-claimed_at: null
-commit: null
+claimed_by: "agent:executor"
+claimed_at: "2027-01-02T03:00:00Z"
+commit: "3d2bd9b15"
+last_verified_at: "2027-01-02T04:50:00Z"
+last_verified_commit: "3d2bd9b15"
+verification_evidence: "Lifted PG numeric/temporal/OID/TypeCatalog/BoundBatchEncoder codecs and added PgDataRowEncoder/BoundTextBatchEncoder/arrow_field_to_pg_type into vertebra-db::postgres; verified via 66/66 vertebra-db --no-default-features --features codecs-pg,arrow-ffi tests and 68/68 unsandboxed vertebra-postgres unit tests."
 sources:
   - id: db-postgres
     resource: repo:crates/vertebra-db/src/postgres/mod.rs

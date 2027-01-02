@@ -12,6 +12,7 @@ use crate::errors::PostgresError;
 use crate::extended::Parameter;
 use crate::result::{Column, Format, PgValue, QueryResult, TransactionStatus, VectorKind};
 use crate::session::{ExchangeState, PostgresConnection};
+use crate::types::TypeCatalogDiscoverExt;
 
 /// Input parameter descriptor before catalog OID resolution.
 #[derive(Clone, Debug, PartialEq)]

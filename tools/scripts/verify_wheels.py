@@ -29,7 +29,9 @@ from tools.scripts._wheel_verify import (
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 
-CompanionPackage = Literal["storage", "bigquery", "databricks", "db2", "spanner", "bundler", "oracle", "postgres"]
+CompanionPackage = Literal[
+    "storage", "bigquery", "databricks", "db2", "spanner", "bundler", "oracle", "postgres", "wire"
+]
 StandalonePackage = Literal["sqlite", "duckdb", "mysql", "mssql", "redis", "valkey", "mongodb", "sybase"]
 WheelPackage = Literal[
     "core",
@@ -42,6 +44,7 @@ WheelPackage = Literal[
     "bundler",
     "oracle",
     "postgres",
+    "wire",
     "sqlite",
     "duckdb",
     "mysql",
@@ -351,6 +354,26 @@ COMPANION_SPECS: dict[CompanionPackage, CompanionWheelSpec] = {
             "    raise AssertionError('ensure_module did not raise MissingDependencyError for bundler')\n"
         ),
         postinstall_probe="assert 'body{color:red;}' in mod.minify_css('body { color: red; }')\n",
+    ),
+    "wire": _companion_spec(
+        "wire",
+        core_sentinel="vertebra/extensions/wire/__init__.py",
+        exports=("PgWireServerHandle", "DeltaSharingServerHandle", "FREE_THREADED", "GIL_USED"),
+        leaked_core_attr="PgWireServerHandle",
+        preinstall_probe=(
+            "from vertebra.extensions.wire import ensure_native_module\n"
+            "try:\n"
+            "    ensure_native_module()\n"
+            "except MissingDependencyError as exc:\n"
+            "    assert exc.install_package == 'vertebra-core[wire]', exc.install_package\n"
+            "    assert 'vertebra-core[wire]' in str(exc), str(exc)\n"
+            "else:\n"
+            "    raise AssertionError('ensure_native_module did not raise MissingDependencyError for wire')\n"
+        ),
+        postinstall_probe=(
+            "assert mod.GIL_USED is False\n"
+            "assert hasattr(mod, 'PgWireServerHandle') and hasattr(mod, 'DeltaSharingServerHandle')\n"
+        ),
     ),
     "oracle": _companion_spec(
         "oracle",

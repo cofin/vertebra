@@ -7900,6 +7900,48 @@ dependencies = [
 ]
 
 [[package]]
+name = "vertebra-wire"
+version = "0.14.0"
+dependencies = [
+ "arrow-array",
+ "arrow-schema",
+ "async-trait",
+ "aws-lc-rs",
+ "base64 0.23.1",
+ "bytes",
+ "chrono",
+ "dashmap",
+ "getrandom 0.4.4",
+ "hmac",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "jsonwebtoken",
+ "parking_lot 0.13.0",
+ "pyo3",
+ "pyo3-build-config",
+ "rcgen",
+ "reqwest",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "subtle",
+ "tempfile",
+ "thiserror 2.0.31",
+ "tokio",
+ "tokio-postgres",
+ "tokio-rustls",
+ "tracing",
+ "url",
+ "vertebra-core",
+ "vertebra-db",
+ "vertebra-http",
+ "vertebra-storage",
+]
+
+[[package]]
 name = "vsimd"
 version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

@@ -1,10 +1,18 @@
 //! Central PostgreSQL wire codec dispatcher (`CodecContext`, `format_for_oid`, `decode_value`, `encode_value`).
 
-use std::collections::{BTreeMap, HashMap};
-use std::sync::LazyLock;
-
 use bytes::{BufMut, BytesMut};
 use postgres_protocol::types;
+pub use vertebra_db::postgres::{
+    BIT_ARRAY_OID, BIT_OID, BOOL_OID, BOX_ARRAY_OID, BOX_OID, BPCHAR_OID, BYTEA_OID, CID_ARRAY_OID,
+    CID_OID, CodecContext, CompositeField, DATE_OID, DEFAULT_MAX_FIELD_BYTES,
+    DEFAULT_MAX_NESTING_DEPTH, FLOAT4_OID, FLOAT8_OID, INT2_OID, INT4_OID, INT8_OID, INTERVAL_OID,
+    JSON_OID, JSONB_OID, NAME_OID, NUMERIC_OID, OID_OID, ParameterMap, RECORD_ARRAY_OID,
+    RECORD_OID, REGPROC_ARRAY_OID, REGPROC_OID, TEXT_OID, TIME_OID, TIMESTAMP_OID, TIMESTAMPTZ_OID,
+    TypeCatalog, TypeInfo, TypeKind, UNKNOWN_OID, UUID_OID, VARBIT_ARRAY_OID, VARBIT_OID,
+    VARCHAR_OID, XID_ARRAY_OID, XID_OID, XML_ARRAY_OID, XML_OID, format_for_oid,
+    format_for_oid_with_catalog,
+};
+pub(crate) use vertebra_db::postgres::{BUILTIN_CATALOG, supports_binary_with_catalog};
 use vertebra_db::postgres::{
     PGVECTOR_MAX_DIM, decode_pgvector_bit, decode_pgvector_f16, decode_pgvector_f32,
     encode_pgvector_bit, encode_pgvector_f16, encode_pgvector_f32,
@@ -12,11 +20,6 @@ use vertebra_db::postgres::{
 
 use crate::errors::PostgresError;
 use crate::result::{Format, PgValue, TemporalKind, VectorKind};
-pub use crate::types::{
-    BIT_ARRAY_OID, BIT_OID, BOX_ARRAY_OID, BOX_OID, CID_ARRAY_OID, CompositeField,
-    RECORD_ARRAY_OID, RECORD_OID, REGPROC_ARRAY_OID, TypeCatalog, TypeInfo, TypeKind,
-    VARBIT_ARRAY_OID, VARBIT_OID, XID_ARRAY_OID, XML_ARRAY_OID,
-};
 
 pub mod array;
 pub mod array_text;
@@ -26,216 +29,6 @@ pub mod interval_text;
 pub mod json;
 pub mod numeric;
 pub mod temporal;
-
-/// PostgreSQL `BOOL` type OID (`16`).
-pub const BOOL_OID: u32 = 16;
-/// PostgreSQL `BYTEA` type OID (`17`).
-pub const BYTEA_OID: u32 = 17;
-/// PostgreSQL `NAME` type OID (`19`).
-pub const NAME_OID: u32 = 19;
-/// PostgreSQL `INT8` (`BIGINT`) type OID (`20`).
-pub const INT8_OID: u32 = 20;
-/// PostgreSQL `INT2` (`SMALLINT`) type OID (`21`).
-pub const INT2_OID: u32 = 21;
-/// PostgreSQL `INT4` (`INTEGER`) type OID (`23`).
-pub const INT4_OID: u32 = 23;
-/// PostgreSQL `REGPROC` procedure OID (`24`, unsigned 32-bit in binary format).
-pub const REGPROC_OID: u32 = 24;
-/// PostgreSQL `TEXT` type OID (`25`).
-pub const TEXT_OID: u32 = 25;
-/// PostgreSQL `OID` type OID (`26`).
-pub const OID_OID: u32 = 26;
-/// PostgreSQL `XID` transaction ID OID (`28`, unsigned 32-bit).
-pub const XID_OID: u32 = 28;
-/// PostgreSQL `CID` command ID OID (`29`, unsigned 32-bit).
-pub const CID_OID: u32 = 29;
-/// PostgreSQL `JSON` type OID (`114`).
-pub const JSON_OID: u32 = json::JSON_OID;
-/// PostgreSQL `XML` type OID (`142`, UTF-8 XML document).
-pub const XML_OID: u32 = 142;
-/// PostgreSQL `FLOAT4` (`REAL`) type OID (`700`).
-pub const FLOAT4_OID: u32 = 700;
-/// PostgreSQL `FLOAT8` (`DOUBLE PRECISION`) type OID (`701`).
-pub const FLOAT8_OID: u32 = 701;
-/// PostgreSQL `UNKNOWN` literal type OID (`705`, UTF-8 string literal).
-pub const UNKNOWN_OID: u32 = 705;
-/// PostgreSQL `BPCHAR` (`CHAR(n)`) type OID (`1042`).
-pub const BPCHAR_OID: u32 = 1042;
-/// PostgreSQL `VARCHAR` type OID (`1043`).
-pub const VARCHAR_OID: u32 = 1043;
-/// PostgreSQL `DATE` type OID (`1082`).
-pub const DATE_OID: u32 = temporal::DATE_OID;
-/// PostgreSQL `TIME` type OID (`1083`).
-pub const TIME_OID: u32 = temporal::TIME_OID;
-/// PostgreSQL `TIMESTAMP` type OID (`1114`).
-pub const TIMESTAMP_OID: u32 = temporal::TIMESTAMP_OID;
-/// PostgreSQL `TIMESTAMPTZ` type OID (`1184`).
-pub const TIMESTAMPTZ_OID: u32 = temporal::TIMESTAMPTZ_OID;
-/// PostgreSQL `INTERVAL` type OID (`1186`).
-pub const INTERVAL_OID: u32 = temporal::INTERVAL_OID;
-/// PostgreSQL `NUMERIC` type OID (`1700`).
-pub const NUMERIC_OID: u32 = 1700;
-/// PostgreSQL `UUID` type OID (`2950`).
-pub const UUID_OID: u32 = 2950;
-/// PostgreSQL `JSONB` type OID (`3802`).
-pub const JSONB_OID: u32 = json::JSONB_OID;
-
-/// Default per-field wire payload ceiling (`16 MiB`).
-pub const DEFAULT_MAX_FIELD_BYTES: usize = 16 * 1024 * 1024;
-/// Default container/JSON recursion ceiling (`32`).
-pub const DEFAULT_MAX_NESTING_DEPTH: usize = 32;
-
-pub(crate) static BUILTIN_CATALOG: LazyLock<TypeCatalog> =
-    LazyLock::new(TypeCatalog::new_with_builtins);
-
-/// Trait abstracting session parameter lookups across `HashMap` and `BTreeMap`.
-pub trait ParameterMap {
-    /// Lookup a parameter by exact or case-insensitive key.
-    fn lookup_param(&self, key: &str) -> Option<&str>;
-}
-
-impl ParameterMap for HashMap<String, String> {
-    fn lookup_param(&self, key: &str) -> Option<&str> {
-        self.get(key).map(String::as_str).or_else(|| {
-            self.iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case(key))
-                .map(|(_, v)| v.as_str())
-        })
-    }
-}
-
-impl ParameterMap for BTreeMap<String, String> {
-    fn lookup_param(&self, key: &str) -> Option<&str> {
-        self.get(key).map(String::as_str).or_else(|| {
-            self.iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case(key))
-                .map(|(_, v)| v.as_str())
-        })
-    }
-}
-
-/// Session-aware codec execution context derived from `ParameterStatus`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CodecContext {
-    /// Captured `DateStyle` setting (default `"ISO, MDY"`).
-    pub date_style: String,
-    /// Captured `IntervalStyle` setting (default `"postgres"`).
-    pub interval_style: String,
-    /// Captured `TimeZone` setting (default `"UTC"`).
-    pub time_zone: String,
-    /// Maximum allowed byte length for a single field (`16 MiB` default).
-    pub max_field_bytes: usize,
-    /// Maximum allowed recursion depth for JSON/array/composite containers (`32` default).
-    pub max_nesting_depth: usize,
-}
-
-impl Default for CodecContext {
-    fn default() -> Self {
-        Self {
-            date_style: "ISO, MDY".to_string(),
-            interval_style: "postgres".to_string(),
-            time_zone: "UTC".to_string(),
-            max_field_bytes: DEFAULT_MAX_FIELD_BYTES,
-            max_nesting_depth: DEFAULT_MAX_NESTING_DEPTH,
-        }
-    }
-}
-
-impl CodecContext {
-    /// Construct a [`CodecContext`] from a session parameter map (`ParameterStatus`).
-    pub fn from_parameters<M: ParameterMap + ?Sized>(params: &M) -> Self {
-        Self {
-            date_style: params
-                .lookup_param("DateStyle")
-                .unwrap_or("ISO, MDY")
-                .to_string(),
-            interval_style: params
-                .lookup_param("IntervalStyle")
-                .unwrap_or("postgres")
-                .to_string(),
-            time_zone: params.lookup_param("TimeZone").unwrap_or("UTC").to_string(),
-            max_field_bytes: DEFAULT_MAX_FIELD_BYTES,
-            max_nesting_depth: DEFAULT_MAX_NESTING_DEPTH,
-        }
-    }
-}
-
-/// Return the preferred wire [`Format`] for a built-in PostgreSQL type `oid` (`Format::Text` for unknown OIDs).
-pub const fn format_for_oid(oid: u32) -> Format {
-    match oid {
-        BOOL_OID | BYTEA_OID | NAME_OID | INT8_OID | INT2_OID | INT4_OID | TEXT_OID | OID_OID
-        | XID_OID | CID_OID | JSON_OID | XML_OID | FLOAT4_OID | FLOAT8_OID | UNKNOWN_OID
-        | BPCHAR_OID | VARCHAR_OID | DATE_OID | TIME_OID | TIMESTAMP_OID | TIMESTAMPTZ_OID
-        | INTERVAL_OID | BIT_OID | VARBIT_OID | NUMERIC_OID | UUID_OID | JSONB_OID => {
-            Format::Binary
-        }
-        _ => Format::Text,
-    }
-}
-
-/// Return the preferred wire [`Format`] for `oid` consulting the session [`TypeCatalog`].
-pub fn format_for_oid_with_catalog(oid: u32, catalog: &TypeCatalog) -> Format {
-    format_for_oid_with_catalog_depth(oid, catalog, 0, false)
-}
-
-pub(crate) fn supports_binary_with_catalog(oid: u32, catalog: &TypeCatalog) -> bool {
-    format_for_oid_with_catalog_depth(oid, catalog, 0, true) == Format::Binary
-}
-
-fn format_for_oid_with_catalog_depth(
-    oid: u32,
-    catalog: &TypeCatalog,
-    depth: usize,
-    allow_explicit_regproc: bool,
-) -> Format {
-    if depth > DEFAULT_MAX_NESTING_DEPTH {
-        return Format::Text;
-    }
-    let Ok(base_oid) = catalog.resolve_domain_base(oid) else {
-        return Format::Text;
-    };
-    if base_oid == RECORD_OID || base_oid == BOX_OID {
-        return Format::Text;
-    }
-    if format_for_oid(base_oid) == Format::Binary
-        || (allow_explicit_regproc && base_oid == REGPROC_OID)
-    {
-        return Format::Binary;
-    }
-    match catalog.type_info(base_oid) {
-        Some(TypeInfo {
-            kind: TypeKind::Array { element_oid, .. },
-            ..
-        }) => format_for_oid_with_catalog_depth(
-            *element_oid,
-            catalog,
-            depth + 1,
-            allow_explicit_regproc,
-        ),
-        Some(TypeInfo {
-            kind: TypeKind::Composite { fields },
-            ..
-        }) => {
-            if fields.iter().all(|f| {
-                format_for_oid_with_catalog_depth(
-                    f.type_oid,
-                    catalog,
-                    depth + 1,
-                    allow_explicit_regproc,
-                ) == Format::Binary
-            }) {
-                Format::Binary
-            } else {
-                Format::Text
-            }
-        }
-        Some(TypeInfo {
-            kind: TypeKind::Extension { name, .. },
-            ..
-        }) if name == "vector" || name == "halfvec" => Format::Binary,
-        _ => Format::Text,
-    }
-}
 
 fn validate_no_nul_utf8(raw: &[u8]) -> Result<String, PostgresError> {
     if raw.contains(&0) {
