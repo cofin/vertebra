@@ -17,6 +17,7 @@ use pyo3::types::{
 
 use vertebra_core::transport::{BatchSnapshot, encode_headers_compact, push_compact_pair};
 
+use crate::db::cursor::ArrowShmHandoff;
 #[cfg(test)]
 use crate::response::{RawJsonResponse, RawMsgPackResponse};
 use crate::response::{RawResponse, Response};
@@ -43,6 +44,7 @@ pub(crate) enum PreparedRawBody {
     PyString(Py<PyString>),
     Owned(Vec<u8>),
     Shared(Bytes),
+    SharedShm(Bytes, ArrowShmHandoff),
 }
 
 impl PreparedRawBody {
@@ -53,7 +55,15 @@ impl PreparedRawBody {
             Self::PyBytes(b) => b.bind(py).as_bytes(),
             Self::PyString(s) => s.bind(py).to_str().map_or(b"", str::as_bytes),
             Self::Owned(v) => v.as_slice(),
-            Self::Shared(data) => data,
+            Self::Shared(data) | Self::SharedShm(data, _) => data,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn arrow_shm_handoff(&self) -> Option<&ArrowShmHandoff> {
+        match self {
+            Self::SharedShm(_, handoff) => Some(handoff),
+            _ => None,
         }
     }
 
@@ -66,7 +76,7 @@ impl PreparedRawBody {
                 |text| Bytes::copy_from_slice(text.as_bytes()),
             ),
             Self::Owned(v) => v.into(),
-            Self::Shared(data) => data,
+            Self::Shared(data) | Self::SharedShm(data, _) => data,
         }
     }
 }
@@ -111,6 +121,10 @@ impl FlushedProtocolResponse {
 
     #[inline]
     pub(crate) fn from_response(resp: &Response, fallback_request_id: u64) -> Self {
+        let body = match &resp.arrow_shm_handoff {
+            Some(handoff) => PreparedRawBody::SharedShm(resp.body.clone(), handoff.clone()),
+            None => PreparedRawBody::Shared(resp.body.clone()),
+        };
         Self {
             request_id: if resp.request_id == 0 {
                 fallback_request_id
@@ -119,7 +133,7 @@ impl FlushedProtocolResponse {
             },
             status: resp.status,
             headers_raw: Bytes::from(encode_headers_compact(&resp.headers)),
-            body: PreparedRawBody::Shared(resp.body.clone()),
+            body,
         }
     }
 
@@ -788,7 +802,7 @@ pub(super) fn try_prepare_common_native_response(
             body: PreparedRawBody::Shared(response.payload.clone()),
         }));
     }
-    if raw.is_instance_of::<PyByteArray>() || raw.is_instance_of::<PyMemoryView>() {
+    if raw.is_instance_of::<PyByteArray>() {
         return Some(crate::response::extract_byte_buffer(py, raw).map(|owned| {
             FlushedProtocolResponse {
                 request_id,
@@ -797,6 +811,24 @@ pub(super) fn try_prepare_common_native_response(
                 body: PreparedRawBody::Shared(owned),
             }
         }));
+    }
+    if raw.is_instance_of::<PyMemoryView>() {
+        return Some(
+            crate::response::extract_byte_buffer_with_handoff(py, raw).map(|(owned, handoff)| {
+                let body = match handoff {
+                    Some(handoff) if !owned.is_empty() => {
+                        PreparedRawBody::SharedShm(owned, handoff)
+                    }
+                    _ => PreparedRawBody::Shared(owned),
+                };
+                FlushedProtocolResponse {
+                    request_id,
+                    status: default_status,
+                    headers_raw: raw_header_to_bytes(raw_header),
+                    body,
+                }
+            }),
+        );
     }
     None
 }
@@ -2214,5 +2246,57 @@ class ConcurrentItem(msgspec.Struct, frozen=True, gc=False):
 
         t1.join().unwrap();
         t2.join().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn memoryview_over_named_arrow_cursor_produces_shared_shm_body() {
+        let payload = b"VTBARROW-direct-memoryview-payload-0123456789";
+        let frame_len = vertebra_db::arrow_shm::ShmArrowFrameHeader::SIZE + payload.len();
+        let path = format!("/tmp/vtb-fin-mv-{}", std::process::id());
+        let _ = vertebra_core::shm::shm_unlink_named(&path);
+        let mut region = vertebra_core::shm::ShmRegion::create_file_backed(&path, frame_len)
+            .expect("create_file_backed");
+        let hdr = vertebra_db::arrow_shm::ShmArrowFrameHeader {
+            magic: *vertebra_db::arrow_shm::SHM_ARROW_MAGIC,
+            byte_len: payload.len() as u64,
+        }
+        .to_bytes();
+        // SAFETY: `region` is exclusively owned during test setup.
+        unsafe {
+            let s = region.as_mut_slice();
+            s[..vertebra_db::arrow_shm::ShmArrowFrameHeader::SIZE].copy_from_slice(&hdr);
+            s[vertebra_db::arrow_shm::ShmArrowFrameHeader::SIZE..frame_len]
+                .copy_from_slice(payload);
+        }
+        let region_arc = Arc::new(region);
+        Python::attach(|py| {
+            let cursor = Py::new(
+                py,
+                crate::db::ArrowCursor::from_shm_region(path.clone(), payload.len(), 1, region_arc),
+            )
+            .unwrap();
+            let mv = PyMemoryView::from(cursor.bind(py)).unwrap();
+            let flushed = try_prepare_common_native_response(py, 42, 200, mv.as_any(), None, None)
+                .expect("PyMemoryView must hit fast path")
+                .unwrap();
+            let handoff = flushed
+                .body
+                .arrow_shm_handoff()
+                .expect("non-empty memoryview over named ArrowCursor must emit SharedShm");
+            assert_eq!(handoff.shm_name, path);
+            assert_eq!(
+                handoff.payload_offset,
+                vertebra_db::arrow_shm::ShmArrowFrameHeader::SIZE as u64
+            );
+            assert_eq!(handoff.payload_len, payload.len() as u64);
+
+            let empty_sub = mv.get_item(pyo3::types::PySlice::new(py, 0, 0, 1)).unwrap();
+            let empty_flushed =
+                try_prepare_common_native_response(py, 43, 200, &empty_sub, None, None)
+                    .expect("empty PyMemoryView must hit fast path")
+                    .unwrap();
+            assert!(empty_flushed.body.arrow_shm_handoff().is_none());
+        });
     }
 }

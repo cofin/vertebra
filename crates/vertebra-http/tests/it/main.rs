@@ -39,6 +39,7 @@ pub fn lock_bridge() -> BridgeTestGuard {
     }
 }
 
+mod arrow_vre2_streaming;
 mod assets_and_observability;
 mod backpressure_streams;
 mod broker_shm;

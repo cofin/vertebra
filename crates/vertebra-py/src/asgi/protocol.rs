@@ -789,6 +789,7 @@ impl AsgiProtocol {
             body,
             headers,
             request_id: self.request_id,
+            arrow_shm_handoff: None,
         })
     }
 

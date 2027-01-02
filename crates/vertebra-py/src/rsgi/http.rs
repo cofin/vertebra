@@ -1581,6 +1581,7 @@ impl RsgiHttpProtocol {
                 body: Bytes::new(),
                 headers: Vec::new(),
                 request_id: self.request_id,
+                arrow_shm_handoff: None,
             });
         }
         if let Some(ref stream) = st.stream {
@@ -1604,6 +1605,7 @@ impl RsgiHttpProtocol {
                 body: body_bytes,
                 headers,
                 request_id: self.request_id,
+                arrow_shm_handoff: None,
             });
         }
 

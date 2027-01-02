@@ -61,6 +61,11 @@ impl ResponseStreamFrame {
         self.flags & crate::ipc::FLAG_SSE_ATTACH != 0
     }
 
+    /// Frame payload carries an encoded `VASR` named shared-memory reference descriptor.
+    pub fn is_arrow_shm_ref(&self) -> bool {
+        self.flags & crate::ipc::FLAG_ARROW_SHM_REF != 0
+    }
+
     pub fn iter_headers(&self) -> impl Iterator<Item = (&[u8], &[u8])> + '_ {
         iter_raw_headers(&self.headers_raw)
     }

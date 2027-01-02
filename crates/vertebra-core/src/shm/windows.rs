@@ -204,6 +204,8 @@ impl ShmRegion {
             map_ptr: nn_ptr,
             map_len: size,
             owner_header_offset: None,
+            is_named: false,
+            unlink_disarmed: AtomicBool::new(false),
             handle: AtomicPtr::new(handle),
             owns_handle: AtomicBool::new(true),
             owns_mapping: true,
@@ -300,6 +302,8 @@ impl ShmRegion {
                     map_ptr: ptr,
                     map_len: req_user_len,
                     owner_header_offset: None,
+                    is_named: true,
+                    unlink_disarmed: AtomicBool::new(false),
                     handle: AtomicPtr::new(handle),
                     owns_handle: AtomicBool::new(true),
                     owns_mapping: true,
@@ -352,6 +356,8 @@ impl ShmRegion {
                 map_ptr: nn_ptr,
                 map_len: file_len,
                 owner_header_offset: None,
+                is_named: true,
+                unlink_disarmed: AtomicBool::new(false),
                 handle: AtomicPtr::new(handle),
                 owns_handle: AtomicBool::new(true),
                 owns_mapping: true,
@@ -507,6 +513,8 @@ impl ShmRegion {
                 map_ptr: nn_ptr,
                 map_len: total_len,
                 owner_header_offset: Some(trailer_off),
+                is_named: true,
+                unlink_disarmed: AtomicBool::new(false),
                 handle: AtomicPtr::new(handle),
                 owns_handle: AtomicBool::new(true),
                 owns_mapping: true,
@@ -552,6 +560,8 @@ impl ShmRegion {
             map_ptr: nn_ptr,
             map_len: file_len,
             owner_header_offset: None,
+            is_named: true,
+            unlink_disarmed: AtomicBool::new(false),
             handle: AtomicPtr::new(handle),
             owns_handle: AtomicBool::new(true),
             owns_mapping: true,
@@ -911,22 +921,49 @@ impl ShmRegion {
     }
 
     /// Disarm automatic cleanup on drop so a peer process can open the named or overflow region.
-    pub fn disarm_unlink(&mut self) {
-        if let Some(target) = self
-            .unlink_state
-            .get_mut()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-        {
-            match target {
-                WindowsUnlinkTarget::Section { reg_name } => {
-                    crate::cleanup::unregister_owned(&reg_name);
-                }
-                WindowsUnlinkTarget::TempFile(path) => {
-                    crate::cleanup::unregister_owned(&path);
-                }
+    ///
+    /// Returns `true` strictly when an armed unlink target transitions to disarmed.
+    pub fn disarm_unlink(&self) -> bool {
+        let guard = self.unlink_state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(ref target) = *guard else {
+            return false;
+        };
+        if self.unlink_disarmed.load(Ordering::Acquire) {
+            return false;
+        }
+        self.unlink_disarmed.store(true, Ordering::Release);
+        match target {
+            WindowsUnlinkTarget::Section { reg_name } => {
+                crate::cleanup::unregister_owned(reg_name);
+            }
+            WindowsUnlinkTarget::TempFile(path) => {
+                crate::cleanup::unregister_owned(path);
             }
         }
+        true
+    }
+
+    /// Re-arm automatic cleanup on drop after a previously disarmed handoff is aborted.
+    ///
+    /// Returns `true` strictly when a disarmed unlink target transitions back to armed.
+    pub fn rearm_unlink(&self) -> bool {
+        let guard = self.unlink_state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(ref target) = *guard else {
+            return false;
+        };
+        if !self.unlink_disarmed.load(Ordering::Acquire) {
+            return false;
+        }
+        self.unlink_disarmed.store(false, Ordering::Release);
+        match target {
+            WindowsUnlinkTarget::Section { reg_name } => {
+                crate::cleanup::register_owned(reg_name);
+            }
+            WindowsUnlinkTarget::TempFile(path) => {
+                crate::cleanup::register_owned(path);
+            }
+        }
+        true
     }
 
     /// Release the named Windows section handle or delete the temp overflow file immediately
@@ -934,11 +971,13 @@ impl ShmRegion {
     pub fn unlink_now(&self) -> bool {
         use windows_sys::Win32::Foundation::CloseHandle;
 
-        let target = self
-            .unlink_state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
+        let target = {
+            let mut guard = self.unlink_state.lock().unwrap_or_else(|e| e.into_inner());
+            if self.unlink_disarmed.load(Ordering::Acquire) {
+                return false;
+            }
+            guard.take()
+        };
         let Some(target) = target else {
             return false;
         };
@@ -1028,6 +1067,8 @@ impl ShmRegion {
             map_ptr: ptr,
             map_len: size,
             owner_header_offset: None,
+            is_named: true,
+            unlink_disarmed: AtomicBool::new(false),
             handle: AtomicPtr::new(handle),
             owns_handle: AtomicBool::new(true),
             owns_mapping: true,
@@ -1041,6 +1082,12 @@ impl ShmRegion {
         use core::sync::atomic::AtomicU64;
         static OVERFLOW_SEQ: AtomicU64 = AtomicU64::new(0);
 
+        if super::is_force_overflow_eperm() {
+            return Err(io::Error::from_raw_os_error(
+                windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED as i32,
+            )
+            .into());
+        }
         if prefix.is_empty()
             || prefix.contains('/')
             || prefix.contains('\\')
@@ -1052,7 +1099,7 @@ impl ShmRegion {
         let seq = OVERFLOW_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp_path = std::env::temp_dir().join(format!("vtb-{prefix}-{pid:x}-{seq:x}"));
         let tmp_name = tmp_path.to_str().ok_or(ShmError::InvalidName)?.to_owned();
-        let mut region = Self::create_file_backed(&tmp_name, size)?;
+        let region = Self::create_file_backed(&tmp_name, size)?;
         region.disarm_unlink();
         Ok((tmp_name, region))
     }
@@ -1100,6 +1147,8 @@ pub(super) fn create_windows_region(size: usize) -> Result<ShmRegion, ShmError> 
         map_ptr: ptr,
         map_len: size,
         owner_header_offset: None,
+        is_named: false,
+        unlink_disarmed: AtomicBool::new(false),
         handle: AtomicPtr::new(handle),
         owns_handle: AtomicBool::new(true),
         owns_mapping: true,
@@ -1131,6 +1180,8 @@ pub(super) unsafe fn map_windows_region(
         map_ptr: ptr,
         map_len: size,
         owner_header_offset: None,
+        is_named: false,
+        unlink_disarmed: AtomicBool::new(false),
         handle: AtomicPtr::new(handle),
         owns_handle: AtomicBool::new(true),
         owns_mapping: true,

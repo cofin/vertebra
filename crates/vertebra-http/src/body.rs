@@ -8,6 +8,7 @@
 use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use bytes::Bytes;
@@ -17,8 +18,110 @@ use http_body_util::{BodyExt, Full};
 use hyper::Response;
 use hyper::body::{Body, Frame, Incoming, SizeHint};
 use tokio::sync::mpsc;
+use vertebra_core::shm::ShmRegion;
 
 use crate::backpressure::OwnedAdmissionPermit;
+
+/// Default zero-copy chunk width (`256 KiB`) streamed from mapped `FLAG_ARROW_SHM_REF` regions.
+pub const SHM_CHUNK_SIZE: usize = 256 * 1024;
+
+struct ShmUnlinkOnDrop {
+    #[cfg(windows)]
+    shm_name: String,
+}
+
+impl Drop for ShmUnlinkOnDrop {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        {
+            let _ = vertebra_core::shm::shm_unlink_named(&self.shm_name);
+        }
+    }
+}
+
+/// Zero-copy `Bytes` slice owner pinning an `Arc<ShmRegion>` and optional Windows unlink guard.
+///
+/// Field declaration order is load-bearing on Windows: `region` MUST drop before `_unlink_guard`
+/// so `UnmapViewOfFile` completes before `shm_unlink_named` deletes the backing file.
+struct OwnedShmChunk {
+    region: Arc<ShmRegion>,
+    _unlink_guard: Option<Arc<ShmUnlinkOnDrop>>,
+    start: usize,
+    end: usize,
+}
+
+impl AsRef<[u8]> for OwnedShmChunk {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        // SAFETY: Constructors validate `start <= end <= region.len()` before creating
+        // `OwnedShmChunk`, and `region` keeps the immutable shared-memory mapping alive.
+        let slice = unsafe { self.region.as_slice() };
+        &slice[self.start..self.end]
+    }
+}
+
+struct ShmChunkSource {
+    region: Arc<ShmRegion>,
+    unlink_guard: Option<Arc<ShmUnlinkOnDrop>>,
+    offset: usize,
+    end: usize,
+    chunk_size: usize,
+}
+
+impl ShmChunkSource {
+    fn new(
+        region: Arc<ShmRegion>,
+        start: usize,
+        end: usize,
+        unlink_on_drop_name: Option<String>,
+    ) -> Self {
+        assert!(start <= end && end <= region.len());
+        let unlink_guard = unlink_on_drop_name.map(|name| {
+            #[cfg(windows)]
+            let guard = ShmUnlinkOnDrop { shm_name: name };
+            #[cfg(not(windows))]
+            let guard = {
+                let _ = name;
+                ShmUnlinkOnDrop {}
+            };
+            Arc::new(guard)
+        });
+        Self {
+            region,
+            unlink_guard,
+            offset: start,
+            end,
+            chunk_size: SHM_CHUNK_SIZE,
+        }
+    }
+
+    fn next_chunk(&mut self) -> Option<Bytes> {
+        if self.offset >= self.end {
+            return None;
+        }
+        let next_end = self.offset.saturating_add(self.chunk_size).min(self.end);
+        let chunk = Bytes::from_owner(OwnedShmChunk {
+            region: Arc::clone(&self.region),
+            _unlink_guard: self.unlink_guard.as_ref().map(Arc::clone),
+            start: self.offset,
+            end: next_end,
+        });
+        self.offset = next_end;
+        Some(chunk)
+    }
+}
+
+/// Produce an iterator of zero-copy bounded (`<= SHM_CHUNK_SIZE`) `Bytes` chunks over a mapped
+/// `ShmRegion` slice.
+pub(crate) fn shm_region_chunks(
+    region: Arc<ShmRegion>,
+    start: usize,
+    end: usize,
+    unlink_on_drop_name: Option<String>,
+) -> impl Iterator<Item = Bytes> {
+    let mut source = ShmChunkSource::new(region, start, end, unlink_on_drop_name);
+    std::iter::from_fn(move || source.next_chunk())
+}
 
 /// Boxed error type for boxed streaming HTTP request and response bodies.
 pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
@@ -29,6 +132,7 @@ pub type BoxBody = UnsyncBoxBody<Bytes, BoxError>;
 enum FrameSource {
     Channel(mpsc::Receiver<Result<Frame<Bytes>, Infallible>>),
     Inline(VecDeque<Frame<Bytes>>),
+    ShmChunkSource(Box<ShmChunkSource>),
 }
 
 /// Progressive multi-chunk and trailer body stream backed either by an `mpsc::Receiver`
@@ -57,6 +161,25 @@ impl FrameReceiver {
         }
     }
 
+    /// Wrap an immutable shared-memory mapping slice for zero-copy bounded chunk streaming.
+    #[inline]
+    pub fn from_shm_region(
+        region: Arc<ShmRegion>,
+        start: usize,
+        end: usize,
+        unlink_on_drop_name: Option<String>,
+    ) -> Self {
+        Self {
+            source: FrameSource::ShmChunkSource(Box::new(ShmChunkSource::new(
+                region,
+                start,
+                end,
+                unlink_on_drop_name,
+            ))),
+            on_drop: None,
+        }
+    }
+
     /// Wrap a bounded Tokio `mpsc::Receiver` with a drop hook invoked unless `into_inner` is called.
     #[inline]
     pub fn with_drop_guard(
@@ -78,7 +201,7 @@ impl FrameReceiver {
         self.on_drop = None;
         match std::mem::replace(&mut self.source, FrameSource::Inline(VecDeque::new())) {
             FrameSource::Channel(rx) => Some(rx),
-            FrameSource::Inline(_) => None,
+            FrameSource::Inline(_) | FrameSource::ShmChunkSource(_) => None,
         }
     }
 
@@ -86,8 +209,10 @@ impl FrameReceiver {
     ///
     /// For channel-backed receivers this returns the underlying `mpsc::Receiver` directly.
     /// For inline frame queues created via [`FrameReceiver::from_frames`], all queued frames
-    /// are drained into a bounded `mpsc::channel` sized to `frames.len().max(1)` so callers
-    /// expecting a channel receiver observe identical frames without panicking.
+    /// are drained into a bounded `mpsc::channel` sized to `frames.len().max(1)`.
+    /// For shared-memory chunk sources created via [`FrameReceiver::from_shm_region`], a
+    /// bounded streaming pump emits `<= 256 KiB` zero-copy slices with backpressure instead
+    /// of eagerly buffering the full mapping.
     #[inline]
     pub fn into_inner(mut self) -> mpsc::Receiver<Result<Frame<Bytes>, Infallible>> {
         self.on_drop = None;
@@ -97,6 +222,30 @@ impl FrameReceiver {
                 let (tx, rx) = mpsc::channel(frames.len().max(1));
                 for frame in frames {
                     let _ = tx.try_send(Ok(frame));
+                }
+                rx
+            }
+            FrameSource::ShmChunkSource(mut src) => {
+                const SHM_PUMP_DEPTH: usize = 8;
+                let (tx, rx) = mpsc::channel(SHM_PUMP_DEPTH);
+                if tokio::runtime::Handle::try_current().is_ok() {
+                    tokio::spawn(async move {
+                        while let Some(chunk) = src.next_chunk() {
+                            if tx.send(Ok(Frame::data(chunk))).await.is_err() {
+                                break;
+                            }
+                        }
+                    });
+                } else {
+                    let _ = std::thread::Builder::new()
+                        .name("vtb-shm-body-pump".to_owned())
+                        .spawn(move || {
+                            while let Some(chunk) = src.next_chunk() {
+                                if tx.blocking_send(Ok(Frame::data(chunk))).is_err() {
+                                    break;
+                                }
+                            }
+                        });
                 }
                 rx
             }
@@ -129,13 +278,26 @@ impl Body for FrameReceiver {
         match &mut self.source {
             FrameSource::Channel(rx) => rx.poll_recv(cx),
             FrameSource::Inline(frames) => Poll::Ready(frames.pop_front().map(Ok)),
+            FrameSource::ShmChunkSource(src) => {
+                Poll::Ready(src.next_chunk().map(|chunk| Ok(Frame::data(chunk))))
+            }
         }
     }
 
     fn is_end_stream(&self) -> bool {
         match &self.source {
             FrameSource::Inline(frames) => frames.is_empty(),
+            FrameSource::ShmChunkSource(src) => src.offset >= src.end,
             FrameSource::Channel(_) => false,
+        }
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        match &self.source {
+            FrameSource::ShmChunkSource(src) => {
+                SizeHint::with_exact(src.end.saturating_sub(src.offset) as u64)
+            }
+            FrameSource::Inline(_) | FrameSource::Channel(_) => SizeHint::default(),
         }
     }
 }
@@ -492,6 +654,28 @@ impl PendingResponse {
             headers_mp,
             body: Bytes::new(),
             stream_rx: Some(FrameReceiver::with_drop_guard(rx, on_drop)),
+        }
+    }
+
+    /// Construct a zero-copy streaming response backed by a mapped `ShmRegion` slice.
+    pub fn from_shm_region(
+        status: u16,
+        headers_mp: bytes::Bytes,
+        region: Arc<ShmRegion>,
+        start: usize,
+        end: usize,
+        unlink_on_drop_name: Option<String>,
+    ) -> Self {
+        Self {
+            status,
+            headers_mp,
+            body: Bytes::new(),
+            stream_rx: Some(FrameReceiver::from_shm_region(
+                region,
+                start,
+                end,
+                unlink_on_drop_name,
+            )),
         }
     }
 }

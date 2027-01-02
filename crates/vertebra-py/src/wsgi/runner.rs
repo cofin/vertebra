@@ -886,6 +886,7 @@ pub fn run_wsgi_callable(
         body,
         headers,
         request_id: flushed.request_id,
+        arrow_shm_handoff: None,
     })
 }
 

@@ -541,6 +541,7 @@ impl RsgiMountProtocol {
                 body: Bytes::new(),
                 headers: Vec::new(),
                 request_id: 0,
+                arrow_shm_handoff: None,
             };
             event(py, "unary", Py::new(py, empty_500)?.into_any())?
         };

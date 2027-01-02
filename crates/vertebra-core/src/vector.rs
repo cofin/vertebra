@@ -276,7 +276,7 @@ impl VectorSlab {
         let (region, resolved_name) = match name {
             #[cfg(unix)]
             Some(explicit_name) => {
-                let mut reg = ShmRegion::create_named(explicit_name, total_bytes).map_err(|e| {
+                let reg = ShmRegion::create_named(explicit_name, total_bytes).map_err(|e| {
                     format!("failed to create named SHM slab '{explicit_name}': {e}")
                 })?;
                 reg.disarm_unlink();
@@ -1236,7 +1236,7 @@ impl VectorCache {
         let (region, resolved_name) = match name {
             #[cfg(unix)]
             Some(explicit) => {
-                let mut reg = ShmRegion::create_named(explicit, total_bytes)
+                let reg = ShmRegion::create_named(explicit, total_bytes)
                     .map_err(|e| format!("failed to create SHM VectorCache '{explicit}': {e}"))?;
                 reg.disarm_unlink();
                 (reg, Some(explicit.to_string()))

@@ -4,6 +4,7 @@ use std::ffi::{c_int, c_void};
 use std::io::{Read, Seek, SeekFrom};
 use std::sync::atomic::Ordering;
 
+use crate::db::cursor::ArrowShmHandoff;
 use bytes::Bytes;
 use pyo3::buffer::PyBuffer;
 use pyo3::exceptions::{PyBufferError, PyIOError, PyOverflowError, PyTypeError, PyValueError};
@@ -77,20 +78,34 @@ fn extract_header_bytes(obj: &Bound<'_, PyAny>) -> PyResult<Vec<u8>> {
 }
 
 pub(crate) fn extract_buffer_bytes(py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<Bytes> {
+    extract_buffer_bytes_with_handoff(py, obj).map(|(bytes, _)| bytes)
+}
+
+pub(crate) fn extract_buffer_bytes_with_handoff(
+    py: Python<'_>,
+    obj: &Bound<'_, PyAny>,
+) -> PyResult<(Bytes, Option<ArrowShmHandoff>)> {
     if let Ok(py_bytes) = obj.cast_exact::<PyBytes>() {
-        return Ok(crate::transport::extract_pybytes_into_bytes(py_bytes));
+        return Ok((crate::transport::extract_pybytes_into_bytes(py_bytes), None));
     }
     if let Ok(py_str) = obj.cast::<PyString>() {
-        return Ok(Bytes::copy_from_slice(py_str.to_str()?.as_bytes()));
+        return Ok((Bytes::copy_from_slice(py_str.to_str()?.as_bytes()), None));
     }
     if let Ok(py_buf) = PyBuffer::<u8>::get(obj) {
-        return snapshot_or_share(py, obj, &py_buf);
+        return snapshot_or_share_with_handoff(py, obj, &py_buf);
     }
-    Ok(Bytes::from(obj.extract::<Vec<u8>>()?))
+    Ok((Bytes::from(obj.extract::<Vec<u8>>()?), None))
 }
 
 pub(crate) fn extract_byte_buffer(py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<Bytes> {
     snapshot_or_share(py, obj, &PyBuffer::<u8>::get(obj)?)
+}
+
+pub(crate) fn extract_byte_buffer_with_handoff(
+    py: Python<'_>,
+    obj: &Bound<'_, PyAny>,
+) -> PyResult<(Bytes, Option<ArrowShmHandoff>)> {
+    snapshot_or_share_with_handoff(py, obj, &PyBuffer::<u8>::get(obj)?)
 }
 
 pub(crate) use vertebra_core::py_buffer::{copy_pybuffer_to_slice, copy_pybuffer_to_vec};
@@ -100,6 +115,14 @@ fn snapshot_or_share(
     obj: &Bound<'_, PyAny>,
     buffer: &PyBuffer<u8>,
 ) -> PyResult<Bytes> {
+    snapshot_or_share_with_handoff(py, obj, buffer).map(|(bytes, _)| bytes)
+}
+
+fn snapshot_or_share_with_handoff(
+    py: Python<'_>,
+    obj: &Bound<'_, PyAny>,
+    buffer: &PyBuffer<u8>,
+) -> PyResult<(Bytes, Option<ArrowShmHandoff>)> {
     if buffer.readonly() && buffer.is_c_contiguous() {
         let owner;
         let exporter = if obj.is_instance_of::<PyMemoryView>() {
@@ -115,17 +138,28 @@ fn snapshot_or_share(
             && let Some(end) = start.checked_add(buffer.len_bytes())
             && end <= bytes.as_bytes().len()
         {
-            return Ok(crate::transport::extract_pybytes_into_bytes(bytes).slice(start..end));
+            return Ok((
+                crate::transport::extract_pybytes_into_bytes(bytes).slice(start..end),
+                None,
+            ));
         }
         if let Some(raw) = RawResponse::extract(exporter)
             && buffer.buf_ptr().cast_const() == raw.payload.as_ptr().cast()
             && buffer.len_bytes() == raw.payload.len()
         {
-            return Ok(raw.payload.clone());
+            return Ok((raw.payload.clone(), None));
+        }
+        if let Ok(cursor) = exporter.cast_exact::<crate::db::ArrowCursor>() {
+            let buf_ptr = buffer.buf_ptr().cast::<u8>().cast_const();
+            let buf_len = buffer.len_bytes();
+            if let Some(shared) = cursor.get().share_buffer_slice(buf_ptr, buf_len) {
+                let handoff = cursor.get().shm_handoff(buf_ptr, buf_len);
+                return Ok((shared, handoff));
+            }
         }
     }
     // A read-only view can still wrap mutable storage.
-    Ok(Bytes::from(copy_pybuffer_to_vec(py, obj, buffer)?))
+    Ok((Bytes::from(copy_pybuffer_to_vec(py, obj, buffer)?), None))
 }
 
 #[cfg_attr(
@@ -139,6 +173,7 @@ pub struct Response {
     pub body: Bytes,
     pub headers: Vec<(Vec<u8>, Vec<u8>)>,
     pub request_id: u64,
+    pub(crate) arrow_shm_handoff: Option<ArrowShmHandoff>,
 }
 
 #[pymethods]
@@ -152,9 +187,9 @@ impl Response {
         headers: Option<Bound<'_, PyAny>>,
         request_id: u64,
     ) -> PyResult<Self> {
-        let body_bytes = match body {
-            Some(b) => extract_buffer_bytes(py, &b)?,
-            None => Bytes::new(),
+        let (body_bytes, arrow_shm_handoff) = match body {
+            Some(b) => extract_buffer_bytes_with_handoff(py, &b)?,
+            None => (Bytes::new(), None),
         };
 
         let header_vec = response_headers(headers.as_ref())?;
@@ -164,6 +199,7 @@ impl Response {
             body: body_bytes,
             headers: header_vec,
             request_id,
+            arrow_shm_handoff,
         })
     }
 
@@ -198,6 +234,7 @@ impl Response {
             body,
             headers,
             request_id,
+            arrow_shm_handoff: None,
         }
     }
 
@@ -241,6 +278,7 @@ impl Response {
             body: body_bytes,
             headers: header_vec,
             request_id,
+            arrow_shm_handoff: None,
         })
     }
 
@@ -1255,6 +1293,7 @@ f_samples = [arr_f, memoryview(arr_f), Wrapper(arr_f)]
                 body: Bytes::from_static(b"hi"),
                 headers: vec![(b"x-a".to_vec(), b"1".to_vec())],
                 request_id: 1,
+                arrow_shm_handoff: None,
             };
             assert_eq!(
                 ok.to_bytes(py).unwrap().as_bytes(),
@@ -1266,6 +1305,7 @@ f_samples = [arr_f, memoryview(arr_f), Wrapper(arr_f)]
                 body: Bytes::from_static(b"missing"),
                 headers: Vec::new(),
                 request_id: 2,
+                arrow_shm_handoff: None,
             };
             assert_eq!(
                 not_found.to_bytes(py).unwrap().as_bytes(),
@@ -1277,11 +1317,218 @@ f_samples = [arr_f, memoryview(arr_f), Wrapper(arr_f)]
                 body: Bytes::new(),
                 headers: Vec::new(),
                 request_id: 3,
+                arrow_shm_handoff: None,
             };
             assert_eq!(
                 custom.to_bytes(py).unwrap().as_bytes(),
                 b"HTTP/1.1 599 \r\n\r\n"
             );
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn snapshot_or_share_shares_arrow_cursor_zero_copy_across_backings_and_slices() {
+        use std::sync::Arc;
+
+        use arrow_array::{ArrayRef, Int64Array, RecordBatch};
+        use arrow_ipc::writer::StreamWriter;
+        use vertebra_core::shm::ShmRegion;
+        use vertebra_db::arrow_shm::{SHM_ARROW_MAGIC, ShmArrowFrameHeader};
+        use vertebra_db::py_async::wrap_shm_region_capsule;
+
+        use crate::db::ArrowCursor;
+
+        let batch = RecordBatch::try_from_iter(vec![(
+            "id",
+            Arc::new(Int64Array::from(vec![10, 20, 30, 40])) as ArrayRef,
+        )])
+        .unwrap();
+        let mut ipc = Vec::new();
+        {
+            let mut writer = StreamWriter::try_new(&mut ipc, &batch.schema()).unwrap();
+            writer.write(&batch).unwrap();
+            writer.finish().unwrap();
+        }
+        assert!(ipc.len() >= 32);
+
+        let frame_len = ShmArrowFrameHeader::SIZE + ipc.len();
+        let pid = std::process::id();
+
+        let make_vtbarrow_file = |tag: &str| -> (String, Arc<ShmRegion>) {
+            let path = format!("/tmp/vtb-resp-{tag}-{pid}");
+            let _ = vertebra_core::shm::shm_unlink_named(&path);
+            let mut region = ShmRegion::create_file_backed(&path, frame_len).unwrap();
+            let hdr = ShmArrowFrameHeader {
+                magic: *SHM_ARROW_MAGIC,
+                byte_len: ipc.len() as u64,
+            }
+            .to_bytes();
+            // SAFETY: `region` is exclusively owned during test initialization.
+            unsafe {
+                let s = region.as_mut_slice();
+                s[..ShmArrowFrameHeader::SIZE].copy_from_slice(&hdr);
+                s[ShmArrowFrameHeader::SIZE..frame_len].copy_from_slice(&ipc);
+            }
+            (path, Arc::new(region))
+        };
+
+        Python::attach(|py| {
+            // 1. Named Region cursor (direct + sliced memoryview + empty slice + post-release)
+            let (reg_path, reg_arc) = make_vtbarrow_file("reg");
+            let reg_weak = Arc::downgrade(&reg_arc);
+            // SAFETY: `reg_arc` maps at least `frame_len` bytes.
+            let payload_ptr = unsafe { reg_arc.as_ptr().add(ShmArrowFrameHeader::SIZE) };
+            let cursor_py = Py::new(
+                py,
+                ArrowCursor::from_shm_region(reg_path.clone(), ipc.len(), 4, reg_arc),
+            )
+            .unwrap();
+            let resp = Response::new(
+                py,
+                200,
+                Some(cursor_py.bind(py).clone().into_any()),
+                None,
+                1,
+            )
+            .unwrap();
+            assert_eq!(resp.body.as_ptr(), payload_ptr.cast_const());
+            assert_eq!(resp.body.as_ref(), ipc.as_slice());
+            let handoff = resp
+                .arrow_shm_handoff
+                .as_ref()
+                .expect("named Region must attach ArrowShmHandoff");
+            assert_eq!(handoff.shm_name, reg_path);
+            assert_eq!(handoff.payload_offset, ShmArrowFrameHeader::SIZE as u64);
+            assert_eq!(handoff.payload_len, ipc.len() as u64);
+
+            // Sliced memoryview: memoryview(cursor)[8:24]
+            let mv = PyMemoryView::from(cursor_py.bind(py)).unwrap();
+            let sub = mv
+                .get_item(pyo3::types::PySlice::new(py, 8, 24, 1))
+                .unwrap();
+            let sub_resp = Response::new(py, 200, Some(sub), None, 2).unwrap();
+            // SAFETY: `payload_ptr` has at least `ipc.len() >= 32` bytes.
+            assert_eq!(
+                sub_resp.body.as_ptr(),
+                unsafe { payload_ptr.add(8) }.cast_const()
+            );
+            assert_eq!(sub_resp.body.as_ref(), &ipc[8..24]);
+            let sub_handoff = sub_resp
+                .arrow_shm_handoff
+                .as_ref()
+                .expect("sliced named Region must attach ArrowShmHandoff");
+            assert_eq!(
+                sub_handoff.payload_offset,
+                (ShmArrowFrameHeader::SIZE + 8) as u64
+            );
+            assert_eq!(sub_handoff.payload_len, 16);
+
+            // Empty slice: memoryview(cursor)[0:0] does not pin guard
+            let empty_sub = mv.get_item(pyo3::types::PySlice::new(py, 0, 0, 1)).unwrap();
+            let empty_resp = Response::new(py, 200, Some(empty_sub), None, 3).unwrap();
+            assert!(empty_resp.body.is_empty());
+            assert!(empty_resp.arrow_shm_handoff.is_none());
+
+            // Post-release & drop lifecycle: bytes remain valid after cursor.release() and drop
+            drop(mv);
+            cursor_py.get().release(py);
+            drop(cursor_py);
+            assert_eq!(resp.body.as_ref(), ipc.as_slice());
+            assert_eq!(sub_resp.body.as_ref(), &ipc[8..24]);
+            assert!(reg_weak.upgrade().is_some());
+            drop(sub_resp);
+            drop(resp);
+            assert!(
+                reg_weak.upgrade().is_none(),
+                "dropping final Response must release backing ShmRegion Arc"
+            );
+            drop(empty_resp);
+
+            // 2. Named Capsule cursor
+            let (cap_path, cap_arc) = make_vtbarrow_file("cap");
+            let cap_weak = Arc::downgrade(&cap_arc);
+            // SAFETY: `cap_arc` maps at least `frame_len` bytes.
+            let cap_payload_ptr = unsafe { cap_arc.as_ptr().add(ShmArrowFrameHeader::SIZE) };
+            let py_cap = wrap_shm_region_capsule(py, cap_arc).unwrap();
+            let cap_cursor = Py::new(
+                py,
+                ArrowCursor::_from_shm_capsule(py, Some(cap_path.clone()), ipc.len(), 4, &py_cap)
+                    .unwrap(),
+            )
+            .unwrap();
+            let cap_resp = Response::new(
+                py,
+                200,
+                Some(cap_cursor.bind(py).clone().into_any()),
+                None,
+                4,
+            )
+            .unwrap();
+            assert_eq!(cap_resp.body.as_ptr(), cap_payload_ptr.cast_const());
+            assert_eq!(cap_resp.body.as_ref(), ipc.as_slice());
+            assert_eq!(
+                cap_resp.arrow_shm_handoff.as_ref().unwrap().shm_name,
+                cap_path
+            );
+            cap_cursor.get().release(py);
+            drop(cap_cursor);
+            drop(py_cap);
+            assert_eq!(cap_resp.body.as_ref(), ipc.as_slice());
+            drop(cap_resp);
+            assert!(cap_weak.upgrade().is_none());
+
+            // 3. Anonymous Region cursor & Bytes-backed cursor share zero-copy with no handoff
+            let mut anon_reg = ShmRegion::create_in_process(frame_len).unwrap();
+            let hdr = ShmArrowFrameHeader {
+                magic: *SHM_ARROW_MAGIC,
+                byte_len: ipc.len() as u64,
+            }
+            .to_bytes();
+            // SAFETY: `anon_reg` is exclusively owned during initialization.
+            unsafe {
+                let s = anon_reg.as_mut_slice();
+                s[..ShmArrowFrameHeader::SIZE].copy_from_slice(&hdr);
+                s[ShmArrowFrameHeader::SIZE..frame_len].copy_from_slice(&ipc);
+            }
+            let anon_arc = Arc::new(anon_reg);
+            // SAFETY: `anon_arc` maps at least `frame_len` bytes.
+            let anon_payload_ptr = unsafe { anon_arc.as_ptr().add(ShmArrowFrameHeader::SIZE) };
+            let anon_cursor = Py::new(
+                py,
+                ArrowCursor::from_shm_region("/vtb-anon".to_owned(), ipc.len(), 4, anon_arc),
+            )
+            .unwrap();
+            let anon_resp = Response::new(
+                py,
+                200,
+                Some(anon_cursor.bind(py).clone().into_any()),
+                None,
+                5,
+            )
+            .unwrap();
+            assert_eq!(anon_resp.body.as_ptr(), anon_payload_ptr.cast_const());
+            assert!(anon_resp.arrow_shm_handoff.is_none());
+
+            let bytes_cursor = Py::new(
+                py,
+                ArrowCursor::from_ipc_bytes(py, PyBytes::new(py, &ipc).as_any()).unwrap(),
+            )
+            .unwrap();
+            let bytes_buf = PyBuffer::<u8>::get(bytes_cursor.bind(py)).unwrap();
+            let bytes_ptr = bytes_buf.buf_ptr().cast::<u8>().cast_const();
+            drop(bytes_buf);
+            let bytes_resp = Response::new(
+                py,
+                200,
+                Some(bytes_cursor.bind(py).clone().into_any()),
+                None,
+                6,
+            )
+            .unwrap();
+            assert_eq!(bytes_resp.body.as_ptr(), bytes_ptr);
+            assert_eq!(bytes_resp.body.as_ref(), ipc.as_slice());
+            assert!(bytes_resp.arrow_shm_handoff.is_none());
         });
     }
 }

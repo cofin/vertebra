@@ -5,7 +5,7 @@ chapter_id: ch03-streaming-arrow-wire-vre2
 title: "Share ArrowCursor buffers zero-copy in response snapshot_or_share"
 description: "Extend response.rs::snapshot_or_share to share ArrowCursor payloads zero-copy past the 16-byte VTBARROW header, make ShmRegion::disarm_unlink(&self) interior-mutable, extend ShmCapsule/CapsuleBacking/ArrowCursorReleaseGuard with named tracking and disarm_unlink, and carry optional ArrowShmHandoff on Response."
 status: stable
-state: pending
+state: completed
 priority: P0
 verification_strategy: behavior_tdd
 worksheet_format: compact
@@ -31,9 +31,12 @@ tests:
 estimated_loc: 260
 plan_revision: 2
 plan_commit: "9e85026a8"
-claimed_by: null
-claimed_at: null
-commit: null
+claimed_by: "agent:executor"
+claimed_at: "2027-01-02T03:05:00Z"
+commit: "4f63977c1"
+last_verified_at: "2027-01-02T04:29:00Z"
+last_verified_commit: "4f63977c1"
+verification_evidence: "Mutex-serialized ShmRegion::{disarm_unlink,rearm_unlink,unlink_now}, ShmCapsule.v2 C-ABI, linearizable AtomicU8 ArrowCursorReleaseGuard/ArrowShmHandoff, and zero-copy snapshot_or_share/PyMemoryView verified via 24/24 vertebra-core shm tests and 30/30 vertebra-py response/cursor/finalize/submit tests."
 sources:
   - id: core-shm
     resource: repo:crates/vertebra-core/src/shm.rs::ShmCapsule

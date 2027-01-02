@@ -76,5 +76,6 @@ pub(super) fn build_unary_rsgi_response(
         body: payload,
         headers,
         request_id,
+        arrow_shm_handoff: None,
     }
 }

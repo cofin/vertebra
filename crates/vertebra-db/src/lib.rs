@@ -25,6 +25,8 @@ pub mod arrow_ffi;
 pub mod arrow_shm;
 #[cfg(feature = "arrow-ffi")]
 pub mod arrow_stream;
+#[cfg(feature = "arrow-ffi")]
+pub mod arrow_wire;
 #[cfg(feature = "broker")]
 pub mod broker_capsule;
 #[cfg(feature = "broker")]
@@ -108,6 +110,11 @@ pub use arrow_stream::{
     ArrowStreamBlockingReader, ArrowStreamSource, ArrowStreamSourceExt, BlockingBatchQueue,
     BlockingProducerCloseGuard, ChannelArrowStreamSource, NextBatchFuture, VecArrowStreamSource,
     poll_channel_with_cancel,
+};
+#[cfg(feature = "arrow-ffi")]
+pub use arrow_wire::{
+    ArrowWireFormat, ArrowWireTranscoder, DEFAULT_WIRE_CHUNK_BYTES, JsonEnvelope,
+    encode_reader_to_wire, parse_fixed_offset_secs,
 };
 #[cfg(all(feature = "broker", feature = "pyo3"))]
 pub use broker_capsule::new_broker_engine_pycapsule;

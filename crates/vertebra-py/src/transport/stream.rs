@@ -1090,7 +1090,7 @@ fn send_shm_stream_frame_detached(
     }
 }
 
-fn submit_shm_stream_frames_on_transport(
+pub(super) fn submit_shm_stream_frames_on_transport(
     transport: &Transport,
     request_id: u64,
     status: u16,

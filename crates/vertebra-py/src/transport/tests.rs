@@ -538,6 +538,7 @@ fn submit_batch_raw_preserves_zero_copy_response_bodies_on_bridge() {
                 body: body_a,
                 headers: vec![(b"x-mode".to_vec(), b"batch".to_vec())],
                 request_id: 41,
+                arrow_shm_handoff: None,
             },
         )
         .expect("create response a");
@@ -551,6 +552,7 @@ fn submit_batch_raw_preserves_zero_copy_response_bodies_on_bridge() {
                 body: body_b,
                 headers: vec![(b"x-mode".to_vec(), b"single".to_vec())],
                 request_id: 42,
+                arrow_shm_handoff: None,
             },
         )
         .expect("create response b");
@@ -1047,6 +1049,7 @@ fn submit_batch_raw_accepts_response_zero_copy_and_mixed_tuples_on_bridge() {
                 body: body_bytes,
                 headers: vec![(b"x-a".to_vec(), b"1".to_vec())],
                 request_id: 1,
+                arrow_shm_handoff: None,
             },
         )
         .expect("create Response");
@@ -1115,6 +1118,7 @@ fn submit_batch_raw_shm_accepts_response_and_mixed_tuples() {
                 body: Bytes::from_static(b"shm-resp-body"),
                 headers: vec![(b"x-a".to_vec(), b"1".to_vec())],
                 request_id: 1,
+                arrow_shm_handoff: None,
             },
         )
         .expect("create Response");
@@ -1125,6 +1129,7 @@ fn submit_batch_raw_shm_accepts_response_and_mixed_tuples() {
                 body: Bytes::new(),
                 headers: Vec::new(),
                 request_id: 2,
+                arrow_shm_handoff: None,
             },
         )
         .expect("create empty Response");
