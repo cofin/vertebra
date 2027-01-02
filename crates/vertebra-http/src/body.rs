@@ -179,6 +179,8 @@ struct DropGuardBody<F: FnOnce() + Send + 'static> {
     on_drop: Option<F>,
 }
 
+impl<F: FnOnce() + Send + 'static> Unpin for DropGuardBody<F> {}
+
 impl<F: FnOnce() + Send + 'static> Drop for DropGuardBody<F> {
     fn drop(&mut self) {
         if let Some(on_drop) = self.on_drop.take() {
@@ -192,13 +194,10 @@ impl<F: FnOnce() + Send + 'static> Body for DropGuardBody<F> {
     type Error = BoxError;
 
     fn poll_frame(
-        self: Pin<&mut Self>,
+        mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
-        // SAFETY: `DropGuardBody` is structurally pinned to `inner` (`ResponseBody: Unpin`) and
-        // `on_drop` is never pinned; taking `&mut inner` via `get_unchecked_mut` does not move `self`.
-        let this = unsafe { self.get_unchecked_mut() };
-        Pin::new(&mut this.inner).poll_frame(cx)
+        Pin::new(&mut self.inner).poll_frame(cx)
     }
 
     fn is_end_stream(&self) -> bool {
@@ -298,6 +297,7 @@ pub struct PermitGuardBody {
     inner: ResponseBody,
     permit: Option<OwnedAdmissionPermit>,
     failed: bool,
+    saw_trailers: bool,
 }
 
 impl PermitGuardBody {
@@ -307,19 +307,20 @@ impl PermitGuardBody {
             inner,
             permit: Some(permit),
             failed: initial_failed,
+            saw_trailers: false,
         }
     }
 
-    /// Return `true` when `headers` carries a `grpc-status` value other than `"0"`.
+    /// Return `true` when any `grpc-status` value in `headers` is non-UTF-8 or not `"0"`.
     #[inline]
     pub fn has_nonzero_grpc_status(headers: &HeaderMap) -> bool {
-        let Some(val) = headers.get("grpc-status") else {
-            return false;
-        };
-        match val.to_str() {
-            Ok(raw) => raw.trim() != "0",
-            Err(_) => true,
-        }
+        headers
+            .get_all("grpc-status")
+            .iter()
+            .any(|val| match val.to_str() {
+                Ok(raw) => raw.trim() != "0",
+                Err(_) => true,
+            })
     }
 }
 
@@ -328,7 +329,7 @@ impl Drop for PermitGuardBody {
         if let Some(permit) = self.permit.take() {
             if self.failed {
                 permit.record_failure();
-            } else if self.inner.is_end_stream() {
+            } else if self.saw_trailers || self.inner.is_end_stream() {
                 permit.record_success();
             } else {
                 drop(permit);
@@ -348,10 +349,11 @@ impl Body for PermitGuardBody {
         match Pin::new(&mut self.inner).poll_frame(cx) {
             Poll::Pending => Poll::Pending,
             Poll::Ready(Some(Ok(frame))) => {
-                if let Some(trailers) = frame.trailers_ref()
-                    && Self::has_nonzero_grpc_status(trailers)
-                {
-                    self.failed = true;
+                if let Some(trailers) = frame.trailers_ref() {
+                    self.saw_trailers = true;
+                    if Self::has_nonzero_grpc_status(trailers) {
+                        self.failed = true;
+                    }
                 }
                 Poll::Ready(Some(Ok(frame)))
             }

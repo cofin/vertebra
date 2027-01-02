@@ -377,7 +377,7 @@ Status: `[6/39 files documented]` (each owning chapter updates its corresponding
 - [x] [4ad1d21] `ch02-arrow-stream-and-c-abi` — Add `ArrowStreamSource`, Arrow C Data Interface, and OLAP broker capsule parity (`chapters/ch02-arrow-stream-and-c-abi/spec.md`)
 - [ ] `ch03-streaming-arrow-wire-vre2` — Lift streaming `ArrowWireTranscoder`, zero-copy `ArrowCursor`, and >64 MiB `VRE2` streaming (`chapters/ch03-streaming-arrow-wire-vre2/spec.md`)
 - [ ] `ch04-ipc-cross-uid-slab-dbrpc` — Add cross-UID broker attach, `ArrowSlabRing` with spill fallback, and cross-process DBRPC (`chapters/ch04-ipc-cross-uid-slab-dbrpc/spec.md`)
-- [ ] `ch05-http-lame-duck-h2-otlp` — Add HTTP lame-duck drain, streaming HTTP/2 gRPC pass-through, ALPN config, and Rust OTLP (`chapters/ch05-http-lame-duck-h2-otlp/spec.md`)
+- [~] `ch05-http-lame-duck-h2-otlp` — Add HTTP lame-duck drain, streaming HTTP/2 gRPC pass-through, ALPN config, and Rust OTLP (`chapters/ch05-http-lame-duck-h2-otlp/spec.md`)
 - [ ] `ch06-storage-enterprise-signing` — Add S3 STS tokens, Azure User Delegation SAS, and dynamic OCI PAR creation (`chapters/ch06-storage-enterprise-signing/spec.md`)
 - [ ] `ch07-wire-pgwire-and-delta-sharing` — Lift PG codecs to `vertebra-db` and add `vertebra-wire` (`pgwire` + `delta-sharing`) (`chapters/ch07-wire-pgwire-and-delta-sharing/spec.md`)
 - [ ] `ch08-wire-arrow-flight-sql` — Add Arrow Flight and Flight SQL server module to `vertebra-wire` over HTTP/2 (`chapters/ch08-wire-arrow-flight-sql/spec.md`)
@@ -402,9 +402,9 @@ Reserve slow release gates (full workspace tests, wheel isolation verification, 
 
 ## 6. Current State & Remaining Plan Snapshot
 
-- **State**: `active` (`status: stable`, `plan_revision: 2`, `plan_commit: "9e85026a8"`, `last_verified_checkpoint: "4ad1d2188"`, `last_reviewed_chapter: ch02-arrow-stream-and-c-abi`, `last_reviewed_commit: "4ad1d2188"`).
-- **Progress**: `2/16` chapters completed (`ch01-optional-pyo3-and-upgrades` `#718` at `b28f0f11b`, `ch02-arrow-stream-and-c-abi` `#733`/`#736` at `4ad1d2188`); `14` chapters remain (`ch03`–`ch16`).
-- **Next Active Chapter**: `ch05-http-lame-duck-h2-otlp` (Wave 2 remaining: `ch05`, `ch06`, `ch09`; Wave 3 now unblocked by `ch02`).
+- **State**: `active` (`status: stable`, `plan_revision: 2`, `plan_commit: "9e85026a8"`, `last_verified_checkpoint: "6e515d6d8"`, `last_reviewed_chapter: ch02-arrow-stream-and-c-abi`, `last_reviewed_commit: "4ad1d2188"`).
+- **Progress**: `2/16` chapters completed (`ch01-optional-pyo3-and-upgrades` `#718` at `b28f0f11b`, `ch02-arrow-stream-and-c-abi` `#733`/`#736` at `4ad1d2188`); `ch05-http-lame-duck-h2-otlp` active (`3/3` tasks implemented, under independent review).
+- **Active Chapter**: `ch05-http-lame-duck-h2-otlp` (remediating independent review findings before closeout).
 
 [^root-pyproject]: `pyproject.toml` — Root `vertebra-core` manifest, extras, and tool configuration.
 [^server-pyproject]: `crates/vertebra-http/pyproject.toml` — `vertebra-server` package manifest and wheel include/exclude boundaries.

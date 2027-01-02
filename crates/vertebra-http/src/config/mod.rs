@@ -340,10 +340,14 @@ impl ServerConfig {
 
     /// Validate that enabled HTTP/3 settings are backed by TLS configuration and the `http3` feature.
     pub fn validate_http3(&self) -> Result<(), String> {
+        self.validate_http3_with_tls(false)
+    }
+
+    pub(crate) fn validate_http3_with_tls(&self, has_external_tls: bool) -> Result<(), String> {
         if !self.http3.enabled {
             return Ok(());
         }
-        if self.tls.is_none() {
+        if self.tls.is_none() && !has_external_tls {
             return Err(
                 "HTTP/3 requires TLS configuration (set VERTEBRA_TLS_CERT and VERTEBRA_TLS_KEY)"
                     .to_string(),

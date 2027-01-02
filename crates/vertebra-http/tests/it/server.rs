@@ -2279,19 +2279,39 @@ async fn test_empty_incoming_body_validates_duplicate_content_encoding_and_conte
 async fn test_lame_duck_readiness_draining_and_inflight_completion() {
     let mut table = RouteTable::new();
     table.insert("GET", "/hello");
+    table.insert("GET", "/inflight");
     let router = Arc::new(Router::from_table(table).unwrap());
     let (dispatcher, _direct_rx) = Dispatcher::new_direct(16);
     let dispatcher = Arc::new(dispatcher);
     let (collector_tx, mut collector_rx) =
         tokio::sync::mpsc::channel::<vertebra_http::batcher::PendingRequest>(16);
+    let (inflight_started_tx, inflight_started_rx) = oneshot::channel::<()>();
+    let release_inflight = Arc::new(tokio::sync::Notify::new());
+    let release_inflight_worker = Arc::clone(&release_inflight);
 
     let worker_handle = tokio::spawn(async move {
+        let mut started_tx = Some(inflight_started_tx);
         while let Some(pending) = collector_rx.recv().await {
-            let _ = pending.reply.send(PendingResponse::unary(
-                200,
-                bytes::Bytes::new(),
-                bytes::Bytes::from_static(b"lame-duck-ok"),
-            ));
+            if pending.path_and_query.path() == "/inflight" {
+                if let Some(tx) = started_tx.take() {
+                    let _ = tx.send(());
+                }
+                let release = Arc::clone(&release_inflight_worker);
+                tokio::spawn(async move {
+                    release.notified().await;
+                    let _ = pending.reply.send(PendingResponse::unary(
+                        200,
+                        bytes::Bytes::new(),
+                        bytes::Bytes::from_static(b"inflight-ok"),
+                    ));
+                });
+            } else {
+                let _ = pending.reply.send(PendingResponse::unary(
+                    200,
+                    bytes::Bytes::new(),
+                    bytes::Bytes::from_static(b"lame-duck-ok"),
+                ));
+            }
         }
     });
 
@@ -2300,7 +2320,7 @@ async fn test_lame_duck_readiness_draining_and_inflight_completion() {
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
     let config = Arc::new(ServerConfig {
         bind: addr,
-        lame_duck_duration: Duration::from_millis(450),
+        lame_duck_duration: Duration::from_millis(1_000),
         drain_timeout: Duration::from_secs(2),
         ..ServerConfig::default()
     });
@@ -2322,12 +2342,25 @@ async fn test_lame_duck_readiness_draining_and_inflight_completion() {
     assert_eq!(ready_before.status(), 200);
     assert_eq!(ready_before.text().await.unwrap(), "{\"status\":\"ready\"}");
 
+    // Start an in-flight request before shutdown and hold it across the lame-duck transition.
+    let inflight_client = client.clone();
+    let inflight_req = tokio::spawn(async move {
+        inflight_client
+            .get(format!("http://{addr}/inflight"))
+            .send()
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(2), inflight_started_rx)
+        .await
+        .expect("in-flight request must reach worker before shutdown")
+        .unwrap();
+
     // Trigger graceful shutdown -> server enters HealthState::Draining while keeping listener open.
     let _ = shutdown_tx.send(());
 
     let mut ready_status = 0u16;
     let mut ready_body = String::new();
-    for _ in 0..30 {
+    for _ in 0..50 {
         let resp = client
             .get(format!("http://{addr}/readyz"))
             .send()
@@ -2361,6 +2394,15 @@ async fn test_lame_duck_readiness_draining_and_inflight_completion() {
         .unwrap();
     assert_eq!(routed.status(), 200);
     assert_eq!(routed.text().await.unwrap(), "lame-duck-ok");
+
+    release_inflight.notify_one();
+    let inflight_resp = tokio::time::timeout(Duration::from_secs(2), inflight_req)
+        .await
+        .expect("in-flight request must complete during lame-duck")
+        .unwrap()
+        .unwrap();
+    assert_eq!(inflight_resp.status(), 200);
+    assert_eq!(inflight_resp.text().await.unwrap(), "inflight-ok");
 
     tokio::time::timeout(Duration::from_secs(3), server_handle)
         .await
@@ -2405,17 +2447,23 @@ async fn test_lame_duck_fast_abort_skips_remaining_window() {
 
     let client = http_client();
     let _ = shutdown_tx.send(());
-    for _ in 0..30 {
+    let mut ready_status = 0u16;
+    let mut ready_body = String::new();
+    for _ in 0..50 {
         let resp = client
             .get(format!("http://{addr}/readyz"))
             .send()
             .await
             .unwrap();
-        if resp.status() == 503 {
+        ready_status = resp.status().as_u16();
+        ready_body = resp.text().await.unwrap();
+        if ready_status == 503 {
             break;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
+    assert_eq!(ready_status, 503);
+    assert_eq!(ready_body, "{\"status\":\"draining\"}");
 
     let started = tokio::time::Instant::now();
     let _ = abort_tx.send(());

@@ -1570,7 +1570,11 @@ fn run() -> Result<(), BoxError> {
                 config.workers.broker_max_overflow,
                 config.workers.broker_stmt_capacity,
             )?
-            .with_drain_timeout(config.drain_timeout);
+            .with_drain_timeout(
+                config
+                    .drain_timeout
+                    .saturating_add(config.lame_duck_duration),
+            );
             supervisor.spawn_all()?;
             supervisor.run(wait_for_shutdown_signal()).await;
             Ok(())
@@ -1596,7 +1600,10 @@ fn emit_fatal_error(err: &dyn std::fmt::Display) {
 }
 
 fn main() -> ExitCode {
+    #[cfg(feature = "otel-otlp")]
     let _otlp_guard = init_tracing();
+    #[cfg(not(feature = "otel-otlp"))]
+    init_tracing();
     let exit_code = match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) if err.is::<StartupFailure>() => {

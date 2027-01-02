@@ -313,7 +313,7 @@ impl StreamingServiceMount {
     #[inline]
     pub fn matches_path(&self, req_path: &str) -> bool {
         if self.path_prefix == "/" {
-            return true;
+            return req_path.starts_with('/');
         }
         if req_path == self.path_prefix {
             return true;
@@ -747,7 +747,11 @@ pub async fn run_with_listener_state_and_abort(
     fast_abort: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let config = Arc::clone(&state.config);
-    config.validate_http3()?;
+    #[cfg(feature = "tls")]
+    let has_external_tls = state.tls_acceptor.is_some();
+    #[cfg(not(feature = "tls"))]
+    let has_external_tls = false;
+    config.validate_http3_with_tls(has_external_tls)?;
 
     let bound_addr = listener.local_addr().unwrap_or(config.bind);
     info!(addr = %bound_addr, reuse_port = config.reuse_port, "vertebra-http listening");
@@ -857,12 +861,50 @@ pub async fn run_with_listener_state_and_abort(
         None
     };
 
+    struct LameDuckState {
+        draining: bool,
+        duration: Duration,
+        sleep: Option<Pin<Box<tokio::time::Sleep>>>,
+    }
+
+    impl LameDuckState {
+        fn new(duration: Duration) -> Self {
+            Self {
+                draining: false,
+                duration,
+                sleep: None,
+            }
+        }
+
+        /// Transition into `HealthState::Draining`; returns `true` when the accept loop should exit immediately.
+        fn on_shutdown(&mut self, health: &HealthEndpoint, context: &str) -> bool {
+            health.set_state(HealthState::Draining);
+            self.draining = true;
+            if self.duration.is_zero() {
+                info!(context, "shutdown signal received, stopping accept loop");
+                return true;
+            }
+            info!(
+                context,
+                lame_duck_ms = self.duration.as_millis() as u64,
+                "shutdown signal received, entering lame-duck readiness drain window"
+            );
+            self.sleep = Some(Box::pin(tokio::time::sleep(self.duration)));
+            false
+        }
+
+        async fn wait_elapsed(&mut self) {
+            if let Some(sleep) = self.sleep.as_mut() {
+                sleep.as_mut().await;
+            }
+        }
+    }
+
     let graceful = GracefulShutdown::new();
     let (h1_drain_tx, _) = watch::channel(());
     let mut conn_tasks = JoinSet::new();
     let mut accept_backoff = Duration::from_millis(5);
-    let mut draining = false;
-    let mut lame_duck_sleep: Option<Pin<Box<tokio::time::Sleep>>> = None;
+    let mut lame_duck = LameDuckState::new(config.lame_duck_duration);
 
     tokio::pin!(shutdown);
     tokio::pin!(fast_abort);
@@ -885,31 +927,16 @@ pub async fn run_with_listener_state_and_abort(
                                             Err(_) => break 'accept,
                                         },
                                         Some(_) = conn_tasks.join_next(), if !conn_tasks.is_empty() => {}
-                                        _ = &mut shutdown, if !draining => {
-                                            state.health_endpoint.set_state(HealthState::Draining);
-                                            draining = true;
-                                            if config.lame_duck_duration.is_zero() {
-                                                info!("shutdown signal received, stopping accept loop");
+                                        _ = &mut shutdown, if !lame_duck.draining => {
+                                            if lame_duck.on_shutdown(&state.health_endpoint, "permit_wait") {
                                                 break 'accept;
                                             }
-                                            info!(
-                                                lame_duck_ms = config.lame_duck_duration.as_millis() as u64,
-                                                "shutdown signal received, entering lame-duck readiness drain window"
-                                            );
-                                            lame_duck_sleep = Some(Box::pin(tokio::time::sleep(config.lame_duck_duration)));
                                         }
                                         _ = &mut fast_abort => {
-                                            if !draining {
-                                                state.health_endpoint.set_state(HealthState::Draining);
-                                            }
                                             info!("fast-abort signal received, ending accept loop immediately");
                                             break 'accept;
                                         }
-                                        _ = async {
-                                            if let Some(sleep) = lame_duck_sleep.as_mut() {
-                                                sleep.as_mut().await;
-                                            }
-                                        }, if lame_duck_sleep.is_some() => {
+                                        _ = lame_duck.wait_elapsed(), if lame_duck.sleep.is_some() => {
                                             info!("lame-duck window elapsed, stopping accept loop");
                                             break 'accept;
                                         }
@@ -953,31 +980,16 @@ pub async fn run_with_listener_state_and_abort(
                         loop {
                             tokio::select! {
                                 _ = &mut backoff_sleep => break,
-                                _ = &mut shutdown, if !draining => {
-                                    state.health_endpoint.set_state(HealthState::Draining);
-                                    draining = true;
-                                    if config.lame_duck_duration.is_zero() {
-                                        info!("shutdown signal received during accept backoff, stopping accept loop");
+                                _ = &mut shutdown, if !lame_duck.draining => {
+                                    if lame_duck.on_shutdown(&state.health_endpoint, "accept_backoff") {
                                         break 'accept;
                                     }
-                                    info!(
-                                        lame_duck_ms = config.lame_duck_duration.as_millis() as u64,
-                                        "shutdown signal received during accept backoff, entering lame-duck readiness drain window"
-                                    );
-                                    lame_duck_sleep = Some(Box::pin(tokio::time::sleep(config.lame_duck_duration)));
                                 }
                                 _ = &mut fast_abort => {
-                                    if !draining {
-                                        state.health_endpoint.set_state(HealthState::Draining);
-                                    }
                                     info!("fast-abort signal received during accept backoff, stopping accept loop");
                                     break 'accept;
                                 }
-                                _ = async {
-                                    if let Some(sleep) = lame_duck_sleep.as_mut() {
-                                        sleep.as_mut().await;
-                                    }
-                                }, if lame_duck_sleep.is_some() => {
+                                _ = lame_duck.wait_elapsed(), if lame_duck.sleep.is_some() => {
                                     info!("lame-duck window elapsed during accept backoff, stopping accept loop");
                                     break 'accept;
                                 }
@@ -990,31 +1002,16 @@ pub async fn run_with_listener_state_and_abort(
                 }
             }
             Some(_) = conn_tasks.join_next(), if !conn_tasks.is_empty() => {}
-            _ = &mut shutdown, if !draining => {
-                state.health_endpoint.set_state(HealthState::Draining);
-                draining = true;
-                if config.lame_duck_duration.is_zero() {
-                    info!("shutdown signal received, stopping accept loop");
+            _ = &mut shutdown, if !lame_duck.draining => {
+                if lame_duck.on_shutdown(&state.health_endpoint, "accept_loop") {
                     break 'accept;
                 }
-                info!(
-                    lame_duck_ms = config.lame_duck_duration.as_millis() as u64,
-                    "shutdown signal received, entering lame-duck readiness drain window"
-                );
-                lame_duck_sleep = Some(Box::pin(tokio::time::sleep(config.lame_duck_duration)));
             }
             _ = &mut fast_abort => {
-                if !draining {
-                    state.health_endpoint.set_state(HealthState::Draining);
-                }
                 info!("fast-abort signal received, stopping accept loop immediately");
                 break 'accept;
             }
-            _ = async {
-                if let Some(sleep) = lame_duck_sleep.as_mut() {
-                    sleep.as_mut().await;
-                }
-            }, if lame_duck_sleep.is_some() => {
+            _ = lame_duck.wait_elapsed(), if lame_duck.sleep.is_some() => {
                 info!("lame-duck window elapsed, stopping accept loop");
                 break 'accept;
             }

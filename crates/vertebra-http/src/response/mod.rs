@@ -8,10 +8,8 @@ mod intercepts;
 mod ws_upgrade;
 mod zpages;
 
-pub use crate::body::{
-    BoxBody, BoxError, FrameReceiver, HttpResponse, PermitGuardBody, ResponseBody, StreamingBody,
-    boxed_body, full_body, stream_body,
-};
+pub use crate::body::{FrameReceiver, HttpResponse, ResponseBody, full_body, stream_body};
+use crate::body::{PermitGuardBody, StreamingBody, boxed_body};
 pub(crate) use encode::etag_matches_if_none_match;
 pub use encode::{
     McpObservabilityHeaders, build_response, encode_header_map_compact, encode_response_headers,
@@ -259,16 +257,18 @@ async fn dispatch_request(
     });
 
     #[cfg(feature = "otel-otlp")]
-    let otel_span = {
+    let otel_span = crate::otlp::is_active().then(|| {
         let span = tracing::info_span!(
             "http.server.request",
             http.request.method = %parts.method,
             url.path = %parts.uri.path(),
             http.response.status_code = tracing::field::Empty,
         );
-        crate::otlp::attach_w3c_parent(&span, extract_trace_context(&parts.headers).as_ref());
+        if !span.is_disabled() {
+            crate::otlp::attach_w3c_parent(&span, extract_trace_context(&parts.headers).as_ref());
+        }
         span
-    };
+    });
 
     let mut resp = if !inbound_host_valid {
         let mut bad = error_response(StatusCode::BAD_REQUEST, "Invalid host header");
@@ -290,16 +290,22 @@ async fn dispatch_request(
             &state,
         );
         #[cfg(feature = "otel-otlp")]
-        let resp = tracing::Instrument::instrument(inner, otel_span.clone()).await;
+        let resp = if let Some(ref span) = otel_span {
+            tracing::Instrument::instrument(inner, span.clone()).await
+        } else {
+            inner.await
+        };
         #[cfg(not(feature = "otel-otlp"))]
         let resp = inner.await;
         resp
     };
     #[cfg(feature = "otel-otlp")]
-    otel_span.record(
-        "http.response.status_code",
-        i64::from(resp.status().as_u16()),
-    );
+    if let Some(ref span) = otel_span {
+        span.record(
+            "http.response.status_code",
+            i64::from(resp.status().as_u16()),
+        );
+    }
     apply_server_header(resp.headers_mut(), state.server_header.as_ref());
     if let Some(port) = state.http3_port {
         crate::http3::inject_alt_svc_header(
@@ -664,22 +670,23 @@ async fn dispatch_request_inner(
             .and_then(|v| v.to_str().ok())
             .and_then(|raw| parse_grpc_timeout(raw).ok());
         let trace_context = extract_trace_context(&parts.headers);
-        let mut req_builder = Request::builder()
-            .method(parts.method.clone())
-            .uri(parts.uri.clone())
-            .version(parts.version);
-        if let Some(headers) = req_builder.headers_mut() {
-            *headers = parts.headers.clone();
-        }
         let streaming_body = match body {
             RequestBodySource::Incoming(inc) => StreamingBody::Incoming(inc),
             RequestBodySource::Buffered(buf) => StreamingBody::Buffered(Full::new(buf)),
         };
-        let mut req = req_builder
-            .body(streaming_body)
-            .expect("streaming request must build from valid parts");
-        *req.extensions_mut() = std::mem::take(&mut parts.extensions);
-        req.extensions_mut().insert(StreamingRequestContext {
+        let (mut req_parts, ()) = Request::new(()).into_parts();
+        req_parts.version = parts.version;
+        req_parts.extensions = std::mem::take(&mut parts.extensions);
+        if state.access_logger.is_none() {
+            req_parts.method = std::mem::take(&mut parts.method);
+            req_parts.uri = std::mem::take(&mut parts.uri);
+            req_parts.headers = std::mem::take(&mut parts.headers);
+        } else {
+            req_parts.method = parts.method.clone();
+            req_parts.uri = parts.uri.clone();
+            req_parts.headers = parts.headers.clone();
+        }
+        req_parts.extensions.insert(StreamingRequestContext {
             peer_addr,
             secure,
             peer_identity: peer_identity.clone(),
@@ -687,8 +694,9 @@ async fn dispatch_request_inner(
             grpc_timeout,
         });
         if let Some(identity) = peer_identity {
-            req.extensions_mut().insert(identity);
+            req_parts.extensions.insert(identity);
         }
+        let req = Request::from_parts(req_parts, streaming_body);
         let mut resp = service.call(req).await;
         if let Some(permit) = permit {
             let initial_failed = resp.status().is_server_error()

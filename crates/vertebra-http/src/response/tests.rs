@@ -3116,17 +3116,60 @@ async fn response_body_variants_unsync_boxed_drop_guard_and_unary_413() {
     );
     assert_eq!(collected.to_bytes(), Bytes::from_static(b"boxed"));
 
+    let mut dup_grpc_headers = http::HeaderMap::new();
+    dup_grpc_headers.append("grpc-status", HeaderValue::from_static("0"));
+    dup_grpc_headers.append("grpc-status", HeaderValue::from_static("13"));
+    assert!(PermitGuardBody::has_nonzero_grpc_status(&dup_grpc_headers));
+
     let bp = Arc::new(BackpressureController::new(BackpressureConfig {
         max_in_flight: 4,
         max_queue_depth: 0,
         circuit_breaker: CircuitBreakerConfig {
             failure_rate_threshold: 0.5,
-            min_samples: 2,
+            min_samples: 3,
             window: Duration::from_secs(10),
             half_open_probe_count: 1,
         },
         ..BackpressureConfig::default()
     }));
+
+    // Dropping an unconsumed PermitGuardBody releases the permit without recording success/failure.
+    let p_drop = bp.try_acquire_owned_for_path("/svc/rpc").await.unwrap();
+    assert_eq!(bp.snapshot().in_flight, 1);
+    let dropped_body = PermitGuardBody::new(
+        boxed_body(UnsyncChunkBody {
+            chunks: vec![Ok(Frame::data(Bytes::from_static(b"never-polled")))],
+            polled: Cell::new(0),
+        }),
+        p_drop,
+        false,
+    );
+    drop(dropped_body);
+    assert_eq!(bp.snapshot().in_flight, 0);
+    assert_eq!(bp.snapshot().circuit_state, CircuitState::Closed);
+
+    // Dropping PermitGuardBody immediately after receiving grpc-status: 0 trailers (Hyper H2
+    // PipeToSendStream behavior without polling None) records success.
+    let p_trailer_ok = bp.try_acquire_owned_for_path("/svc/rpc").await.unwrap();
+    let mut ok_trailers = http::HeaderMap::new();
+    ok_trailers.insert("grpc-status", HeaderValue::from_static("0"));
+    let mut trailer_ok_body = PermitGuardBody::new(
+        boxed_body(UnsyncChunkBody {
+            chunks: vec![
+                Ok(Frame::trailers(ok_trailers)),
+                Ok(Frame::data(Bytes::from_static(b"unpolled"))),
+            ],
+            polled: Cell::new(0),
+        }),
+        p_trailer_ok,
+        false,
+    );
+    let first_frame = trailer_ok_body.frame().await.unwrap().unwrap();
+    assert!(first_frame.is_trailers());
+    drop(trailer_ok_body);
+    assert_eq!(bp.snapshot().in_flight, 0);
+    assert_eq!(bp.snapshot().circuit_state, CircuitState::Closed);
+
     let p1 = bp.try_acquire_owned_for_path("/svc/rpc").await.unwrap();
     assert_eq!(bp.snapshot().in_flight, 1);
     let mut fail_trailers = http::HeaderMap::new();

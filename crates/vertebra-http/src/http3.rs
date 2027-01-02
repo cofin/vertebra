@@ -1672,7 +1672,13 @@ where
         let Some(frame_res) = next_frame else {
             break;
         };
-        let frame = frame_res.map_err(|e| Http3Error::H3(e.to_string()))?;
+        let frame = match frame_res {
+            Ok(frame) => frame,
+            Err(e) => {
+                stream.stop_stream(h3::error::Code::H3_INTERNAL_ERROR);
+                return Err(Http3Error::H3(e.to_string()));
+            }
+        };
         match frame.into_data() {
             Ok(data) => {
                 if !data.is_empty() {

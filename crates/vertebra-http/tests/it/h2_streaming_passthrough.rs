@@ -1,4 +1,4 @@
-//! End-to-end HTTP/2 streaming request and response pass-through tests (`ch05:t02`).
+//! End-to-end HTTP/2 streaming request and response pass-through tests.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -18,7 +18,9 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot};
 
 use vertebra_http::backpressure::{BackpressureConfig, CircuitBreakerConfig, CircuitState};
-use vertebra_http::body::{BoxError, HttpResponse, StreamingBody, boxed_body, full_body};
+#[cfg(feature = "tls")]
+use vertebra_http::body::full_body;
+use vertebra_http::body::{BoxError, HttpResponse, StreamingBody, boxed_body};
 use vertebra_http::config::ServerConfig;
 use vertebra_http::dispatcher::Dispatcher;
 use vertebra_http::grpc::{
@@ -27,7 +29,9 @@ use vertebra_http::grpc::{
 };
 use vertebra_http::jwks::JwksConfig;
 use vertebra_http::routing::{RouteTable, Router};
-use vertebra_http::server::{self, ServerState, StreamingRequestContext, StreamingService};
+#[cfg(feature = "tls")]
+use vertebra_http::server::StreamingRequestContext;
+use vertebra_http::server::{self, ServerState, StreamingService};
 
 struct ChannelBody {
     rx: mpsc::Receiver<Result<Frame<Bytes>, BoxError>>,
@@ -490,6 +494,12 @@ impl StreamingService for MiddlewareTestService {
                         trailers.insert("grpc-status", HeaderValue::from_static("13"));
                         let _ = tx.send(Ok(Frame::trailers(trailers))).await;
                     }
+                    "ok-trailers" => {
+                        let _ = tx.send(Ok(Frame::data(Bytes::from_static(b"ok")))).await;
+                        let mut trailers = HeaderMap::new();
+                        trailers.insert("grpc-status", HeaderValue::from_static("0"));
+                        let _ = tx.send(Ok(Frame::trailers(trailers))).await;
+                    }
                     "stream-err" => {
                         let _ = tx.send(Err("synthetic stream failure".into())).await;
                     }
@@ -555,8 +565,8 @@ async fn test_h2_streaming_preserves_jwks_timeout_and_permit_guard_accounting() 
         max_queue_depth: 0,
         circuit_breaker: CircuitBreakerConfig {
             failure_rate_threshold: 0.5,
-            min_samples: 2,
-            window: Duration::from_secs(10),
+            min_samples: 3,
+            window: Duration::from_millis(200),
             half_open_probe_count: 1,
         },
         ..BackpressureConfig::default()
@@ -596,7 +606,7 @@ async fn test_h2_streaming_preserves_jwks_timeout_and_permit_guard_accounting() 
         let _ = conn.await;
     });
 
-    // 1. Missing Bearer token -> 401 before service invocation.
+    // 1. Missing or invalid Bearer token -> 401 before service invocation.
     let unauth_req = Request::builder()
         .method(Method::POST)
         .uri("http://localhost/svc.Protected/ok")
@@ -605,6 +615,17 @@ async fn test_h2_streaming_preserves_jwks_timeout_and_permit_guard_accounting() 
         .unwrap();
     let unauth_resp = sender.send_request(unauth_req).await.unwrap();
     assert_eq!(unauth_resp.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+    let invalid_jwt_req = Request::builder()
+        .method(Method::POST)
+        .uri("http://localhost/svc.Protected/ok")
+        .header("authorization", "Bearer invalid.jwt.token")
+        .header("content-type", "application/grpc+proto")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let invalid_jwt_resp = sender.send_request(invalid_jwt_req).await.unwrap();
+    assert_eq!(invalid_jwt_resp.status(), StatusCode::UNAUTHORIZED);
     assert_eq!(calls.load(Ordering::SeqCst), 0);
 
     // 2. Malformed grpc-timeout -> trailers-only grpc-status: 3 before service invocation.
@@ -661,7 +682,38 @@ async fn test_h2_streaming_preserves_jwks_timeout_and_permit_guard_accounting() 
     }
     assert_eq!(bp.snapshot().in_flight, 0);
 
-    // 4. Trailing non-zero grpc-status and stream frame Err both record failure once -> circuit opens.
+    // 3b. Early client disconnect drops PermitGuardBody mid-stream, releasing the permit without
+    // falsely tripping the circuit breaker.
+    let early_req = Request::builder()
+        .method(Method::POST)
+        .uri("http://localhost/svc.Protected/hold")
+        .header("authorization", format!("Bearer {token}"))
+        .header("content-type", "application/grpc+proto")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let early_resp = sender.send_request(early_req).await.unwrap();
+    assert_eq!(early_resp.status(), StatusCode::OK);
+    let mut early_body = early_resp.into_body();
+    let early_first = early_body
+        .frame()
+        .await
+        .unwrap()
+        .unwrap()
+        .into_data()
+        .unwrap();
+    assert_eq!(early_first, Bytes::from_static(b"chunk1"));
+    assert_eq!(bp.snapshot().in_flight, 1);
+    drop(early_body);
+    let early_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while bp.snapshot().in_flight != 0 && tokio::time::Instant::now() < early_deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(bp.snapshot().in_flight, 0);
+    assert_eq!(bp.snapshot().circuit_state, CircuitState::Closed);
+    release_notify.notify_one();
+
+    // 4. Trailing non-zero grpc-status and stream frame Err both record failure once -> circuit
+    // stays Closed after 1/2 (min_samples=3) and opens after stream-err (2/3 >= 0.5).
     let fail_req = Request::builder()
         .method(Method::POST)
         .uri("http://localhost/svc.Protected/grpc-fail")
@@ -670,6 +722,7 @@ async fn test_h2_streaming_preserves_jwks_timeout_and_permit_guard_accounting() 
         .body(Full::new(Bytes::new()))
         .unwrap();
     let fail_resp = sender.send_request(fail_req).await.unwrap();
+    assert_eq!(fail_resp.status(), StatusCode::OK);
     let fail_collected = fail_resp.into_body().collect().await.unwrap();
     assert_eq!(
         fail_collected
@@ -678,6 +731,12 @@ async fn test_h2_streaming_preserves_jwks_timeout_and_permit_guard_accounting() 
             .unwrap(),
         "13"
     );
+    let fail_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while bp.snapshot().in_flight != 0 && tokio::time::Instant::now() < fail_deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(bp.snapshot().in_flight, 0);
+    assert_eq!(bp.snapshot().circuit_state, CircuitState::Closed);
 
     let err_req = Request::builder()
         .method(Method::POST)
@@ -687,6 +746,7 @@ async fn test_h2_streaming_preserves_jwks_timeout_and_permit_guard_accounting() 
         .body(Full::new(Bytes::new()))
         .unwrap();
     let err_resp = sender.send_request(err_req).await.unwrap();
+    assert_eq!(err_resp.status(), StatusCode::OK);
     assert!(err_resp.into_body().collect().await.is_err());
 
     let cb_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
@@ -710,6 +770,35 @@ async fn test_h2_streaming_preserves_jwks_timeout_and_permit_guard_accounting() 
     let open_resp = sender.send_request(open_req).await.unwrap();
     assert_eq!(open_resp.status(), StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(calls.load(Ordering::SeqCst), calls_before_open);
+
+    // 5. After open window elapses, a successful trailer-terminated gRPC streaming RPC
+    // transitions the circuit breaker from HalfOpen back to Closed.
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let probe_req = Request::builder()
+        .method(Method::POST)
+        .uri("http://localhost/svc.Protected/ok-trailers")
+        .header("authorization", format!("Bearer {token}"))
+        .header("content-type", "application/grpc+proto")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let probe_resp = sender.send_request(probe_req).await.unwrap();
+    assert_eq!(probe_resp.status(), StatusCode::OK);
+    let probe_collected = probe_resp.into_body().collect().await.unwrap();
+    assert_eq!(
+        probe_collected
+            .trailers()
+            .and_then(|t| t.get("grpc-status"))
+            .unwrap(),
+        "0"
+    );
+    let recover_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while bp.snapshot().circuit_state != CircuitState::Closed
+        && tokio::time::Instant::now() < recover_deadline
+    {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(bp.snapshot().in_flight, 0);
+    assert_eq!(bp.snapshot().circuit_state, CircuitState::Closed);
 
     drop(sender);
     let _ = conn_task.await;

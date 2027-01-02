@@ -4,7 +4,7 @@
 //! parent-context bridging reusable by `vertebra-server` and pure-Rust crates
 //! such as `vertebra-wire` with zero `libpython` or `openssl` dependencies.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use opentelemetry::trace::TracerProvider as _;
@@ -13,12 +13,21 @@ use opentelemetry_otlp::{SpanExporter, WithExportConfig, WithTonicConfig};
 use opentelemetry_sdk::Resource;
 use opentelemetry_sdk::trace::{SdkTracer, SdkTracerProvider};
 use tonic::metadata::{MetadataKey, MetadataMap, MetadataValue};
+use tonic::transport::ClientTlsConfig;
 use tracing_opentelemetry::{OpenTelemetryLayer, OpenTelemetrySpanExt};
 use tracing_subscriber::registry::LookupSpan;
 use vertebra_core::telemetry::W3cTraceContext;
 
 const DEFAULT_SERVICE_NAME: &str = "vertebra-http";
 const DEFAULT_EXPORT_TIMEOUT_MS: u64 = 10_000;
+
+static ACTIVE_OTLP_GUARDS: AtomicUsize = AtomicUsize::new(0);
+
+/// Return `true` while at least one [`OtlpGuard`] is active and has not shut down.
+#[inline]
+pub fn is_active() -> bool {
+    ACTIVE_OTLP_GUARDS.load(Ordering::Acquire) > 0
+}
 
 /// Errors raised while constructing or flushing the OTLP gRPC span exporter.
 #[derive(Debug, thiserror::Error)]
@@ -50,7 +59,7 @@ impl OtlpConfig {
     }
 
     /// Resolve `OtlpConfig` from an arbitrary environment lookup function.
-    pub fn from_lookup<F>(lookup: F) -> Option<Self>
+    pub(crate) fn from_lookup<F>(lookup: F) -> Option<Self>
     where
         F: Fn(&str) -> Option<String>,
     {
@@ -137,6 +146,7 @@ impl OtlpGuard {
         if self.shutdown_called.swap(true, Ordering::AcqRel) {
             return;
         }
+        ACTIVE_OTLP_GUARDS.fetch_sub(1, Ordering::Release);
         let _enter = self
             .owned_runtime
             .as_ref()
@@ -151,7 +161,11 @@ impl Drop for OtlpGuard {
     fn drop(&mut self) {
         self.shutdown();
         if let Some(rt) = self.owned_runtime.take() {
-            rt.shutdown_timeout(self.export_timeout);
+            if tokio::runtime::Handle::try_current().is_ok() {
+                rt.shutdown_background();
+            } else {
+                rt.shutdown_timeout(self.export_timeout);
+            }
         }
     }
 }
@@ -164,18 +178,13 @@ pub fn build_otlp_layer<S>(
 where
     S: tracing::Subscriber + for<'span> LookupSpan<'span>,
 {
-    let owned_runtime = if tokio::runtime::Handle::try_current().is_ok() {
-        None
-    } else {
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .enable_all()
-            .thread_name("vtb-otlp")
-            .build()
-            .map_err(|err| OtlpError::RuntimeBuild(err.to_string()))?;
-        Some(rt)
-    };
-    let _enter = owned_runtime.as_ref().map(tokio::runtime::Runtime::enter);
+    let owned_runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .thread_name("vtb-otlp")
+        .build()
+        .map_err(|err| OtlpError::RuntimeBuild(err.to_string()))?;
+    let _enter = owned_runtime.enter();
 
     let mut metadata = MetadataMap::new();
     for (key, value) in &config.headers {
@@ -188,11 +197,20 @@ where
         metadata.append(meta_key, meta_val);
     }
 
-    let exporter = SpanExporter::builder()
+    let mut exporter_builder = SpanExporter::builder()
         .with_tonic()
         .with_endpoint(config.endpoint.clone())
         .with_timeout(config.export_timeout)
-        .with_metadata(metadata)
+        .with_metadata(metadata);
+    if config
+        .endpoint
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
+    {
+        exporter_builder =
+            exporter_builder.with_tls_config(ClientTlsConfig::new().with_enabled_roots());
+    }
+    let exporter = exporter_builder
         .build()
         .map_err(|err| OtlpError::ExporterBuild(err.to_string()))?;
 
@@ -205,11 +223,12 @@ where
         .build();
     let tracer = provider.tracer("vertebra-http");
     let layer = tracing_opentelemetry::layer().with_tracer(tracer);
+    ACTIVE_OTLP_GUARDS.fetch_add(1, Ordering::AcqRel);
     let guard = OtlpGuard {
         provider,
         shutdown_called: AtomicBool::new(false),
         export_timeout: config.export_timeout,
-        owned_runtime,
+        owned_runtime: Some(owned_runtime),
     };
     Ok((layer, guard))
 }
@@ -228,6 +247,9 @@ pub fn w3c_to_otel_context(ctx: &W3cTraceContext) -> opentelemetry::Context {
 
 /// Attach a parsed W3C `traceparent` parent context to `span` when present.
 pub fn attach_w3c_parent(span: &tracing::Span, ctx: Option<&W3cTraceContext>) {
+    if span.is_disabled() {
+        return;
+    }
     if let Some(trace_ctx) = ctx {
         let _ = span.set_parent(w3c_to_otel_context(trace_ctx));
     }
@@ -308,5 +330,34 @@ mod tests {
         assert_eq!(sc.trace_flags().to_u8(), 0x01);
         assert!(sc.is_remote());
         assert!(sc.is_valid());
+    }
+
+    #[test]
+    fn build_otlp_layer_configures_https_roots_and_tracks_active_guard() {
+        let cfg = OtlpConfig {
+            endpoint: "HTTPS://otel-collector.example.com:4317".to_owned(),
+            service_name: "vertebra-https-test".to_owned(),
+            headers: vec![("x-tenant".to_owned(), "prod".to_owned())],
+            export_timeout: Duration::from_millis(250),
+        };
+        let (_layer, guard) =
+            build_otlp_layer::<tracing_subscriber::Registry>(&cfg).expect("https OTLP layer");
+        assert!(is_active());
+        guard.shutdown();
+        drop(guard);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn otlp_guard_drop_inside_current_thread_runtime_does_not_panic_or_deadlock() {
+        let cfg = OtlpConfig {
+            endpoint: "http://127.0.0.1:1".to_owned(),
+            service_name: "vertebra-rt-drop-test".to_owned(),
+            headers: Vec::new(),
+            export_timeout: Duration::from_millis(250),
+        };
+        let (_layer, guard) =
+            build_otlp_layer::<tracing_subscriber::Registry>(&cfg).expect("OTLP layer in rt");
+        assert!(is_active());
+        drop(guard);
     }
 }
