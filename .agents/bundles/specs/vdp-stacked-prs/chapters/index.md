@@ -1,7 +1,7 @@
 # Chapters: Vertebra Data Platform Stacked PRs (#718–#737)
 
 * [ch01 — Optional PyO3 and Dependency Upgrades](ch01-optional-pyo3-and-upgrades/spec.md) — [completed] Upgrade Python, Rust, and TypeScript packages and make `pyo3` optional across all 14 database drivers and `vertebra-storage` with pure-Rust `vertebra_core::runtime` (`#718`).
-* [ch02 — ArrowStreamSource, C Data Interface, and OLAP Broker](ch02-arrow-stream-and-c-abi/spec.md) — [planned] Define pure-Rust `ArrowStreamSource`, Arrow C Data Interface and IPC `Bytes` boundaries, and OLAP broker capsule parity for BigQuery, Databricks, and DuckDB (`#733`, `#736`).
+* [ch02 — ArrowStreamSource, C Data Interface, and OLAP Broker](ch02-arrow-stream-and-c-abi/spec.md) — [active] Define pure-Rust `ArrowStreamSource`, Arrow C Data Interface and IPC `Bytes` boundaries, and OLAP broker capsule parity for BigQuery, Databricks, and DuckDB (`#733`, `#736`).
 * [ch03 — Streaming Arrow Wire Transcoder and VRE2](ch03-streaming-arrow-wire-vre2/spec.md) — [planned] Lift streaming `ArrowWireTranscoder` into `vertebra-db`, share `ArrowCursor` zero-copy in `snapshot_or_share`, and stream >64 MiB responses over `VRE2` (`#720`).
 * [ch04 — Cross-UID IPC Attach, ArrowSlabRing, and Cross-Process DBRPC](ch04-ipc-cross-uid-slab-dbrpc/spec.md) — [planned] Add Unix `PeerAuthPolicy`, `SCM_RIGHTS` `memfd` `ArrowSlabRing` with `/dev/shm` spill fallback, and cross-process DBRPC SPSC endpoints (`#725`).
 * [ch05 — HTTP Lame-Duck Drain, Streaming HTTP/2 gRPC, and Rust OTLP](ch05-http-lame-duck-h2-otlp/spec.md) — [planned] Wire `lame_duck_duration` into `vertebra-http`, add configurable `TlsAcceptor` ALPN and streaming HTTP/2 pass-through hooks, and add feature-gated `otel-otlp` export (`#726`).

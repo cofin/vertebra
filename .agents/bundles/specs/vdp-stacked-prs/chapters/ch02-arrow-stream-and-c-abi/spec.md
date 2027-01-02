@@ -16,7 +16,7 @@ replan_trigger: null
 plan_revision: 2
 plan_commit: "9e85026a8"
 current_task: null
-last_verified_checkpoint: "5ce076f30"
+last_verified_checkpoint: "4ad1d2188"
 last_reviewed_commit: null
 generated:
   by: "flow/0.30.1"
@@ -194,8 +194,8 @@ Reserve full workspace lint/stubtest, companion wheel isolation checks, and live
 
 ## 6. Current State & Remaining Plan Snapshot
 
-- **State**: `active` (`status: stable`, `plan_revision: 2`, `plan_commit: "9e85026a8"`, `last_verified_checkpoint: "5ce076f30"`).
-- **Progress**: `4/4` tasks completed (`ch02:t01` `ae0108a88`, `ch02:t02` `05742f0d7`, `ch02:t03` `bf14b94e5`, `ch02:t04` `5ce076f30`), pending independent closeout review.
+- **State**: `active` (`status: stable`, `plan_revision: 2`, `plan_commit: "9e85026a8"`, `last_verified_checkpoint: "4ad1d2188"`).
+- **Progress**: `4/4` tasks completed (`ch02:t01` `ae0108a88`, `ch02:t02` `05742f0d7`, `ch02:t03` `bf14b94e5`, `ch02:t04` `5ce076f30`; review fixes at `5fed69281` and `4ad1d2188`), pending final independent review sign-off.
 - **Next Action**: Complete independent code conformance and quality/debloat reviews across `e37cf7cef..HEAD` and stamp `last_reviewed_commit`.
 
 [^db-cargo]: `crates/vertebra-db/Cargo.toml` — `vertebra-db` Cargo features (`arrow-ffi`, `arrow-shm`, `broker`, `transport`).

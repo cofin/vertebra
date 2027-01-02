@@ -26,7 +26,7 @@ chapters:
   - ch15-ords-clean-break-and-api
   - ch16-datafusion-federation
 current_chapter: ch02-arrow-stream-and-c-abi
-current_task: "ch02:t01"
+current_task: null
 parent_flow: null
 chapter_id: null
 planning_status: complete
@@ -34,7 +34,7 @@ depends_on_chapters: []
 replan_trigger: null
 plan_revision: 2
 plan_commit: "9e85026a8"
-last_verified_checkpoint: "b28f0f11b"
+last_verified_checkpoint: "4ad1d2188"
 last_reviewed_chapter: ch01-optional-pyo3-and-upgrades
 last_reviewed_commit: "b28f0f11b"
 generated:
@@ -399,9 +399,9 @@ Reserve slow release gates (full workspace tests, wheel isolation verification, 
 
 ## 6. Current State & Remaining Plan Snapshot
 
-- **State**: `active` (`status: stable`, `plan_revision: 2`, `plan_commit: "9e85026a8"`, `last_verified_checkpoint: "b28f0f11b"`, `last_reviewed_chapter: ch01-optional-pyo3-and-upgrades`, `last_reviewed_commit: "b28f0f11b"`).
-- **Progress**: `1/16` chapters completed (`ch01-optional-pyo3-and-upgrades` `#718` implemented, verified, and independently reviewed at `b28f0f11b`); `15` chapters remain (`ch02`–`ch16`).
-- **Next Active Chapter**: `ch02-arrow-stream-and-c-abi` (Wave 2 unblocked: `ch02`, `ch05`, `ch06`, `ch09`).
+- **State**: `active` (`status: stable`, `plan_revision: 2`, `plan_commit: "9e85026a8"`, `last_verified_checkpoint: "4ad1d2188"`, `last_reviewed_chapter: ch01-optional-pyo3-and-upgrades`, `last_reviewed_commit: "b28f0f11b"`).
+- **Progress**: `1/16` chapters closed (`ch01-optional-pyo3-and-upgrades` `#718` at `b28f0f11b`); `ch02-arrow-stream-and-c-abi` (`#733`, `#736`) has `4/4` tasks implemented and verified on `feat/ch02-arrow-stream-and-c-abi` (`4ad1d2188`), awaiting final independent review sign-off.
+- **Next Active Chapter**: `ch02-arrow-stream-and-c-abi` (finish independent review closeout, then continue Wave 2: `ch05`, `ch06`, `ch09`).
 
 [^root-pyproject]: `pyproject.toml` — Root `vertebra-core` manifest, extras, and tool configuration.
 [^server-pyproject]: `crates/vertebra-http/pyproject.toml` — `vertebra-server` package manifest and wheel include/exclude boundaries.
