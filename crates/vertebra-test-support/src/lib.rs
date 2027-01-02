@@ -7,6 +7,8 @@ pub mod broker;
 mod dbrpc_codec;
 #[cfg(feature = "loopback")]
 pub mod loopback;
+#[cfg(feature = "pure-rust-verify")]
+pub mod pure_rust_verify;
 #[cfg(feature = "tls")]
 pub mod tls;
 #[cfg(feature = "loopback")]

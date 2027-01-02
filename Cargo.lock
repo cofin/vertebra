@@ -7811,8 +7811,23 @@ dependencies = [
  "sha2 0.11.3",
  "tokio",
  "tokio-rustls",
+ "vertebra-bigquery",
  "vertebra-core",
+ "vertebra-databricks",
  "vertebra-db",
+ "vertebra-db2",
+ "vertebra-duckdb",
+ "vertebra-mongodb",
+ "vertebra-mssql",
+ "vertebra-mysql",
+ "vertebra-oracle",
+ "vertebra-postgres",
+ "vertebra-redis",
+ "vertebra-spanner",
+ "vertebra-sqlite",
+ "vertebra-storage",
+ "vertebra-sybase",
+ "vertebra-valkey",
 ]
 
 [[package]]

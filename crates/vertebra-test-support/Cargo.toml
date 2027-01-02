@@ -24,12 +24,56 @@ tokio = { workspace = true, optional = true, features = ["rt", "net", "sync", "m
 tokio-rustls = { workspace = true, optional = true }
 vertebra-core = { path = "../vertebra-core", default-features = false, optional = true }
 vertebra-db = { path = "../vertebra-db", default-features = false, features = ["broker"], optional = true }
+verify-storage = { package = "vertebra-storage", path = "../vertebra-storage", default-features = false, optional = true }
+verify-bigquery = { package = "vertebra-bigquery", path = "../vertebra-bigquery", default-features = false, optional = true }
+verify-databricks = { package = "vertebra-databricks", path = "../vertebra-databricks", default-features = false, optional = true }
+verify-db2 = { package = "vertebra-db2", path = "../vertebra-db2", default-features = false, optional = true }
+verify-duckdb = { package = "vertebra-duckdb", path = "../vertebra-duckdb", default-features = false, optional = true }
+verify-mongodb = { package = "vertebra-mongodb", path = "../vertebra-mongodb", default-features = false, optional = true }
+verify-mssql = { package = "vertebra-mssql", path = "../vertebra-mssql", default-features = false, optional = true }
+verify-mysql = { package = "vertebra-mysql", path = "../vertebra-mysql", default-features = false, optional = true }
+verify-oracle = { package = "vertebra-oracle", path = "../vertebra-oracle", default-features = false, optional = true }
+verify-postgres = { package = "vertebra-postgres", path = "../vertebra-postgres", default-features = false, optional = true }
+verify-redis = { package = "vertebra-redis", path = "../vertebra-redis", default-features = false, optional = true }
+verify-spanner = { package = "vertebra-spanner", path = "../vertebra-spanner", default-features = false, optional = true }
+verify-sqlite = { package = "vertebra-sqlite", path = "../vertebra-sqlite", default-features = false, optional = true }
+verify-sybase = { package = "vertebra-sybase", path = "../vertebra-sybase", default-features = false, optional = true }
+verify-valkey = { package = "vertebra-valkey", path = "../vertebra-valkey", default-features = false, optional = true }
 
 [features]
 default = []
 tls = ["dep:rcgen", "dep:rustls", "dep:tokio-rustls"]
 loopback = ["dep:tokio", "dep:bytes", "dep:sha2", "dep:hmac", "dep:base64"]
 broker = ["dep:vertebra-core", "dep:vertebra-db"]
+pure-rust-verify = [
+    "dep:bytes",
+    "dep:tokio",
+    "tokio/rt-multi-thread",
+    "dep:vertebra-core",
+    "vertebra-core/runtime",
+    "dep:vertebra-db",
+    "vertebra-db/runtime",
+    "vertebra-db/arrow-shm",
+    "dep:verify-storage",
+    "dep:verify-bigquery",
+    "dep:verify-databricks",
+    "dep:verify-db2",
+    "dep:verify-duckdb",
+    "dep:verify-mongodb",
+    "dep:verify-mssql",
+    "dep:verify-mysql",
+    "dep:verify-oracle",
+    "dep:verify-postgres",
+    "dep:verify-redis",
+    "dep:verify-spanner",
+    "dep:verify-sqlite",
+    "dep:verify-sybase",
+    "dep:verify-valkey",
+]
+
+[[test]]
+name = "pure_rust_link"
+required-features = ["pure-rust-verify"]
 
 [lints]
 workspace = true
