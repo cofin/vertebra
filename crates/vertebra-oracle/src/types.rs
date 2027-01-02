@@ -67,6 +67,7 @@ pub struct OracleColumn {
     pub type_code: u16,
     pub type_name: String,
     pub db_size: Option<usize>,
+    pub char_length: Option<usize>,
     pub precision: Option<i64>,
     pub scale: Option<i64>,
     pub nullable: bool,
@@ -76,7 +77,7 @@ pub struct OracleColumn {
 #[pymethods]
 impl OracleColumn {
     #[new]
-    #[pyo3(signature = (name, type_name, type_code=0, db_size=None, precision=None, scale=None, nullable=true))]
+    #[pyo3(signature = (name, type_name, type_code=0, db_size=None, precision=None, scale=None, nullable=true, char_length=None))]
     fn py_new(
         name: String,
         type_name: String,
@@ -85,10 +86,12 @@ impl OracleColumn {
         precision: Option<i64>,
         scale: Option<i64>,
         nullable: bool,
+        char_length: Option<usize>,
     ) -> Self {
         Self::new(
             name, type_name, type_code, db_size, precision, scale, nullable,
         )
+        .with_char_length(char_length)
     }
 
     #[getter]
@@ -114,6 +117,11 @@ impl OracleColumn {
     #[getter]
     pub fn db_size(&self) -> Option<usize> {
         self.db_size
+    }
+
+    #[getter]
+    pub fn char_length(&self) -> Option<usize> {
+        self.char_length
     }
 
     #[getter]
@@ -162,10 +170,18 @@ impl OracleColumn {
             type_code,
             type_name,
             db_size,
+            char_length: None,
             precision,
             scale,
             nullable,
         }
+    }
+
+    /// Return this column descriptor with an explicit character length.
+    #[must_use]
+    pub const fn with_char_length(mut self, char_length: Option<usize>) -> Self {
+        self.char_length = char_length;
+        self
     }
 
     /// Construct an [`OracleColumn`] from an `oracledb::Metadata` descriptor.
@@ -179,6 +195,15 @@ impl OracleColumn {
         let type_code = db_type.num();
         let type_name = canonical_oracle_type_name(db_type.name());
         let db_size = if meta.max_size() > 0 {
+            Some(meta.max_size() as usize)
+        } else {
+            None
+        };
+        let is_char_type = matches!(
+            type_name.as_str(),
+            "CHAR" | "VARCHAR2" | "NCHAR" | "NVARCHAR2"
+        );
+        let char_length = if is_char_type && meta.max_size() > 0 {
             Some(meta.max_size() as usize)
         } else {
             None
@@ -198,6 +223,7 @@ impl OracleColumn {
             type_code,
             type_name,
             db_size,
+            char_length,
             precision,
             scale,
             nullable: meta.nullable(),
@@ -1942,6 +1968,89 @@ mod tests {
                     vec![1.5f32, -2.25f32]
                 );
             }
+        });
+    }
+
+    #[cfg(feature = "pyo3")]
+    #[test]
+    fn test_oracle_column_py_new_backwards_compatibility_and_char_length() {
+        Python::attach(|py| {
+            let col_cls = py.get_type::<OracleColumn>();
+
+            let two_arg = col_cls
+                .call1(("id", "NUMBER"))
+                .unwrap()
+                .extract::<Py<OracleColumn>>()
+                .unwrap();
+            {
+                let c = two_arg.borrow(py);
+                assert_eq!(c.name(), "id");
+                assert_eq!(c.type_name(), "NUMBER");
+                assert_eq!(c.oracle_type(), "NUMBER");
+                assert_eq!(c.type_code(), 0);
+                assert_eq!(c.db_size(), None);
+                assert_eq!(c.precision(), None);
+                assert_eq!(c.scale(), None);
+                assert!(c.nullable());
+                assert_eq!(c.char_length(), None);
+            }
+
+            let seven_arg = col_cls
+                .call1((
+                    "amount",
+                    "NUMBER",
+                    2u16,
+                    Some(22usize),
+                    Some(10i64),
+                    Some(2i64),
+                    false,
+                ))
+                .unwrap()
+                .extract::<Py<OracleColumn>>()
+                .unwrap();
+            {
+                let c = seven_arg.borrow(py);
+                assert_eq!(c.name(), "amount");
+                assert_eq!(c.type_name(), "NUMBER");
+                assert_eq!(c.type_code(), 2);
+                assert_eq!(c.db_size(), Some(22));
+                assert_eq!(c.precision(), Some(10));
+                assert_eq!(c.scale(), Some(2));
+                assert!(!c.nullable());
+                assert_eq!(c.char_length(), None);
+            }
+
+            let kwargs = PyDict::new(py);
+            kwargs.set_item("type_code", 1u16).unwrap();
+            kwargs.set_item("db_size", 40usize).unwrap();
+            kwargs.set_item("char_length", 40usize).unwrap();
+            let with_char_len = col_cls
+                .call(("label", "VARCHAR2"), Some(&kwargs))
+                .unwrap()
+                .extract::<Py<OracleColumn>>()
+                .unwrap();
+            {
+                let c = with_char_len.borrow(py);
+                assert_eq!(c.name(), "label");
+                assert_eq!(c.type_name(), "VARCHAR2");
+                assert_eq!(c.type_code(), 1);
+                assert_eq!(c.db_size(), Some(40));
+                assert_eq!(c.char_length(), Some(40));
+                assert!(c.nullable());
+            }
+
+            let direct = OracleColumn::py_new(
+                "code".to_owned(),
+                "CHAR".to_owned(),
+                96,
+                Some(8),
+                None,
+                None,
+                false,
+                Some(40),
+            );
+            assert_eq!(direct.char_length(), Some(40));
+            assert!(!direct.nullable());
         });
     }
 }

@@ -111,11 +111,104 @@ impl OracleProtocol {
     }
 }
 
+/// Action to take for Oracle `SESSIONTIMEZONE` immediately after connecting.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SessionTimezoneAction {
+    /// Leave the database/session default timezone untouched (skip `ALTER SESSION SET TIME_ZONE`).
+    Inherit,
+    /// Apply a strictly validated offset (`[+-]HH:MM`) or IANA region name.
+    Set(String),
+}
+
+fn is_valid_iana_segment(segment: &str, max_len: usize, require_leading_alpha: bool) -> bool {
+    let bytes = segment.as_bytes();
+    if bytes.is_empty() || bytes.len() > max_len {
+        return false;
+    }
+    if require_leading_alpha && !bytes[0].is_ascii_alphabetic() {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'+' | b'-'))
+}
+
+fn is_valid_tz_offset(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    if bytes.len() != 6 || !matches!(bytes[0], b'+' | b'-') || bytes[3] != b':' {
+        return false;
+    }
+    if !bytes[1].is_ascii_digit()
+        || !bytes[2].is_ascii_digit()
+        || !bytes[4].is_ascii_digit()
+        || !bytes[5].is_ascii_digit()
+    {
+        return false;
+    }
+    let hours = i32::from(bytes[1] - b'0') * 10 + i32::from(bytes[2] - b'0');
+    let minutes = i32::from(bytes[4] - b'0') * 10 + i32::from(bytes[5] - b'0');
+    if minutes > 59 {
+        return false;
+    }
+    let total_minutes = hours * 60 + minutes;
+    let signed = if bytes[0] == b'-' {
+        -total_minutes
+    } else {
+        total_minutes
+    };
+    (-12 * 60..=14 * 60).contains(&signed)
+}
+
+fn is_valid_iana_timezone(raw: &str) -> bool {
+    if raw.is_empty() || raw.len() > 64 {
+        return false;
+    }
+    let mut parts = raw.split('/');
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    if !is_valid_iana_segment(first, 32, true) {
+        return false;
+    }
+    let mut count = 1usize;
+    for part in parts {
+        count += 1;
+        if count > 3 || !is_valid_iana_segment(part, 32, false) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Strictly validate an Oracle `session_timezone` option before any socket I/O.
+///
+/// Accepts `"inherit"` (case-insensitive) to skip `ALTER SESSION SET TIME_ZONE`, numeric offsets
+/// `[+-]HH:MM` within `-12:00..=+14:00`, `"UTC"`, or strict IANA region names (max 64 bytes, zero
+/// quotes, semicolons, or whitespace).
+pub fn validate_session_timezone(raw: &str) -> Result<SessionTimezoneAction, OracleError> {
+    if raw.contains('\0') {
+        return Err(OracleError::Config(
+            "Oracle option 'session_timezone' must not contain NUL bytes".to_owned(),
+        ));
+    }
+    if raw.eq_ignore_ascii_case("inherit") {
+        return Ok(SessionTimezoneAction::Inherit);
+    }
+    if is_valid_tz_offset(raw) || is_valid_iana_timezone(raw) {
+        return Ok(SessionTimezoneAction::Set(raw.to_owned()));
+    }
+    Err(OracleError::Config(format!(
+        "invalid Oracle session_timezone {raw:?}; expected 'inherit', a [+-]HH:MM offset in -12:00..=+14:00, 'UTC', or an IANA region name"
+    )))
+}
+
 /// Unvalidated keyword options passed into `SyncOracleClient`, `AsyncOracleClient`, or pool constructors.
 #[derive(Clone)]
 pub struct RawOracleOptions {
     pub user: Option<String>,
     pub password: Option<String>,
+    pub proxy_user: Option<String>,
+    pub session_timezone: Option<String>,
     pub dsn: Option<String>,
     pub host: String,
     pub port: i32,
@@ -155,6 +248,8 @@ impl Default for RawOracleOptions {
         Self {
             user: None,
             password: None,
+            proxy_user: None,
+            session_timezone: None,
             dsn: None,
             host: "localhost".to_owned(),
             port: 1521,
@@ -196,6 +291,8 @@ impl fmt::Debug for RawOracleOptions {
         f.debug_struct("RawOracleOptions")
             .field("user", &self.user)
             .field("password", &redact_opt(self.password.as_ref()))
+            .field("proxy_user", &self.proxy_user)
+            .field("session_timezone", &self.session_timezone)
             .field("dsn", &self.dsn)
             .field("host", &self.host)
             .field("port", &self.port)
@@ -249,6 +346,8 @@ impl fmt::Debug for RawOracleOptions {
 pub struct OracleClientConfig {
     pub user: Option<String>,
     pub password: Option<String>,
+    pub proxy_user: Option<String>,
+    pub session_timezone: Option<String>,
     pub dsn: Option<String>,
     pub host: String,
     pub port: u16,
@@ -345,6 +444,30 @@ impl OracleClientConfig {
     pub fn validate(raw: RawOracleOptions) -> Result<Self, OracleError> {
         check_opt_no_nul("user", raw.user.as_ref())?;
         check_opt_no_nul("password", raw.password.as_ref())?;
+        check_opt_no_nul("proxy_user", raw.proxy_user.as_ref())?;
+        if let Some(v) = raw.proxy_user.as_deref() {
+            if v.trim().is_empty() {
+                return Err(OracleError::Config(
+                    "Oracle option 'proxy_user' must not be empty or whitespace".to_owned(),
+                ));
+            }
+            if v != v.trim() {
+                return Err(OracleError::Config(
+                    "Oracle option 'proxy_user' must not have leading or trailing whitespace"
+                        .to_owned(),
+                ));
+            }
+            if v.bytes().any(|b| b < 0x20 || b == 0x7f) {
+                return Err(OracleError::Config(
+                    "Oracle option 'proxy_user' must not contain ASCII control characters"
+                        .to_owned(),
+                ));
+            }
+        }
+        check_opt_no_nul("session_timezone", raw.session_timezone.as_ref())?;
+        if let Some(ref tz) = raw.session_timezone {
+            validate_session_timezone(tz)?;
+        }
         check_opt_no_nul("dsn", raw.dsn.as_ref())?;
         check_no_nul("host", &raw.host)?;
         check_no_nul("service_name", &raw.service_name)?;
@@ -476,6 +599,8 @@ impl OracleClientConfig {
         Ok(Self {
             user: raw.user,
             password: raw.password,
+            proxy_user: raw.proxy_user,
+            session_timezone: raw.session_timezone,
             dsn: raw.dsn,
             host: raw.host,
             port,
@@ -511,6 +636,16 @@ impl OracleClientConfig {
             ecid: raw.ecid,
         })
     }
+
+    /// Resolve the validated [`SessionTimezoneAction`] for this configuration.
+    ///
+    /// Defaults to `SessionTimezoneAction::Set("+00:00")` when `session_timezone` is `None`.
+    pub fn session_timezone_action(&self) -> Result<SessionTimezoneAction, OracleError> {
+        match self.session_timezone.as_deref() {
+            None => Ok(SessionTimezoneAction::Set("+00:00".to_owned())),
+            Some(raw) => validate_session_timezone(raw),
+        }
+    }
 }
 
 impl fmt::Debug for OracleClientConfig {
@@ -518,6 +653,8 @@ impl fmt::Debug for OracleClientConfig {
         f.debug_struct("OracleClientConfig")
             .field("user", &self.user)
             .field("password", &redact_opt(self.password.as_ref()))
+            .field("proxy_user", &self.proxy_user)
+            .field("session_timezone", &self.session_timezone)
             .field("dsn", &self.dsn)
             .field("host", &self.host)
             .field("port", &self.port)
@@ -573,7 +710,7 @@ mod tests {
 
     use super::{
         DrcpPurity, OracleAuthMode, OracleClientConfig, OracleProtocol, RawOracleOptions,
-        TlsProfile,
+        SessionTimezoneAction, TlsProfile, validate_session_timezone,
     };
     use crate::errors::OracleError;
 
@@ -817,5 +954,138 @@ mod tests {
             OracleClientConfig::validate(conflict),
             Err(OracleError::Config(_))
         ));
+    }
+
+    #[test]
+    fn proxy_user_validation_accepts_non_empty_and_rejects_empty_whitespace_and_nul() {
+        let cfg = OracleClientConfig::validate(RawOracleOptions {
+            proxy_user: Some("app_tenant".to_owned()),
+            ..Default::default()
+        })
+        .expect("valid proxy_user");
+        assert_eq!(cfg.proxy_user.as_deref(), Some("app_tenant"));
+        assert!(format!("{cfg:?}").contains("app_tenant"));
+
+        for bad in [
+            "",
+            "   ",
+            "\t\n",
+            "app\0user",
+            " app_tenant",
+            "app_tenant ",
+            " app_tenant ",
+            "app\x01user",
+            "app\x1fuser",
+            "app\x7fuser",
+            "app\ruser",
+            "app\nuser",
+            "app\tuser",
+        ] {
+            let err = OracleClientConfig::validate(RawOracleOptions {
+                proxy_user: Some(bad.to_owned()),
+                ..Default::default()
+            });
+            assert!(
+                matches!(err, Err(OracleError::Config(_))),
+                "proxy_user={bad:?} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn session_timezone_validation_accepts_inherit_offsets_and_iana_and_rejects_injection() {
+        let default_cfg =
+            OracleClientConfig::validate(RawOracleOptions::default()).expect("default valid");
+        assert_eq!(default_cfg.session_timezone, None);
+        assert_eq!(
+            default_cfg.session_timezone_action().expect("default tz"),
+            SessionTimezoneAction::Set("+00:00".to_owned())
+        );
+
+        for inherit in ["inherit", "INHERIT", "Inherit"] {
+            assert_eq!(
+                validate_session_timezone(inherit).expect("inherit valid"),
+                SessionTimezoneAction::Inherit
+            );
+            let cfg = OracleClientConfig::validate(RawOracleOptions {
+                session_timezone: Some(inherit.to_owned()),
+                ..Default::default()
+            })
+            .expect("inherit cfg valid");
+            assert_eq!(
+                cfg.session_timezone_action().expect("inherit action"),
+                SessionTimezoneAction::Inherit
+            );
+        }
+
+        for valid in [
+            "+00:00",
+            "-00:00",
+            "-05:30",
+            "-12:00",
+            "+14:00",
+            "UTC",
+            "America/New_York",
+            "America/Argentina/Buenos_Aires",
+            "Etc/GMT+5",
+            "Etc/GMT-12",
+        ] {
+            assert_eq!(
+                validate_session_timezone(valid).expect("valid tz"),
+                SessionTimezoneAction::Set(valid.to_owned()),
+                "expected {valid:?} to validate"
+            );
+            let cfg = OracleClientConfig::validate(RawOracleOptions {
+                session_timezone: Some(valid.to_owned()),
+                ..Default::default()
+            })
+            .expect("valid tz cfg");
+            assert_eq!(
+                cfg.session_timezone_action().expect("set action"),
+                SessionTimezoneAction::Set(valid.to_owned())
+            );
+        }
+
+        let overlong = format!("{}/{}", "A".repeat(32), "B".repeat(33));
+        for invalid in [
+            "",
+            " ",
+            "+00:00 ",
+            " +00:00",
+            "UTC'; DROP TABLE t--",
+            "UTC;SELECT 1",
+            "UTC'OR'1'='1",
+            "+15:00",
+            "-12:01",
+            "+14:01",
+            "+05:99",
+            "-05:60",
+            "+5:00",
+            "123/456",
+            "America//New_York",
+            "/UTC",
+            "UTC/",
+            "A/B/C/D",
+            "America/New_York\0",
+            overlong.as_str(),
+        ] {
+            assert!(
+                matches!(
+                    validate_session_timezone(invalid),
+                    Err(OracleError::Config(_))
+                ),
+                "expected {invalid:?} to fail validate_session_timezone"
+            );
+            assert!(
+                matches!(
+                    OracleClientConfig::validate(RawOracleOptions {
+                        session_timezone: Some(invalid.to_owned()),
+                        ..Default::default()
+                    }),
+                    Err(OracleError::Config(_))
+                ),
+                "expected {invalid:?} to fail OracleClientConfig::validate"
+            );
+        }
     }
 }

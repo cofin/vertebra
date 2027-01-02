@@ -452,6 +452,7 @@ class StubSyncOracleClient:
         self.requested_tag: str | None = None
         self.calls: list[tuple[Any, ...]] = []
         self.queued_results: deque[_oracle.OracleQueryResult | BaseException] = deque()
+        self.queued_describe: deque[tuple[Any, ...] | BaseException] = deque()
         self.queued_many_counts: deque[int] = deque()
         self.queued_arrow: deque[tuple[Sequence[tuple[Any, ...]], Sequence[str]]] = deque()
         self.queued_pipeline: deque[list[_oracle.OraclePipelineOutcome]] = deque()
@@ -799,6 +800,31 @@ class StubSyncOracleClient:
         )
         return self._pop_result(enable_lowercase_column_names)
 
+    def describe(
+        self,
+        sql: str,
+        *,
+        enable_lowercase_column_names: bool | None = None,
+    ) -> tuple[Any, ...]:
+        """Record a parse-only `describe()` dispatch and pop queued column descriptors."""
+        self._ensure_open()
+        self._flush_piggyback()
+        self.calls.append(
+            (
+                "describe",
+                {
+                    "sql": sql,
+                    "enable_lowercase_column_names": enable_lowercase_column_names,
+                },
+            )
+        )
+        if not self.queued_describe:
+            return ()
+        nxt = self.queued_describe.popleft()
+        if isinstance(nxt, BaseException):
+            raise nxt
+        return tuple(nxt)
+
     def execute(
         self,
         sql: str,
@@ -987,7 +1013,7 @@ class StubSyncOracleClient:
             return
         staged = self._pending_attrs
         self._pending_attrs = None
-        if any(staged.values()):
+        if any(v is not None for v in staged.values()):
             frame = OracleCore.encode_ttc_session_attrs(
                 client_identifier=staged["client_identifier"],
                 module=staged["module"],
@@ -997,7 +1023,7 @@ class StubSyncOracleClient:
             self._last_piggyback_frame = frame
             for k, v in staged.items():
                 if v is not None:
-                    self._active_attrs[k] = v
+                    self._active_attrs[k] = v or None
 
     def _pop_result(self, enable_lowercase: bool | None) -> "_oracle.OracleQueryResult":
         if not self.queued_results:
@@ -1119,6 +1145,7 @@ class StubAsyncOracleClient:
     requested_tag: Any = _proxy_attr("requested_tag", writable=True)
     calls: Any = _proxy_attr("calls")
     queued_results: Any = _proxy_attr("queued_results")
+    queued_describe: Any = _proxy_attr("queued_describe")
     queued_arrow: Any = _proxy_attr("queued_arrow")
     queued_pipeline: Any = _proxy_attr("queued_pipeline")
     aq_queues: Any = _proxy_attr("aq_queues")
@@ -1147,6 +1174,7 @@ class StubAsyncOracleClient:
     fetch_dicts: Any = _proxy_async("fetch_dicts")
     fetch_value: Any = _proxy_async("fetch_value")
     execute_dml: Any = _proxy_async("execute_dml")
+    describe: Any = _proxy_async("describe")
     query: Any = _proxy_async("query")
     execute: Any = _proxy_async("execute")
     execute_many: Any = _proxy_async("execute_many")
@@ -1196,6 +1224,31 @@ class StubAsyncOracleClient:
         )
         self.created_listeners.append(listener)
         return listener
+
+
+def _reset_untagged_stub_session_attrs(client: "StubSyncOracleClient | StubAsyncOracleClient") -> None:
+    """Stage empty-string resets on untagged pool return for any dirty active or pending session attributes."""
+    active = client.active_session_attrs
+    pending = client.pending_session_attrs or {}
+    eff_cid = (
+        pending.get("client_identifier")
+        if pending.get("client_identifier") is not None
+        else active.get("client_identifier")
+    )
+    eff_mod = pending.get("module") if pending.get("module") is not None else active.get("module")
+    eff_act = pending.get("action") if pending.get("action") is not None else active.get("action")
+    eff_ecid = pending.get("ecid") if pending.get("ecid") is not None else active.get("ecid")
+    reset_cid = "" if eff_cid else None
+    reset_mod = "" if eff_mod else None
+    reset_act = "" if eff_act else None
+    reset_ecid = "" if eff_ecid else None
+    if any(v is not None for v in (reset_cid, reset_mod, reset_act, reset_ecid)):
+        client.set_session_attrs(
+            client_identifier=reset_cid,
+            module=reset_mod,
+            action=reset_act,
+            ecid=reset_ecid,
+        )
 
 
 class StubSyncOraclePool:
@@ -1336,6 +1389,9 @@ class StubSyncOraclePool:
             client.rollback()
         if connection_tag is not None:
             client.connection_tag = connection_tag
+        else:
+            client.connection_tag = None
+            _reset_untagged_stub_session_attrs(client)
         client.was_created = False
         client.requested_tag = None
         self._idle.append(client)
@@ -1638,6 +1694,9 @@ class StubAsyncOraclePool:
             await client.rollback()
         if connection_tag is not None:
             client.connection_tag = connection_tag
+        else:
+            client.connection_tag = None
+            _reset_untagged_stub_session_attrs(client)
         client.was_created = False
         client.requested_tag = None
         self._idle.append(client)

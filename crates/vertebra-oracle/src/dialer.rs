@@ -2,10 +2,13 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
+use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{Cursor, ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream, ToSocketAddrs};
-use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, PoisonError, RwLock};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -14,8 +17,11 @@ use sha2::{Digest, Sha256};
 use vertebra_core::gcp_auth::{DEFAULT_GCP_SCOPES, GcpTokenCache};
 use vertebra_db::oracle::tns::{OracleConnectDescriptor, parse_tnsnames_ora, resolve_tns_alias};
 use vertebra_db::runtime::block_on_db;
+use zeroize::Zeroize;
 
-use crate::config::{DEFAULT_ORACLE_DSN, OracleAuthMode, OracleClientConfig, OracleProtocol};
+use crate::config::{
+    DEFAULT_ORACLE_DSN, OracleAuthMode, OracleClientConfig, OracleProtocol, SessionTimezoneAction,
+};
 use crate::errors::OracleError;
 
 /// In-memory Oracle Autonomous Database Cloud Wallet material (`tnsnames.ora`, `sqlnet.ora`, `ewallet.pem`, `cwallet.sso`).
@@ -56,6 +62,104 @@ impl fmt::Debug for OracleWalletMaterial {
             .field("aliases", &self.aliases.keys().collect::<Vec<_>>())
             .finish()
     }
+}
+
+impl Drop for OracleWalletMaterial {
+    fn drop(&mut self) {
+        self.ewallet_pem.zeroize();
+        self.cwallet_sso.zeroize();
+    }
+}
+
+const MAX_WALLET_ZIP_ENTRIES: usize = 64;
+const MAX_WALLET_ENTRY_BYTES: usize = 1024 * 1024;
+const MAX_WALLET_TOTAL_BYTES: usize = 4 * 1024 * 1024;
+
+fn read_bounded_wallet_file(path: &Path, max_bytes: usize) -> Result<Vec<u8>, OracleError> {
+    let file = std::fs::File::open(path).map_err(|e| {
+        OracleError::Config(format!(
+            "failed to read Oracle wallet file {}: {e}",
+            path.display()
+        ))
+    })?;
+    let meta = file.metadata().map_err(|e| {
+        OracleError::Config(format!(
+            "failed to stat Oracle wallet file {}: {e}",
+            path.display()
+        ))
+    })?;
+    if meta.len() > max_bytes as u64 {
+        return Err(OracleError::Config(format!(
+            "Oracle wallet file {} exceeds maximum size of {max_bytes} bytes",
+            path.display()
+        )));
+    }
+    let mut buf = Vec::new();
+    file.take((max_bytes + 1) as u64)
+        .read_to_end(&mut buf)
+        .map_err(|e| {
+            OracleError::Config(format!(
+                "failed to read Oracle wallet file {}: {e}",
+                path.display()
+            ))
+        })?;
+    if buf.len() > max_bytes {
+        return Err(OracleError::Config(format!(
+            "Oracle wallet file {} exceeds maximum size of {max_bytes} bytes",
+            path.display()
+        )));
+    }
+    Ok(buf)
+}
+
+fn read_bounded_zip_entry<R: Read>(
+    reader: R,
+    label: &str,
+    total_bytes: &mut usize,
+) -> Result<Vec<u8>, OracleError> {
+    let mut buf = Vec::new();
+    reader
+        .take((MAX_WALLET_ENTRY_BYTES + 1) as u64)
+        .read_to_end(&mut buf)
+        .map_err(|e| OracleError::Config(format!("failed reading {label} from zip: {e}")))?;
+    if buf.len() > MAX_WALLET_ENTRY_BYTES {
+        return Err(OracleError::Config(format!(
+            "Oracle wallet zip entry {label} exceeds maximum uncompressed size of {MAX_WALLET_ENTRY_BYTES} bytes"
+        )));
+    }
+    let next_total = total_bytes.saturating_add(buf.len());
+    if next_total > MAX_WALLET_TOTAL_BYTES {
+        return Err(OracleError::Config(format!(
+            "Oracle wallet zip archive exceeds maximum total uncompressed size of {MAX_WALLET_TOTAL_BYTES} bytes"
+        )));
+    }
+    *total_bytes = next_total;
+    Ok(buf)
+}
+
+fn drain_bounded_zip_entry<R: Read>(
+    reader: R,
+    label: &str,
+    total_bytes: &mut usize,
+) -> Result<(), OracleError> {
+    let copied = std::io::copy(
+        &mut reader.take((MAX_WALLET_ENTRY_BYTES + 1) as u64),
+        &mut std::io::sink(),
+    )
+    .map_err(|e| OracleError::Config(format!("failed reading {label} from zip: {e}")))?;
+    if copied > MAX_WALLET_ENTRY_BYTES as u64 {
+        return Err(OracleError::Config(format!(
+            "Oracle wallet zip entry {label} exceeds maximum uncompressed size of {MAX_WALLET_ENTRY_BYTES} bytes"
+        )));
+    }
+    let next_total = total_bytes.saturating_add(copied as usize);
+    if next_total > MAX_WALLET_TOTAL_BYTES {
+        return Err(OracleError::Config(format!(
+            "Oracle wallet zip archive exceeds maximum total uncompressed size of {MAX_WALLET_TOTAL_BYTES} bytes"
+        )));
+    }
+    *total_bytes = next_total;
+    Ok(())
 }
 
 fn validate_pem_bundle(pem_bytes: &[u8]) -> Result<(usize, bool), OracleError> {
@@ -120,51 +224,92 @@ impl OracleWalletMaterial {
         let cursor = Cursor::new(zip_bytes);
         let mut archive = zip::ZipArchive::new(cursor)
             .map_err(|e| OracleError::Config(format!("invalid Oracle wallet .zip archive: {e}")))?;
+        if archive.len() > MAX_WALLET_ZIP_ENTRIES {
+            return Err(OracleError::Config(format!(
+                "Oracle wallet zip archive exceeds maximum entry count ({} > {MAX_WALLET_ZIP_ENTRIES})",
+                archive.len()
+            )));
+        }
         let mut tnsnames_ora = String::new();
         let mut sqlnet_ora = String::new();
         let mut ewallet_pem = Vec::new();
         let mut cwallet_sso = Vec::new();
+        let mut seen_tnsnames = false;
+        let mut seen_sqlnet = false;
+        let mut seen_ewallet = false;
+        let mut seen_cwallet = false;
+        let mut total_bytes: usize = 0;
 
         for idx in 0..archive.len() {
-            let mut file = archive.by_index(idx).map_err(|e| {
+            let file = archive.by_index(idx).map_err(|e| {
                 OracleError::Config(format!("failed to read Oracle wallet zip entry: {e}"))
             })?;
-            let entry_name = {
+            let (raw_name_owned, entry_name) = {
                 let raw_name = file.name().map_err(|e| {
                     OracleError::Config(format!("invalid Oracle wallet zip entry name: {e}"))
                 })?;
-                Path::new(raw_name.as_ref())
+                let raw_str = raw_name.as_ref();
+                if raw_str.contains("..")
+                    || raw_str.contains('\\')
+                    || raw_str.contains('\0')
+                    || file.enclosed_name().is_none()
+                {
+                    return Err(OracleError::Config(format!(
+                        "unsafe Oracle wallet zip entry path: {raw_str:?}"
+                    )));
+                }
+                let base = Path::new(raw_str)
                     .file_name()
                     .and_then(|s| s.to_str())
                     .unwrap_or("")
-                    .to_ascii_lowercase()
+                    .to_ascii_lowercase();
+                (raw_str.to_owned(), base)
             };
+            if file.is_dir() {
+                continue;
+            }
             match entry_name.as_str() {
                 "tnsnames.ora" => {
-                    let mut buf = Vec::new();
-                    file.read_to_end(&mut buf).map_err(|e| {
-                        OracleError::Config(format!("failed reading tnsnames.ora from zip: {e}"))
-                    })?;
+                    if seen_tnsnames {
+                        return Err(OracleError::Config(
+                            "duplicate Oracle wallet zip entry: tnsnames.ora".to_owned(),
+                        ));
+                    }
+                    seen_tnsnames = true;
+                    let buf = read_bounded_zip_entry(file, "tnsnames.ora", &mut total_bytes)?;
                     tnsnames_ora = String::from_utf8_lossy(&buf).into_owned();
                 }
                 "sqlnet.ora" => {
-                    let mut buf = Vec::new();
-                    file.read_to_end(&mut buf).map_err(|e| {
-                        OracleError::Config(format!("failed reading sqlnet.ora from zip: {e}"))
-                    })?;
+                    if seen_sqlnet {
+                        return Err(OracleError::Config(
+                            "duplicate Oracle wallet zip entry: sqlnet.ora".to_owned(),
+                        ));
+                    }
+                    seen_sqlnet = true;
+                    let buf = read_bounded_zip_entry(file, "sqlnet.ora", &mut total_bytes)?;
                     sqlnet_ora = String::from_utf8_lossy(&buf).into_owned();
                 }
                 "ewallet.pem" => {
-                    file.read_to_end(&mut ewallet_pem).map_err(|e| {
-                        OracleError::Config(format!("failed reading ewallet.pem from zip: {e}"))
-                    })?;
+                    if seen_ewallet {
+                        return Err(OracleError::Config(
+                            "duplicate Oracle wallet zip entry: ewallet.pem".to_owned(),
+                        ));
+                    }
+                    seen_ewallet = true;
+                    ewallet_pem = read_bounded_zip_entry(file, "ewallet.pem", &mut total_bytes)?;
                 }
                 "cwallet.sso" => {
-                    file.read_to_end(&mut cwallet_sso).map_err(|e| {
-                        OracleError::Config(format!("failed reading cwallet.sso from zip: {e}"))
-                    })?;
+                    if seen_cwallet {
+                        return Err(OracleError::Config(
+                            "duplicate Oracle wallet zip entry: cwallet.sso".to_owned(),
+                        ));
+                    }
+                    seen_cwallet = true;
+                    cwallet_sso = read_bounded_zip_entry(file, "cwallet.sso", &mut total_bytes)?;
                 }
-                _ => {}
+                _ => {
+                    drain_bounded_zip_entry(file, &raw_name_owned, &mut total_bytes)?;
+                }
             }
         }
 
@@ -185,12 +330,7 @@ impl OracleWalletMaterial {
             )));
         }
         if path.is_file() {
-            let bytes = std::fs::read(path).map_err(|e| {
-                OracleError::Config(format!(
-                    "failed to read Oracle wallet file {}: {e}",
-                    path.display()
-                ))
-            })?;
+            let bytes = read_bounded_wallet_file(path, MAX_WALLET_TOTAL_BYTES)?;
             if bytes.starts_with(b"PK") {
                 return Self::from_zip_bytes(&bytes);
             }
@@ -218,30 +358,28 @@ impl OracleWalletMaterial {
         let sso_path = path.join("cwallet.sso");
 
         let tnsnames_ora = if tns_path.is_file() {
-            std::fs::read_to_string(&tns_path).map_err(|e| {
-                OracleError::Config(format!("failed to read {}: {e}", tns_path.display()))
+            let bytes = read_bounded_wallet_file(&tns_path, MAX_WALLET_TOTAL_BYTES)?;
+            String::from_utf8(bytes).map_err(|e| {
+                OracleError::Config(format!("failed to decode {}: {e}", tns_path.display()))
             })?
         } else {
             String::new()
         };
         let sqlnet_ora = if sqlnet_path.is_file() {
-            std::fs::read_to_string(&sqlnet_path).map_err(|e| {
-                OracleError::Config(format!("failed to read {}: {e}", sqlnet_path.display()))
+            let bytes = read_bounded_wallet_file(&sqlnet_path, MAX_WALLET_TOTAL_BYTES)?;
+            String::from_utf8(bytes).map_err(|e| {
+                OracleError::Config(format!("failed to decode {}: {e}", sqlnet_path.display()))
             })?
         } else {
             String::new()
         };
         let ewallet_pem = if pem_path.is_file() {
-            std::fs::read(&pem_path).map_err(|e| {
-                OracleError::Config(format!("failed to read {}: {e}", pem_path.display()))
-            })?
+            read_bounded_wallet_file(&pem_path, MAX_WALLET_TOTAL_BYTES)?
         } else {
             Vec::new()
         };
         let cwallet_sso = if sso_path.is_file() {
-            std::fs::read(&sso_path).map_err(|e| {
-                OracleError::Config(format!("failed to read {}: {e}", sso_path.display()))
-            })?
+            read_bounded_wallet_file(&sso_path, MAX_WALLET_TOTAL_BYTES)?
         } else {
             Vec::new()
         };
@@ -470,8 +608,12 @@ fn resolve_bearer_token(cfg: &OracleClientConfig) -> Result<Option<String>, Orac
 
 /// Resolve the effective Oracle connect string, wallet mTLS material, and IAM/OAuth2 bearer token.
 pub fn resolve_endpoint(cfg: &OracleClientConfig) -> Result<ResolvedOracleEndpoint, OracleError> {
-    let wallet = if let Some(ref loc) = cfg.wallet_location {
+    let mut wallet = if let Some(ref loc) = cfg.wallet_location {
         Some(OracleWalletMaterial::from_location(Path::new(loc))?)
+    } else if let Some(ref sso_data) = cfg.cwallet_sso_data
+        && sso_data.starts_with(b"PK")
+    {
+        Some(OracleWalletMaterial::from_zip_bytes(sso_data)?)
     } else if cfg.pem_cert_data.is_some() || cfg.cwallet_sso_data.is_some() {
         Some(OracleWalletMaterial::from_raw_buffers(
             None,
@@ -482,6 +624,16 @@ pub fn resolve_endpoint(cfg: &OracleClientConfig) -> Result<ResolvedOracleEndpoi
     } else {
         None
     };
+
+    if let (Some(w), Some(pem_override)) = (wallet.as_mut(), cfg.pem_cert_data.as_deref())
+        && !pem_override.is_empty()
+        && w.ewallet_pem.as_slice() != pem_override
+    {
+        let (cert_der_count, has_private_key) = validate_pem_bundle(pem_override)?;
+        w.ewallet_pem = pem_override.to_vec();
+        w.cert_der_count = cert_der_count;
+        w.has_private_key = has_private_key;
+    }
 
     let bearer_token = resolve_bearer_token(cfg)?;
 
@@ -609,6 +761,171 @@ const TNS_MARKER_RESET: u8 = 2;
 const TNS_MARKER_INTERRUPT: u8 = 3;
 const TNS_PROTOCOL_VERSION_32BIT: u16 = 315;
 const TNS_MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
+const EPHEMERAL_WALLET_MAX_ATTEMPTS: usize = 128;
+const EPHEMERAL_WALLET_ZERO_CHUNK: usize = 4096;
+
+static EPHEMERAL_WALLET_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Owner-only temporary wallet directory (`0o700` dir, `0o600` files) required because `oracledb`
+/// `26.0.0-beta.7` reads `ewallet.pem` exclusively from a filesystem directory path.
+///
+/// Every file written into the directory is overwritten with zeros and unlinked before the
+/// directory is removed on [`Drop`], including on partial-write or connection error paths.
+struct EphemeralWalletDir {
+    dir: PathBuf,
+    files: Vec<(PathBuf, usize)>,
+}
+
+impl EphemeralWalletDir {
+    fn from_material(wallet: &OracleWalletMaterial) -> Result<Self, OracleError> {
+        if wallet.ewallet_pem.is_empty() {
+            return Err(OracleError::Config(
+                "ephemeral Oracle wallet directory requires non-empty ewallet.pem".to_owned(),
+            ));
+        }
+        let dir = create_unique_wallet_dir()?;
+        let mut guard = Self {
+            dir,
+            files: Vec::with_capacity(1),
+        };
+        guard.write_secret_file("ewallet.pem", &wallet.ewallet_pem)?;
+        Ok(guard)
+    }
+
+    fn write_secret_file(&mut self, name: &str, bytes: &[u8]) -> Result<(), OracleError> {
+        let path = self.dir.join(name);
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        opts.mode(0o600);
+        let mut file = opts.open(&path).map_err(|e| {
+            OracleError::Config(format!(
+                "failed to create ephemeral Oracle wallet file {name}: {e}"
+            ))
+        })?;
+        self.files.push((path, bytes.len()));
+        file.write_all(bytes)
+            .and_then(|()| file.flush())
+            .map_err(|e| {
+                OracleError::Config(format!(
+                    "failed to write ephemeral Oracle wallet file {name}: {e}"
+                ))
+            })
+    }
+
+    fn path(&self) -> &Path {
+        &self.dir
+    }
+}
+
+impl fmt::Debug for EphemeralWalletDir {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EphemeralWalletDir")
+            .field("dir", &self.dir)
+            .field("file_count", &self.files.len())
+            .finish()
+    }
+}
+
+impl Drop for EphemeralWalletDir {
+    fn drop(&mut self) {
+        for (path, len) in &self.files {
+            zeroize_and_unlink_wallet_file(path, *len);
+        }
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn create_unique_wallet_dir() -> Result<PathBuf, OracleError> {
+    let base = std::env::temp_dir();
+    let pid = std::process::id();
+    let mut last_err = None;
+    for _ in 0..EPHEMERAL_WALLET_MAX_ATTEMPTS {
+        let seq = EPHEMERAL_WALLET_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = base.join(format!("vtb-ora-wallet-{pid:x}-{nanos:x}-{seq:x}"));
+        let mut builder = DirBuilder::new();
+        #[cfg(unix)]
+        builder.mode(0o700);
+        match builder.create(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => {
+                last_err = Some(err);
+            }
+            Err(err) => {
+                return Err(OracleError::Config(format!(
+                    "failed to create ephemeral Oracle wallet directory: {err}"
+                )));
+            }
+        }
+    }
+    Err(OracleError::Config(format!(
+        "failed to allocate unique ephemeral Oracle wallet directory: {}",
+        last_err.map_or_else(|| "already exists".to_owned(), |e| e.to_string())
+    )))
+}
+
+fn zeroize_and_unlink_wallet_file(path: &Path, len: usize) {
+    if fs::symlink_metadata(path).is_ok_and(|m| !m.file_type().is_symlink())
+        && let Ok(mut file) = OpenOptions::new().write(true).open(path)
+    {
+        let zeros = [0u8; EPHEMERAL_WALLET_ZERO_CHUNK];
+        let mut remaining = len;
+        while remaining > 0 {
+            let chunk = remaining.min(zeros.len());
+            if file.write_all(&zeros[..chunk]).is_err() {
+                break;
+            }
+            remaining -= chunk;
+        }
+        let _ = file.sync_all();
+    }
+    let _ = fs::remove_file(path);
+}
+
+enum ResolvedTlsWalletLocation {
+    None,
+    ExistingDir(String),
+    Ephemeral(EphemeralWalletDir),
+}
+
+fn resolve_tls_wallet_location(
+    cfg: &OracleClientConfig,
+    resolved: &ResolvedOracleEndpoint,
+) -> Result<ResolvedTlsWalletLocation, OracleError> {
+    let use_tls_wallet = resolved.protocol == OracleProtocol::Tcps
+        || resolved
+            .wallet
+            .as_ref()
+            .is_some_and(|w| w.cert_der_count > 0 || w.has_private_key);
+    if !use_tls_wallet {
+        return Ok(ResolvedTlsWalletLocation::None);
+    }
+    let has_pem_override = cfg.pem_cert_data.as_deref().is_some_and(|b| !b.is_empty());
+    if !has_pem_override
+        && let Some(wallet_dir) = cfg
+            .wallet_location
+            .as_deref()
+            .map(Path::new)
+            .filter(|p| p.is_dir())
+    {
+        if wallet_dir.join("ewallet.pem").is_file() {
+            return Ok(ResolvedTlsWalletLocation::ExistingDir(
+                wallet_dir.to_string_lossy().into_owned(),
+            ));
+        }
+        return Ok(ResolvedTlsWalletLocation::None);
+    }
+    if let Some(ref wallet) = resolved.wallet
+        && !wallet.ewallet_pem.is_empty()
+    {
+        let eph = EphemeralWalletDir::from_material(wallet)?;
+        return Ok(ResolvedTlsWalletLocation::Ephemeral(eph));
+    }
+    Ok(ResolvedTlsWalletLocation::None)
+}
 
 /// Physical `oracledb::Connection` paired with an optional upstream TCP handle for fallback break shutdown.
 pub struct DialedOracleSession {
@@ -1025,25 +1342,32 @@ fn dial_oracledb_inner(
         .set_stmtcachesize(cfg.stmtcachesize as usize)
         .set_transport_connect_timeout(Some(cfg.connect_timeout));
 
+    if let Some(ref proxy_user) = cfg.proxy_user {
+        ora_cfg = ora_cfg.set_proxy_user(proxy_user);
+    }
     if let Some(ref dir) = cfg.tns_admin {
         ora_cfg = ora_cfg.set_config_dir(dir);
     }
     if let Some(ref cclass) = cfg.cclass {
         ora_cfg = ora_cfg.set_cclass(cclass.clone());
     }
-    let use_tls_wallet = resolved.protocol == OracleProtocol::Tcps
-        || resolved
-            .wallet
-            .as_ref()
-            .is_some_and(|w| w.cert_der_count > 0 || w.has_private_key);
-    if use_tls_wallet {
-        if let Some(ref wallet_loc) = cfg.wallet_location {
-            ora_cfg = ora_cfg.set_wallet_location(wallet_loc.clone());
+    let ephemeral_wallet = match resolve_tls_wallet_location(cfg, &resolved)? {
+        ResolvedTlsWalletLocation::None => None,
+        ResolvedTlsWalletLocation::ExistingDir(wallet_dir) => {
+            ora_cfg = ora_cfg.set_wallet_location(wallet_dir);
+            if let Some(ref wallet_pw) = cfg.wallet_password {
+                ora_cfg = ora_cfg.set_wallet_password(wallet_pw);
+            }
+            None
         }
-        if let Some(ref wallet_pw) = cfg.wallet_password {
-            ora_cfg = ora_cfg.set_wallet_password(wallet_pw);
+        ResolvedTlsWalletLocation::Ephemeral(eph) => {
+            ora_cfg = ora_cfg.set_wallet_location(eph.path().to_string_lossy().into_owned());
+            if let Some(ref wallet_pw) = cfg.wallet_password {
+                ora_cfg = ora_cfg.set_wallet_password(wallet_pw);
+            }
+            Some(eph)
         }
-    }
+    };
 
     let mut relay_bundle = None;
     let effective_connect_str = if let Some(parsed) = relay_target(
@@ -1068,6 +1392,7 @@ fn dial_oracledb_inner(
     }
 
     let conn_res = oracledb::connect(ora_cfg);
+    drop(ephemeral_wallet);
     let conn = match conn_res {
         Ok(c) => c,
         Err(e) => {
@@ -1098,9 +1423,17 @@ fn dial_oracledb_inner(
         conn.set_action(action)
             .map_err(|e| OracleError::from_oracledb(&e))?;
     }
+    // Upstream blocker (oracledb 26.0.0-beta.7): Connection::set_ecid is not exposed;
+    // cfg.ecid remains local-only diagnostic staging on WorkerSession.
 
-    conn.execute("ALTER SESSION SET TIME_ZONE = '+00:00'", &[])
-        .map_err(|e| OracleError::from_oracledb(&e))?;
+    match cfg.session_timezone_action()? {
+        SessionTimezoneAction::Inherit => {}
+        SessionTimezoneAction::Set(tz) => {
+            let alter_sql = format!("ALTER SESSION SET TIME_ZONE = '{tz}'");
+            conn.execute(&alter_sql, &[])
+                .map_err(|e| OracleError::from_oracledb(&e))?;
+        }
+    }
 
     Ok(DialedOracleSession {
         conn,
@@ -1612,5 +1945,339 @@ lM2nO3pQ4rS5tU6v\n\
             "cache size {len} exceeded cap {}",
             super::ORACLE_TOKEN_CACHE_MAX_ENTRIES
         );
+    }
+
+    #[test]
+    fn resolve_endpoint_extracts_in_memory_zip_bytes_and_merges_pem_override() {
+        let zip_bytes = build_synthetic_wallet_zip();
+        let cfg = OracleClientConfig::validate(RawOracleOptions {
+            dsn: Some("mydb_high".to_owned()),
+            cwallet_sso_data: Some(zip_bytes.clone()),
+            ..Default::default()
+        })
+        .expect("valid cfg");
+        let resolved = resolve_endpoint(&cfg).expect("resolved from in-memory zip");
+        assert_eq!(resolved.protocol, OracleProtocol::Tcps);
+        assert!(
+            resolved
+                .connect_string
+                .contains("g1_mydb_high.adb.oraclecloud.com")
+        );
+        let wallet = resolved.wallet.expect("extracted wallet material");
+        assert_eq!(wallet.cert_der_count, 1);
+        assert!(wallet.has_private_key);
+        assert!(!wallet.ewallet_pem.is_empty());
+
+        let cfg_with_pem = OracleClientConfig::validate(RawOracleOptions {
+            dsn: Some("mydb_high".to_owned()),
+            cwallet_sso_data: Some(zip_bytes),
+            pem_cert_data: Some(SAMPLE_EWALLET_PEM.to_vec()),
+            ..Default::default()
+        })
+        .expect("valid cfg with pem override");
+        let resolved_with_pem = resolve_endpoint(&cfg_with_pem).expect("resolved with pem");
+        let merged_wallet = resolved_with_pem.wallet.expect("merged wallet");
+        assert_eq!(merged_wallet.ewallet_pem, SAMPLE_EWALLET_PEM);
+        assert_eq!(merged_wallet.cert_der_count, 1);
+        assert!(merged_wallet.has_private_key);
+    }
+
+    #[test]
+    fn ephemeral_wallet_dir_writes_only_ewallet_pem_enforces_modes_and_zeroizes_on_drop() {
+        use std::fs;
+        #[cfg(unix)]
+        use std::io::{Seek, SeekFrom};
+        #[cfg(unix)]
+        use std::os::unix::fs::PermissionsExt;
+
+        let wallet = OracleWalletMaterial::from_raw_buffers(
+            Some("mydb_high = (DESCRIPTION=(ADDRESS=(PROTOCOL=TCPS)(HOST=h)(PORT=1522))(CONNECT_DATA=(SERVICE_NAME=s)))"),
+            Some("WALLET_LOCATION=(SOURCE=(METHOD=file))"),
+            Some(SAMPLE_EWALLET_PEM),
+            Some(b"FAKE-SSO-SECRET-BYTES"),
+        )
+        .expect("valid wallet material");
+
+        let eph = super::EphemeralWalletDir::from_material(&wallet).expect("create ephemeral dir");
+        let dir_path = eph.path().to_path_buf();
+        let pem_path = dir_path.join("ewallet.pem");
+        let sso_path = dir_path.join("cwallet.sso");
+        let tns_path = dir_path.join("tnsnames.ora");
+        let sqlnet_path = dir_path.join("sqlnet.ora");
+
+        assert!(dir_path.is_dir());
+        assert_eq!(fs::read(&pem_path).expect("read pem"), SAMPLE_EWALLET_PEM);
+        assert!(
+            !sso_path.exists(),
+            "cwallet.sso must never be written to /tmp"
+        );
+        assert!(
+            !tns_path.exists(),
+            "tnsnames.ora must never be written to /tmp"
+        );
+        assert!(
+            !sqlnet_path.exists(),
+            "sqlnet.ora must never be written to /tmp"
+        );
+
+        #[cfg(unix)]
+        {
+            let dir_mode = fs::metadata(&dir_path)
+                .expect("stat dir")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(dir_mode, 0o700, "ephemeral wallet dir mode must be 0o700");
+
+            let mode = fs::metadata(&pem_path)
+                .expect("stat file")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "ewallet.pem must be 0o600");
+        }
+
+        let debug_str = format!("{eph:?}");
+        assert!(debug_str.contains("EphemeralWalletDir"));
+        assert!(!debug_str.contains("PRIVATE KEY"));
+        assert!(!debug_str.contains("FAKE-SSO-SECRET-BYTES"));
+
+        #[cfg(unix)]
+        let mut pem_inode = fs::File::open(&pem_path).expect("open pem inode");
+
+        drop(eph);
+
+        assert!(!dir_path.exists(), "ephemeral wallet dir must be removed");
+        assert!(!pem_path.exists(), "ewallet.pem must be unlinked");
+
+        #[cfg(unix)]
+        {
+            pem_inode.seek(SeekFrom::Start(0)).expect("seek pem");
+            let mut pem_after = Vec::new();
+            pem_inode.read_to_end(&mut pem_after).expect("read pem");
+            assert_eq!(pem_after, vec![0u8; SAMPLE_EWALLET_PEM.len()]);
+        }
+    }
+
+    #[test]
+    fn ephemeral_wallet_dir_error_path_zeroizes_partial_files_and_removes_dir() {
+        use std::fs;
+        #[cfg(unix)]
+        use std::io::{Seek, SeekFrom};
+
+        let dir = super::create_unique_wallet_dir().expect("create dir");
+        let pem_path = dir.join("ewallet.pem");
+        let dir_clone = dir.clone();
+
+        let err_res = (|| -> Result<super::EphemeralWalletDir, OracleError> {
+            let mut guard = super::EphemeralWalletDir {
+                dir: dir_clone,
+                files: Vec::with_capacity(2),
+            };
+            guard.write_secret_file("ewallet.pem", SAMPLE_EWALLET_PEM)?;
+            guard.write_secret_file("ewallet.pem", b"duplicate-fails-create-new")?;
+            Ok(guard)
+        })();
+        assert!(matches!(err_res, Err(OracleError::Config(_))));
+        assert!(
+            !dir.exists(),
+            "directory must be removed on partial-write error"
+        );
+        assert!(!pem_path.exists(), "partial ewallet.pem must be unlinked");
+
+        #[cfg(unix)]
+        {
+            let dir2 = super::create_unique_wallet_dir().expect("create dir2");
+            let pem_path2 = dir2.join("ewallet.pem");
+            let mut open_inode: Option<fs::File> = None;
+            let res = (|| -> Result<super::EphemeralWalletDir, OracleError> {
+                let mut guard = super::EphemeralWalletDir {
+                    dir: dir2.clone(),
+                    files: Vec::with_capacity(2),
+                };
+                guard.write_secret_file("ewallet.pem", SAMPLE_EWALLET_PEM)?;
+                open_inode = Some(fs::File::open(&pem_path2).expect("open inode"));
+                guard.write_secret_file("missing_subdir/second.pem", b"fails")?;
+                Ok(guard)
+            })();
+            assert!(matches!(res, Err(OracleError::Config(_))));
+            assert!(!dir2.exists());
+            let mut inode = open_inode.expect("inode captured before drop");
+            inode.seek(SeekFrom::Start(0)).expect("seek");
+            let mut after = Vec::new();
+            inode.read_to_end(&mut after).expect("read");
+            assert_eq!(after, vec![0u8; SAMPLE_EWALLET_PEM.len()]);
+        }
+    }
+
+    #[test]
+    fn resolve_tls_wallet_location_skips_seps_only_zip_and_bypasses_dir_on_pem_override() {
+        let mut seps_only_zip = Cursor::new(Vec::new());
+        {
+            let mut z = zip::ZipWriter::new(&mut seps_only_zip);
+            let opts = SimpleFileOptions::default();
+            z.start_file("tnsnames.ora", opts).expect("start tns");
+            z.write_all(
+                b"seps_alias = (DESCRIPTION=(ADDRESS=(PROTOCOL=TCPS)(PORT=1522)(HOST=adb.example.com))(CONNECT_DATA=(SERVICE_NAME=seps_svc)))\n",
+            )
+            .expect("write tns");
+            z.start_file("cwallet.sso", opts).expect("start sso");
+            z.write_all(b"SSO-ONLY-PAYLOAD").expect("write sso");
+            z.finish().expect("finish zip");
+        }
+        let seps_cfg = OracleClientConfig::validate(RawOracleOptions {
+            dsn: Some("seps_alias".to_owned()),
+            cwallet_sso_data: Some(seps_only_zip.into_inner()),
+            externalauth: true,
+            ..Default::default()
+        })
+        .expect("valid seps-only cfg");
+        let seps_resolved = resolve_endpoint(&seps_cfg).expect("resolve seps-only zip");
+        assert_eq!(seps_resolved.protocol, OracleProtocol::Tcps);
+        assert!(matches!(
+            super::resolve_tls_wallet_location(&seps_cfg, &seps_resolved).expect("wallet loc"),
+            super::ResolvedTlsWalletLocation::None
+        ));
+
+        let temp_dir =
+            std::env::temp_dir().join(format!("vtb-ora-dir-override-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).expect("create tempdir");
+        std::fs::write(
+            temp_dir.join("tnsnames.ora"),
+            "dir_alias = (DESCRIPTION=(ADDRESS=(PROTOCOL=TCPS)(PORT=1522)(HOST=adb.example.com))(CONNECT_DATA=(SERVICE_NAME=dir_svc)))\n",
+        )
+        .expect("write tnsnames");
+
+        let dir_no_pem_cfg = OracleClientConfig::validate(RawOracleOptions {
+            dsn: Some("dir_alias".to_owned()),
+            wallet_location: Some(temp_dir.to_string_lossy().into_owned()),
+            ..Default::default()
+        })
+        .expect("valid dir cfg without pem");
+        let dir_no_pem_resolved = resolve_endpoint(&dir_no_pem_cfg).expect("resolve dir");
+        assert!(matches!(
+            super::resolve_tls_wallet_location(&dir_no_pem_cfg, &dir_no_pem_resolved)
+                .expect("no pem dir loc"),
+            super::ResolvedTlsWalletLocation::None
+        ));
+
+        let dir_override_cfg = OracleClientConfig::validate(RawOracleOptions {
+            dsn: Some("dir_alias".to_owned()),
+            wallet_location: Some(temp_dir.to_string_lossy().into_owned()),
+            pem_cert_data: Some(SAMPLE_EWALLET_PEM.to_vec()),
+            ..Default::default()
+        })
+        .expect("valid dir cfg with pem override");
+        let dir_override_resolved =
+            resolve_endpoint(&dir_override_cfg).expect("resolve dir with pem override");
+        assert_eq!(
+            dir_override_resolved
+                .wallet
+                .as_ref()
+                .expect("wallet")
+                .ewallet_pem,
+            SAMPLE_EWALLET_PEM
+        );
+        let loc_override =
+            super::resolve_tls_wallet_location(&dir_override_cfg, &dir_override_resolved)
+                .expect("override wallet loc");
+        assert!(matches!(
+            loc_override,
+            super::ResolvedTlsWalletLocation::Ephemeral(_)
+        ));
+        drop(loc_override);
+
+        std::fs::write(temp_dir.join("ewallet.pem"), SAMPLE_EWALLET_PEM).expect("write pem");
+        let dir_with_pem_resolved = resolve_endpoint(&dir_no_pem_cfg).expect("resolve dir pem");
+        assert!(matches!(
+            super::resolve_tls_wallet_location(&dir_no_pem_cfg, &dir_with_pem_resolved)
+                .expect("existing dir loc"),
+            super::ResolvedTlsWalletLocation::ExistingDir(_)
+        ));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn wallet_zip_enforces_entry_cap_size_caps_duplicates_and_path_traversal() {
+        let mut too_many = Cursor::new(Vec::new());
+        {
+            let mut z = zip::ZipWriter::new(&mut too_many);
+            let opts = SimpleFileOptions::default();
+            for idx in 0..=super::MAX_WALLET_ZIP_ENTRIES {
+                z.start_file(format!("f_{idx}.txt"), opts).expect("start");
+                z.write_all(b"x").expect("write");
+            }
+            z.finish().expect("finish");
+        }
+        assert!(matches!(
+            OracleWalletMaterial::from_zip_bytes(&too_many.into_inner()),
+            Err(OracleError::Config(_))
+        ));
+
+        let mut bomb = Cursor::new(Vec::new());
+        {
+            let mut z = zip::ZipWriter::new(&mut bomb);
+            let opts =
+                SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+            z.start_file("tnsnames.ora", opts).expect("start");
+            z.write_all(&vec![b'A'; super::MAX_WALLET_ENTRY_BYTES + 1])
+                .expect("write");
+            z.finish().expect("finish");
+        }
+        assert!(matches!(
+            OracleWalletMaterial::from_zip_bytes(&bomb.into_inner()),
+            Err(OracleError::Config(_))
+        ));
+
+        let mut total_bomb = Cursor::new(Vec::new());
+        {
+            let mut z = zip::ZipWriter::new(&mut total_bomb);
+            let opts =
+                SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+            for idx in 0..5 {
+                z.start_file(format!("part_{idx}.dat"), opts)
+                    .expect("start");
+                z.write_all(&vec![b'B'; 1_000_000]).expect("write");
+            }
+            z.finish().expect("finish");
+        }
+        assert!(matches!(
+            OracleWalletMaterial::from_zip_bytes(&total_bomb.into_inner()),
+            Err(OracleError::Config(_))
+        ));
+
+        let mut dup = Cursor::new(Vec::new());
+        {
+            let mut z = zip::ZipWriter::new(&mut dup);
+            let opts = SimpleFileOptions::default();
+            z.start_file("ewallet.pem", opts).expect("start 1");
+            z.write_all(SAMPLE_EWALLET_PEM).expect("write 1");
+            z.start_file("sub/ewallet.pem", opts).expect("start 2");
+            z.write_all(SAMPLE_EWALLET_PEM).expect("write 2");
+            z.finish().expect("finish");
+        }
+        assert!(matches!(
+            OracleWalletMaterial::from_zip_bytes(&dup.into_inner()),
+            Err(OracleError::Config(_))
+        ));
+
+        for bad_path in ["../ewallet.pem", "a/../../cwallet.sso", r"sub\ewallet.pem"] {
+            let mut trav = Cursor::new(Vec::new());
+            {
+                let mut z = zip::ZipWriter::new(&mut trav);
+                let opts = SimpleFileOptions::default();
+                z.start_file(bad_path, opts).expect("start bad");
+                z.write_all(b"evil").expect("write bad");
+                z.finish().expect("finish");
+            }
+            assert!(
+                matches!(
+                    OracleWalletMaterial::from_zip_bytes(&trav.into_inner()),
+                    Err(OracleError::Config(_))
+                ),
+                "expected traversal rejection for {bad_path:?}"
+            );
+        }
     }
 }

@@ -55,6 +55,7 @@ if TYPE_CHECKING:
     )
     from vertebra.db.adapters.oracle._native import (
         AsyncOracleCursor,
+        OracleColumn,
         SyncOracleCursor,
     )
     from vertebra.db.adapters.oracle._native import (
@@ -1271,6 +1272,21 @@ class SyncOracleDriver(
         """Execute a DML, DDL, or PL/SQL statement and return the affected row count."""
         return self.execute_dml(sql, parameters, suspend_on_success=suspend_on_success, **kwargs)[0]
 
+    def describe(
+        self,
+        sql: str,
+        *,
+        enable_lowercase_column_names: bool | None = None,
+    ) -> "tuple[OracleColumn, ...]":
+        """Parse a read-only `SELECT` or `WITH` query without fetching rows and return column descriptors."""
+        lowercase = (
+            self.config.driver_features.enable_lowercase_column_names
+            if enable_lowercase_column_names is None
+            else enable_lowercase_column_names
+        )
+        with self._checkout_client() as active_client:
+            return tuple(active_client.describe(sql, enable_lowercase_column_names=lowercase))
+
     def execute_many(
         self,
         sql: str,
@@ -2358,6 +2374,21 @@ class AsyncOracleDriver(
         """Execute a DML, DDL, or PL/SQL statement asynchronously and return affected row count."""
         rowcount, _ = await self.execute_dml(sql, parameters, suspend_on_success=suspend_on_success, **kwargs)
         return rowcount
+
+    async def describe(
+        self,
+        sql: str,
+        *,
+        enable_lowercase_column_names: bool | None = None,
+    ) -> "tuple[OracleColumn, ...]":
+        """Asynchronously parse a read-only `SELECT` or `WITH` query without fetching rows and return column descriptors."""
+        lowercase = (
+            self.config.driver_features.enable_lowercase_column_names
+            if enable_lowercase_column_names is None
+            else enable_lowercase_column_names
+        )
+        async with self._checkout_client() as active_client:
+            return tuple(await active_client.describe(sql, enable_lowercase_column_names=lowercase))
 
     async def execute_many(
         self,

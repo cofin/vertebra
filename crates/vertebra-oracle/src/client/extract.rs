@@ -238,6 +238,8 @@ pub(crate) fn extract_oracle_arrow_input(
 pub(crate) fn build_raw_oracle_options(
     user: Option<String>,
     password: Option<String>,
+    proxy_user: Option<String>,
+    session_timezone: Option<String>,
     dsn: Option<String>,
     host: String,
     port: i32,
@@ -274,6 +276,8 @@ pub(crate) fn build_raw_oracle_options(
     RawOracleOptions {
         user,
         password,
+        proxy_user,
+        session_timezone,
         dsn,
         host,
         port,

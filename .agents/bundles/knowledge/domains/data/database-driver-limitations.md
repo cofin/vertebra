@@ -191,6 +191,12 @@ sources:
 - id: oracle-seps
   resource: repo:crates/vertebra-oracle/src/seps.rs::SepsCredentialStore
   title: Pure-Rust Oracle SEPS PKCS#12 PBES2 and 3DES wallet parser
+- id: oracle-dialer-ephemeral
+  resource: repo:crates/vertebra-oracle/src/dialer.rs::EphemeralWalletDir
+  title: Oracle EphemeralWalletDir mode-0700/0600 zeroize-before-unlink mTLS PEM staging
+- id: oracle-sql-facts
+  resource: repo:crates/vertebra-oracle/src/client/sql_facts.rs::validate_describable_query_sql
+  title: Oracle parse-only Describe local DDL/DML/PLSQL guard and lexer
 - id: mssql-cursor
   resource: repo:crates/vertebra-mssql/src/cursor.rs::SyncMSSQLCursor
   title: Native MSSQL cursors, context managers, and nextset multi-result stepping
@@ -291,6 +297,10 @@ Pooled async PostgreSQL can read cached single statements on the Python event lo
 - Pooled Oracle release dispatches `WorkerCommand::ResetIfDirty`: skips rollback when `!in_transaction && !may_have_open_txn`, but sends rollback after any query/DML/pipeline because those commands mark `may_have_open_txn`.
 - Pure-Rust Oracle SEPS (`vertebra-oracle/src/seps.rs`) supports standard PBES2+PBKDF2+AES-CBC PKCS#12 `ewallet.p12` wallets as well as legacy 3DES PKCS#12 PBE schemes (`pbeWithSHAAnd3-KeyTripleDES-CBC` and `pbeWithSHAAnd2-KeyTripleDES-CBC`), across both `ewallet.p12` and empty-password 12-byte SSO-prefixed `cwallet.sso` containers (verified via RFC 7292 `MacData` HMAC when present, bounded to `4 MiB` and capped PBKDF2/PBE iteration budgets) [^oracle-seps]. Proprietary obfuscated `orapki`/`mkstore` auto-login `cwallet.sso` password headers are not supported [^oracle-seps].
 - Oracle `IN OUT` `OracleOutBindVar` parameters read element `0` as the initial input value and infer the bind buffer type from the declared `OracleOutBindVar` type/size; `rowfactory` exceptions raised mid-batch consume the rows already popped from the cursor fetch buffer.
+- **Parse-Only `describe()` & `OracleColumn.char_length`**: `WorkerCommand::Describe` (`SyncOracleDriver.describe` / `AsyncOracleDriver.describe` and pure-Rust `OracleWorkerHandle::{describe_sync, describe_async}`) validates queries locally via `validate_describable_query_sql` (single-pass lexer handling `--`, `/*...*/`, `'...'`, `"..."`, and `q'[...]'`, accepting only `SELECT` or `WITH` queries and rejecting unquoted `;`) and checks `Statement::{is_ddl, is_dml, is_plsql, is_query}` with `.exclude_from_cache().fetch_lobs()` before calling `ensure_fully_parsed()` so Oracle never executes DDL during describe and preserves `CLOB`/`NCLOB`/`BLOB` metadata [^oracle-sql-facts]. Because `oracledb 26.0.0-beta.7` exposes `Metadata::max_size()` without a separate character-length accessor, `OracleColumn.char_length` is populated from `meta.max_size()` for `CHAR`, `VARCHAR2`, `NCHAR`, and `NVARCHAR2` columns (`None` for non-character types).
+- **Upstream Blocker Review Note — Oracle `ECID` Wire Propagation (`oracledb = "=26.0.0-beta.7"`, `Refs #719`)**: `oracledb 26.0.0-beta.7` exposes `Connection::{set_client_identifier, set_module, set_action, set_client_info, set_db_op}` but omits `Connection::set_ecid`. `attrs.ecid` therefore remains local-only diagnostic staging (recorded in `pending_session_attrs`, `active_session_attrs`, and the local TTC `0x11 0x6e` `last_piggyback_frame`, and cleared on untagged pool return via `reset_untagged_session_attrs` and `purity="NEW"` via `reset_for_new_purity`) rather than being forwarded to `SYS_CONTEXT('USERENV', 'ECID')`. `test_oracle_26ai_ecid_propagation_and_pool_reset` stays marked skipped with this blocker reason until an upstream `oracledb` release adds `Connection::set_ecid`.
+- **Upstream Blocker Review Note — Oracle In-Memory Wallet Material (`oracledb = "=26.0.0-beta.7"`, `Refs #732`)**: `oracledb 26.0.0-beta.7` exposes only `Config::set_wallet_location(&str)` and reads `Path::new(wallet_location).join("ewallet.pem")` from disk during TLS connect (`src/transport.rs`). For in-memory `.zip` / `pem_cert_data` buffers and `.zip` `wallet_location` archives carrying `ewallet.pem`, `EphemeralWalletDir` materializes an owner-only temporary directory (`0o700` dir, `0o600` `create_new` writing only `ewallet.pem`, redacted `Debug`) immediately before `oracledb::connect` and overwrites the file with zeros before unlinking and removing the directory on `Drop` (skipping wallet dir creation when `ewallet.pem` is absent for 1-way TCPS / SEPS-only zips) [^oracle-dialer-ephemeral]. `seps.rs::discover_seps_wallet` extracts `cwallet.sso` / `ewallet.p12` from bounded `b"PK"` in-memory zip buffers directly without disk I/O [^oracle-seps].
+- **Upstream Blocker Review Note — Oracle `tls_profile="strict"` (`oracledb = "=26.0.0-beta.7"`, `Refs #732`)**: `oracledb 26.0.0-beta.7` constructs `rustls::ClientConfig` internally in `CustomClientCertResolver::get_tls_config` (`src/transport.rs`) using `with_safe_default_protocol_versions()` and provides no hook to inject a custom `rustls::ClientConfig`, TLS 1.3 restriction, or key-exchange group list. `config.rs::parse_supported_tls_profile` and `OracleCore.normalize_tls_profile` fail closed on `tls_profile="strict"`.
 
 ## DuckDB Execution, Cursors & Secrets
 
@@ -395,6 +405,8 @@ DuckDB release medians on arm64 macOS use 50 warmups and 500 iterations per case
 [^core-tls]: `crates/vertebra-core/src/tls.rs::TlsProfile`: `TlsProfile` protocol versions and `Strict` key exchange groups (`X25519MLKEM768`, `SECP384R1MLKEM1024`, `SECP384R1`).
 [^cargo-lock]: `Cargo.lock`: Pinned `rustls 0.23.49` and `aws-lc-rs 1.20.0` versions.
 [^oracle-seps]: `crates/vertebra-oracle/src/seps.rs::SepsCredentialStore`: Pure-Rust Oracle SEPS PKCS#12 PBES2 and 3DES wallet parser.
+[^oracle-dialer-ephemeral]: `crates/vertebra-oracle/src/dialer.rs::EphemeralWalletDir`: Oracle `EphemeralWalletDir` mode-`0700`/`0600` zeroize-before-unlink mTLS PEM staging.
+[^oracle-sql-facts]: `crates/vertebra-oracle/src/client/sql_facts.rs::validate_describable_query_sql`: Oracle parse-only `Describe` local DDL/DML/PLSQL guard and lexer.
 [^mssql-cursor]: `crates/vertebra-mssql/src/cursor.rs::SyncMSSQLCursor`: Native MSSQL cursors, context managers, and `nextset` multi-result stepping.
 [^bigquery-cursor]: `crates/vertebra-bigquery/src/cursor.rs::CursorQueryOptions`: BigQuery cursor query options including `create_session` and context managers.
 [^duckdb-cursor]: `crates/vertebra-duckdb/src/cursor.rs::SyncDuckDBCursor`: Native DuckDB sync and async cursor context managers.

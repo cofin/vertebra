@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
-use pyo3::types::{PyAny, PyBytes, PyDict, PyList, PyString};
+use pyo3::types::{PyAny, PyBytes, PyDict, PyList, PyString, PyTuple};
 use vertebra_db::arrow_shm::ArrowIpcDelivery;
 use vertebra_db::lease_guard::LeaseGuard;
 use vertebra_db::oracle::{OracleSessionAttrs, decode_oson_payload};
@@ -440,6 +440,8 @@ macro_rules! impl_oracle_client_pymethods {
                 *,
                 user=None,
                 password=None,
+                proxy_user=None,
+                session_timezone=None,
                 dsn=None,
                 host="localhost",
                 port=1521,
@@ -478,6 +480,8 @@ macro_rules! impl_oracle_client_pymethods {
                 py: Python<'_>,
                 user: Option<String>,
                 password: Option<String>,
+                proxy_user: Option<String>,
+                session_timezone: Option<String>,
                 dsn: Option<String>,
                 host: &str,
                 port: i32,
@@ -515,6 +519,8 @@ macro_rules! impl_oracle_client_pymethods {
                 let raw = build_raw_oracle_options(
                     user,
                     password,
+                    proxy_user,
+                    session_timezone,
                     dsn,
                     host.to_owned(),
                     port,
@@ -1071,6 +1077,26 @@ impl_oracle_client_pymethods!(
             res
         }
 
+        #[pyo3(signature = (sql, *, enable_lowercase_column_names=None))]
+        pub fn describe(
+            &self,
+            py: Python<'_>,
+            sql: String,
+            enable_lowercase_column_names: Option<bool>,
+        ) -> PyResult<Py<PyTuple>> {
+            let lowercase = enable_lowercase_column_names
+                .unwrap_or(self.worker.config().enable_lowercase_column_names);
+            let worker = Arc::clone(&self.worker);
+            let cols = py
+                .detach(|| worker.describe_sync(&sql, lowercase))
+                .map_err(|e| e.to_py_err(py))?;
+            let mut py_cols = Vec::with_capacity(cols.len());
+            for col in cols {
+                py_cols.push(Py::new(py, col)?);
+            }
+            Ok(PyTuple::new(py, py_cols)?.unbind())
+        }
+
         #[pyo3(signature = (
             sql,
             params=None,
@@ -1449,6 +1475,34 @@ impl_oracle_client_pymethods!(
                     }
                     Ok(py.None())
                 })
+        }
+
+        #[pyo3(signature = (sql, *, enable_lowercase_column_names=None))]
+        pub fn describe(
+            &self,
+            py: Python<'_>,
+            sql: String,
+            enable_lowercase_column_names: Option<bool>,
+        ) -> PyResult<TaskAwaitable> {
+            let lowercase = enable_lowercase_column_names
+                .unwrap_or(self.worker.config().enable_lowercase_column_names);
+            self.worker.dispatch_async(
+                py,
+                WorkerCommand::Describe {
+                    sql,
+                    lowercase_column_names: lowercase,
+                },
+                |py, reply| match reply {
+                    WorkerReply::Columns(cols) => {
+                        let mut py_cols = Vec::with_capacity(cols.len());
+                        for col in cols {
+                            py_cols.push(Py::new(py, col)?);
+                        }
+                        Ok(PyTuple::new(py, py_cols)?.into_any().unbind())
+                    }
+                    _ => Ok(PyTuple::empty(py).into_any().unbind()),
+                },
+            )
         }
 
         #[pyo3(signature = (

@@ -24,6 +24,8 @@ class OracleColumn:
     @property
     def db_size(self) -> int | None: ...
     @property
+    def char_length(self) -> int | None: ...
+    @property
     def precision(self) -> int | None: ...
     @property
     def scale(self) -> int | None: ...
@@ -38,6 +40,7 @@ class OracleColumn:
         precision: int | None = None,
         scale: int | None = None,
         nullable: bool = True,
+        char_length: int | None = None,
     ) -> OracleColumn: ...
 
 @final
@@ -162,6 +165,8 @@ class SyncOracleClient:
         *,
         user: str | None = None,
         password: str | None = None,
+        proxy_user: str | None = None,
+        session_timezone: str | None = None,
         dsn: str | None = None,
         host: str = "localhost",
         port: int = 1521,
@@ -229,6 +234,12 @@ class SyncOracleClient:
     ) -> bytes: ...
     def suspend_sessionless_transaction(self) -> None: ...
     def set_transaction_priority(self, priority: Any) -> None: ...
+    def describe(
+        self,
+        sql: str,
+        *,
+        enable_lowercase_column_names: bool | None = None,
+    ) -> tuple[OracleColumn, ...]: ...
     def execute(
         self,
         sql: str,
@@ -500,6 +511,8 @@ class AsyncOracleClient:
         *,
         user: str | None = None,
         password: str | None = None,
+        proxy_user: str | None = None,
+        session_timezone: str | None = None,
         dsn: str | None = None,
         host: str = "localhost",
         port: int = 1521,
@@ -567,6 +580,12 @@ class AsyncOracleClient:
     ) -> Awaitable[bytes]: ...
     def suspend_sessionless_transaction(self) -> Awaitable[None]: ...
     def set_transaction_priority(self, priority: Any) -> Awaitable[None]: ...
+    def describe(
+        self,
+        sql: str,
+        *,
+        enable_lowercase_column_names: bool | None = None,
+    ) -> Awaitable[tuple[OracleColumn, ...]]: ...
     def execute(
         self,
         sql: str,
@@ -811,6 +830,8 @@ class SyncOraclePool:
         *,
         user: str | None = None,
         password: str | None = None,
+        proxy_user: str | None = None,
+        session_timezone: str | None = None,
         dsn: str | None = None,
         host: str = "localhost",
         port: int = 1521,
@@ -1008,6 +1029,8 @@ class AsyncOraclePool:
         *,
         user: str | None = None,
         password: str | None = None,
+        proxy_user: str | None = None,
+        session_timezone: str | None = None,
         dsn: str | None = None,
         host: str = "localhost",
         port: int = 1521,

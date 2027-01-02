@@ -15,7 +15,7 @@ use vertebra_db::sync_util::lock_state;
 use super::break_handle::{OracleBreakHandle, spawn_cancel_sql_callback};
 use crate::client::sql_facts::{
     is_ident_char, is_plsql_block, parse_returning_clause, strip_leading_sql_comments,
-    validate_savepoint_identifier,
+    validate_describable_query_sql, validate_savepoint_identifier,
 };
 use crate::client::{
     BindArgs, OutBindSpec, OutBindsPayload, PipelineOpSpec, WorkerPipelineStepOutcome,
@@ -151,6 +151,10 @@ pub enum WorkerCommand {
     },
     SuspendSessionless,
     SetTransactionPriority(String),
+    Describe {
+        sql: String,
+        lowercase_column_names: bool,
+    },
     Query {
         sql: String,
         params: BindArgs,
@@ -196,6 +200,7 @@ pub enum WorkerReply {
     Unit,
     Bytes(Vec<u8>),
     RowCount(usize),
+    Columns(Vec<OracleColumn>),
     QueryOutcome(WorkerQueryOutcome),
     ArrowDelivery(vertebra_db::arrow_shm::ArrowIpcDelivery),
     PipelineOutcomes(Vec<WorkerPipelineStepOutcome>),
@@ -231,6 +236,7 @@ pub(crate) fn command_may_open_txn(cmd: &WorkerCommand) -> bool {
         | WorkerCommand::ResetIfDirty
         | WorkerCommand::SuspendSessionless
         | WorkerCommand::SetTransactionPriority(_)
+        | WorkerCommand::Describe { .. }
         | WorkerCommand::Close => false,
         WorkerCommand::Begin
         | WorkerCommand::BeginSessionless { .. }
@@ -473,6 +479,9 @@ impl WorkerSession {
                     conn.set_action(a)
                         .map_err(|e| OracleError::from_oracledb(&e))?;
                 }
+                // Upstream blocker (oracledb 26.0.0-beta.7): Connection::set_ecid is not exposed;
+                // attrs.ecid remains local-only diagnostic staging (updated in active_session_attrs
+                // and last_piggyback_frame below and cleared on pool reset).
             }
             let frame = attrs.encode_ttc_piggyback_session_attrs();
             {
@@ -675,6 +684,49 @@ impl WorkerSession {
                     self.pending_txn_priority = Some(normalized.to_owned());
                 }
                 Ok(WorkerReply::Unit)
+            }
+            WorkerCommand::Describe {
+                sql,
+                lowercase_column_names,
+            } => {
+                validate_describable_query_sql(&sql)?;
+                let cols_res: Result<Vec<OracleColumn>, OracleError> = {
+                    let conn = self.ensure_connected_and_flush_attrs()?;
+                    match conn
+                        .statement(&sql)
+                        .and_then(|builder| builder.exclude_from_cache().fetch_lobs().build())
+                    {
+                        Err(e) => Err(OracleError::from_oracledb(&e)),
+                        Ok(mut stmt) => {
+                            if stmt.is_ddl() || stmt.is_dml() || stmt.is_plsql() || !stmt.is_query()
+                            {
+                                Err(OracleError::Interface(
+                                    "Oracle describe() only supports SELECT or WITH queries; refusing non-query statement before server parse"
+                                        .to_owned(),
+                                ))
+                            } else {
+                                match stmt.ensure_fully_parsed() {
+                                    Ok(()) => Ok(stmt
+                                        .out_metadata()
+                                        .iter()
+                                        .map(|m| {
+                                            OracleColumn::from_metadata(m, lowercase_column_names)
+                                        })
+                                        .collect()),
+                                    Err(e) => Err(OracleError::from_oracledb(&e)),
+                                }
+                            }
+                        }
+                    }
+                };
+                match cols_res {
+                    Ok(cols) => Ok(WorkerReply::Columns(cols)),
+                    Err(mapped) => {
+                        self.discard_dead_connection_if_broken(&mapped);
+                        self.break_handle.check_cancelled()?;
+                        Err(mapped)
+                    }
+                }
             }
             WorkerCommand::Savepoint(name) => {
                 validate_savepoint_identifier(&name)?;

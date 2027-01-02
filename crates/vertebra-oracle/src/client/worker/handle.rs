@@ -22,6 +22,7 @@ use super::session::{
 use crate::client::ORACLE_COMPLETION_DRAINER_ATTR;
 use crate::config::OracleClientConfig;
 use crate::errors::OracleError;
+use crate::types::OracleColumn;
 
 const PURITY_SELF: u8 = 0;
 const PURITY_NEW: u8 = 1;
@@ -474,6 +475,40 @@ impl OracleWorkerHandle {
         let outcome = lock_state(&self.session).handle_command(cmd);
         self.break_handle.end_operation();
         outcome
+    }
+
+    /// Parse a read-only `SELECT` or `WITH` query without fetching rows and return column descriptors.
+    pub fn describe_sync(
+        &self,
+        sql: &str,
+        lowercase_column_names: bool,
+    ) -> Result<Vec<OracleColumn>, OracleError> {
+        let reply = self.dispatch_sync(WorkerCommand::Describe {
+            sql: sql.to_owned(),
+            lowercase_column_names,
+        })?;
+        match reply {
+            WorkerReply::Columns(cols) => Ok(cols),
+            _ => Ok(Vec::new()),
+        }
+    }
+
+    /// Asynchronously parse a read-only `SELECT` or `WITH` query without fetching rows and return column descriptors.
+    pub async fn describe_async(
+        &self,
+        sql: &str,
+        lowercase_column_names: bool,
+    ) -> Result<Vec<OracleColumn>, OracleError> {
+        let reply = self
+            .dispatch_async_raw(WorkerCommand::Describe {
+                sql: sql.to_owned(),
+                lowercase_column_names,
+            })
+            .await?;
+        match reply {
+            WorkerReply::Columns(cols) => Ok(cols),
+            _ => Ok(Vec::new()),
+        }
     }
 
     #[cfg(feature = "pyo3")]

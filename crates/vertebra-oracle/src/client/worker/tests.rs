@@ -13,7 +13,7 @@ use super::{
 use crate::client::{BindArgs, OutBindSpec, OutBindsPayload};
 use crate::config::{OracleClientConfig, RawOracleOptions};
 use crate::errors::OracleError;
-use crate::types::OracleCellValue;
+use crate::types::{OracleCellValue, OracleColumn};
 
 #[test]
 fn worker_zero_io_spawn_session_attr_staging_and_break_handle_lifecycle() {
@@ -206,6 +206,10 @@ fn command_may_open_txn_classifies_every_worker_command() {
     assert!(!command_may_open_txn(
         &WorkerCommand::SetTransactionPriority("HIGH".to_owned())
     ));
+    assert!(!command_may_open_txn(&WorkerCommand::Describe {
+        sql: "SELECT 1 FROM dual".to_owned(),
+        lowercase_column_names: true,
+    }));
 
     assert!(command_may_open_txn(&WorkerCommand::Begin));
     assert!(command_may_open_txn(&WorkerCommand::BeginSessionless {
@@ -704,4 +708,163 @@ fn stage_and_clear_session_attrs_stages_empty_string_resets() {
     assert_eq!(cleared_all.ecid.as_deref(), Some(""));
 
     worker.close_sync().expect("close worker");
+}
+
+#[test]
+fn ecid_dirty_tracking_untagged_pool_reset_and_new_purity_reset() {
+    let worker = spawn_unconnected_worker();
+    worker.reset_untagged_session_attrs();
+    assert!(
+        worker.pending_session_attrs().is_none(),
+        "clean worker must skip staging resets on untagged pool return"
+    );
+
+    worker.stage_session_attrs(None, None, None, Some("ecid-req-1".to_owned()));
+    worker.reset_untagged_session_attrs();
+    let reset_from_pending = worker
+        .pending_session_attrs()
+        .expect("dirty staged ecid must stage empty-string clear on untagged pool return");
+    assert_eq!(reset_from_pending.ecid.as_deref(), Some(""));
+    assert_eq!(reset_from_pending.client_identifier, None);
+
+    {
+        let active = lock_state(&worker.session).active_session_attrs.clone();
+        let mut guard = lock_state(&active);
+        guard.ecid = Some("ecid-active-2".to_owned());
+        guard.module = Some("mod-active".to_owned());
+    }
+    *lock_state(&lock_state(&worker.session).pending_session_attrs) = None;
+    worker.reset_for_new_purity();
+    assert_eq!(worker.active_session_attrs().ecid, None);
+    let new_purity_pending = worker
+        .pending_session_attrs()
+        .expect("reset_for_new_purity must stage empty clears for previously active attrs");
+    assert_eq!(new_purity_pending.ecid.as_deref(), Some(""));
+    assert_eq!(new_purity_pending.module.as_deref(), Some(""));
+    assert_eq!(new_purity_pending.client_identifier, None);
+    worker.close_sync().expect("close worker");
+
+    let cfg_with_default = OracleClientConfig::validate(RawOracleOptions {
+        host: "localhost".to_owned(),
+        ecid: Some("pool-default-ecid".to_owned()),
+        ..Default::default()
+    })
+    .expect("valid cfg with default ecid");
+    let worker_default = OracleWorkerHandle::spawn(cfg_with_default).expect("spawn worker");
+    {
+        let active_arc = lock_state(&worker_default.session)
+            .active_session_attrs
+            .clone();
+        let pending_arc = lock_state(&worker_default.session)
+            .pending_session_attrs
+            .clone();
+        lock_state(&active_arc).ecid = Some("pool-default-ecid".to_owned());
+        *lock_state(&pending_arc) = None;
+    }
+    worker_default.reset_untagged_session_attrs();
+    assert!(
+        worker_default.pending_session_attrs().is_none(),
+        "matching pool default ecid must skip staging reset"
+    );
+
+    worker_default.stage_session_attrs(None, None, None, Some("request-override-ecid".to_owned()));
+    worker_default.reset_untagged_session_attrs();
+    let restored = worker_default
+        .pending_session_attrs()
+        .expect("overridden ecid must stage restoration to pool default");
+    assert_eq!(restored.ecid.as_deref(), Some("pool-default-ecid"));
+    worker_default.close_sync().expect("close default worker");
+}
+
+#[test]
+fn describe_rejects_ddl_dml_plsql_locally_without_socket_io_and_column_char_length_defaults() {
+    let closed_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind port");
+    let closed_port = closed_listener.local_addr().expect("local addr").port();
+    drop(closed_listener);
+    let cfg = OracleClientConfig::validate(RawOracleOptions {
+        host: "127.0.0.1".to_owned(),
+        port: i32::from(closed_port),
+        connect_timeout: 0.5,
+        ..Default::default()
+    })
+    .expect("valid closed-port config");
+    let worker = OracleWorkerHandle::spawn(cfg).expect("zero-I/O worker spawn");
+
+    for forbidden in [
+        "DROP TABLE users",
+        "CREATE TABLE t (id NUMBER)",
+        "ALTER SESSION SET TIME_ZONE = '+00:00'",
+        "INSERT INTO t VALUES (1)",
+        "BEGIN NULL; END;",
+        "/* hint */ -- comment\nTRUNCATE TABLE t",
+    ] {
+        let err = worker
+            .describe_sync(forbidden, true)
+            .expect_err("non-query SQL must be rejected locally before dialing");
+        assert!(
+            matches!(err, OracleError::Interface(_)),
+            "expected Interface error for {forbidden:?}, got {err:?}"
+        );
+        assert!(
+            !worker.may_have_open_txn(),
+            "describe must never mark may_have_open_txn"
+        );
+    }
+
+    let default_col = OracleColumn::new(
+        "id".to_owned(),
+        "NUMBER".to_owned(),
+        2,
+        Some(22),
+        Some(10),
+        Some(0),
+        false,
+    );
+    assert_eq!(default_col.char_length, None);
+
+    let char_col = OracleColumn::new(
+        "name".to_owned(),
+        "VARCHAR2".to_owned(),
+        1,
+        Some(40),
+        None,
+        None,
+        true,
+    )
+    .with_char_length(Some(40));
+    assert_eq!(char_col.char_length, Some(40));
+
+    worker.close_sync().expect("close worker");
+}
+
+#[tokio::test]
+async fn describe_async_rejects_ddl_locally_without_socket_io() {
+    let closed_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind port");
+    let closed_port = closed_listener.local_addr().expect("local addr").port();
+    drop(closed_listener);
+    let cfg = OracleClientConfig::validate(RawOracleOptions {
+        host: "127.0.0.1".to_owned(),
+        port: i32::from(closed_port),
+        connect_timeout: 0.5,
+        ..Default::default()
+    })
+    .expect("valid closed-port config");
+    let worker = OracleWorkerHandle::spawn(cfg).expect("zero-I/O worker spawn");
+
+    let err = worker
+        .describe_async("DROP TABLE users", true)
+        .await
+        .expect_err("describe_async must reject DDL locally before dialing");
+    assert!(
+        matches!(err, OracleError::Interface(_)),
+        "expected Interface error, got {err:?}"
+    );
+    assert!(
+        !worker.may_have_open_txn(),
+        "describe_async must never mark may_have_open_txn"
+    );
+    worker
+        .dispatch_async_raw(WorkerCommand::Close)
+        .await
+        .expect("close worker");
 }

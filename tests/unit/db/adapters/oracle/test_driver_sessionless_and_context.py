@@ -875,3 +875,43 @@ async def test_oracle_session_callback_runs_before_query_set_session_attrs(
     await settle(mode, driver.close())
     if pool is not None:
         await settle(mode, pool.close())
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_oracle_driver_ecid_staging_and_untagged_pool_reset(mode: Literal["sync", "async"]) -> None:
+    """Verify `set_session_attrs(ecid=...)` propagates and clears on untagged pool release without clobbering peers."""
+    raw_pool: StubSyncOraclePool | StubAsyncOraclePool = (
+        StubSyncOraclePool(min_size=0, max_size=1) if mode == "sync" else StubAsyncOraclePool(min_size=0, max_size=1)
+    )
+    pool: SyncOraclePool | AsyncOraclePool = (
+        SyncOraclePool(native_pool=raw_pool) if mode == "sync" else AsyncOraclePool(native_pool=raw_pool)
+    )
+    driver: SyncOracleDriver | AsyncOracleDriver = (
+        SyncOracleDriver(pool=pool) if mode == "sync" else AsyncOracleDriver(pool=pool)
+    )
+
+    driver.set_session_attrs(module="orders-svc", ecid="trace-ecid-001")
+    await settle(mode, driver.execute("UPDATE items SET n = 1"))
+    client = raw_pool.created_clients[0]
+    assert client.active_session_attrs["module"] == "orders-svc"
+    assert client.active_session_attrs["ecid"] == "trace-ecid-001"
+    assert client.active_session_attrs["client_identifier"] is None
+    assert client.pending_session_attrs == {
+        "client_identifier": None,
+        "module": "",
+        "action": None,
+        "ecid": "",
+    }
+
+    driver.set_session_attrs(ecid="trace-ecid-002")
+    await settle(mode, driver.execute("UPDATE items SET n = 2"))
+    assert client.active_session_attrs["ecid"] == "trace-ecid-002"
+    assert client.active_session_attrs["module"] is None
+
+    await settle(mode, driver.execute("UPDATE items SET n = 3"))
+    assert client.active_session_attrs["ecid"] is None
+    assert client.active_session_attrs["module"] is None
+    assert client.active_session_attrs["action"] is None
+
+    await settle(mode, driver.close())
+    await settle(mode, pool.close())

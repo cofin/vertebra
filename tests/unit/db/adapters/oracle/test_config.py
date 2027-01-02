@@ -635,3 +635,126 @@ def test_oracle_wallet_from_zip_bytes_enforces_entry_and_size_caps() -> None:
             zf.writestr(f"part_{idx}.pem", b"B" * 1_000_000)
     with pytest.raises(ImproperConfigurationError, match="maximum total uncompressed size"):
         OracleWallet.from_zip_bytes(oversized_total_buf.getvalue())
+
+
+def test_oracle_config_proxy_user_session_timezone_and_pem_cert_data() -> None:
+    """Verify `proxy_user`, `session_timezone`, and `pem_cert_data` propagate into `pool_key()` and kwargs."""
+    pem_bytes = b"-----BEGIN CERTIFICATE-----\nMIIB...\n-----END CERTIFICATE-----\n"
+    base_cfg = OracleConfig(host="db.internal", service_name="FREEPDB1", user="svc_app")
+    cfg = OracleConfig(
+        host="db.internal",
+        service_name="FREEPDB1",
+        user="svc_app",
+        proxy_user="tenant_user",
+        session_timezone="America/New_York",
+        pem_cert_data=pem_bytes,
+    )
+
+    assert cfg.proxy_user == "tenant_user"
+    assert cfg.session_timezone == "America/New_York"
+    assert cfg.pem_cert_data == pem_bytes
+
+    assert cfg.pool_key() != base_cfg.pool_key()
+    assert (
+        cfg.pool_key()
+        != OracleConfig(
+            host="db.internal",
+            service_name="FREEPDB1",
+            user="svc_app",
+            proxy_user="other_tenant",
+            session_timezone="America/New_York",
+        ).pool_key()
+    )
+    assert (
+        cfg.pool_key()
+        != OracleConfig(
+            host="db.internal",
+            service_name="FREEPDB1",
+            user="svc_app",
+            proxy_user="tenant_user",
+            session_timezone="inherit",
+        ).pool_key()
+    )
+
+    client_kw = cfg.to_client_kwargs()
+    assert client_kw["proxy_user"] == "tenant_user"
+    assert client_kw["session_timezone"] == "America/New_York"
+    assert client_kw["pem_cert_data"] == pem_bytes
+
+    resolved_cfg, pool_kw = OracleConfig.resolve_pool_kwargs(cfg, {})
+    assert resolved_cfg.proxy_user == "tenant_user"
+    assert resolved_cfg.session_timezone == "America/New_York"
+    assert resolved_cfg.pem_cert_data == pem_bytes
+    assert pool_kw["proxy_user"] == "tenant_user"
+    assert pool_kw["session_timezone"] == "America/New_York"
+    assert pool_kw["pem_cert_data"] == pem_bytes
+
+    override_cfg, override_kw = OracleConfig.resolve_pool_kwargs(
+        None,
+        {
+            "proxy_user": "override_proxy",
+            "session_timezone": "inherit",
+            "pem_cert_data": pem_bytes,
+        },
+    )
+    assert override_cfg.proxy_user == "override_proxy"
+    assert override_cfg.session_timezone == "inherit"
+    assert override_kw["proxy_user"] == "override_proxy"
+    assert override_kw["session_timezone"] == "inherit"
+    assert override_kw["pem_cert_data"] == pem_bytes
+
+
+def test_oracle_config_and_wallet_repr_redacts_secrets() -> None:
+    """`OracleConfig.__repr__` and `OracleWallet.__repr__` redact passwords, wallet secrets, PEM/zip bytes, and tokens."""
+    pem_secret = b"-----BEGIN PRIVATE KEY-----\nTOP-SECRET-PEM-MATERIAL\n-----END PRIVATE KEY-----\n"
+    sso_secret = b"TOP-SECRET-SSO-BINARY-BYTES"
+    zip_secret = build_wallet_zip_bytes() + b"TOP-SECRET-ZIP-TRAILER"
+
+    cfg = OracleConfig(
+        dsn="oracle://scott:dsn-secret-pass@db.internal:1521/FREEPDB1?wallet_password=qs-wallet-secret",
+        host="db.internal",
+        service_name="FREEPDB1",
+        user="scott",
+        password="field-secret-pass",
+        wallet_password="wallet-secret-pass",
+        pem_cert_data=pem_secret,
+        wallet_zip=zip_secret,
+        access_token="bearer-secret-tok",
+        token_auth_options={"client_secret": "oauth-secret-val", "scope": "db"},
+    )
+    rendered_cfg = repr(cfg)
+    assert rendered_cfg.startswith("OracleConfig(")
+    assert "<redacted>" in rendered_cfg
+    assert "db.internal" in rendered_cfg
+    assert "scott" in rendered_cfg
+    assert "client_secret" in rendered_cfg
+    for secret in (
+        "dsn-secret-pass",
+        "qs-wallet-secret",
+        "field-secret-pass",
+        "wallet-secret-pass",
+        "TOP-SECRET-PEM-MATERIAL",
+        "TOP-SECRET-ZIP-TRAILER",
+        "bearer-secret-tok",
+        "oauth-secret-val",
+    ):
+        assert secret not in rendered_cfg
+
+    ez_cfg = OracleConfig(dsn="scott/ez-secret-pass@db.internal:1521/FREEPDB1", wallet_zip="/etc/oracle/wallet.zip")
+    rendered_ez = repr(ez_cfg)
+    assert "ez-secret-pass" not in rendered_ez
+    assert "/etc/oracle/wallet.zip" in rendered_ez
+
+    wallet = OracleWallet(
+        tnsnames_ora="mydb = (DESCRIPTION=(ADDRESS=(PROTOCOL=TCPS)(HOST=h)(PORT=1522))(CONNECT_DATA=(SERVICE_NAME=s)))",
+        sqlnet_ora="WALLET_LOCATION=(SOURCE=(METHOD=file))",
+        ewallet_pem=pem_secret,
+        cwallet_sso=sso_secret,
+        aliases={"MYDB": "(DESCRIPTION=...)"},
+    )
+    rendered_wallet = repr(wallet)
+    assert rendered_wallet.startswith("OracleWallet(")
+    assert "<redacted>" in rendered_wallet
+    assert "MYDB" in rendered_wallet
+    assert "TOP-SECRET-PEM-MATERIAL" not in rendered_wallet
+    assert "TOP-SECRET-SSO-BINARY-BYTES" not in rendered_wallet
