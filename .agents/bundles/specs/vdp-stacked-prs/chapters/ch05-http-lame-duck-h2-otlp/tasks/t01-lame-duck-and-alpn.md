@@ -5,7 +5,7 @@ chapter_id: ch05-http-lame-duck-h2-otlp
 title: "Add lame-duck readiness drain window and configurable TlsAcceptor ALPN"
 description: "Wire ServerConfig.lame_duck_duration (VERTEBRA_LAME_DUCK_DURATION_MS) into server::run_with_listener_state with HealthState::Draining and fast-abort, and expose configurable ALPN protocols on TlsConfig and TlsAcceptor."
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: behavior_tdd
 worksheet_format: compact
@@ -33,7 +33,13 @@ plan_revision: 2
 plan_commit: "9e85026a8"
 claimed_by: null
 claimed_at: null
-commit: null
+commit: "ba1199d22"
+last_verified_commit: "ba1199d22"
+last_verified_at: "2027-01-02T02:56:00Z"
+verification_evidence:
+  - "cargo clippy -p vertebra-http --no-default-features --features tls --all-targets -- -D warnings (exit 0)"
+  - "cargo test -p vertebra-http --no-default-features --features tls --lib config::tests --quiet (32 passed)"
+  - "cargo test -p vertebra-http --no-default-features --features tls --test it -- lame_duck alpn --quiet (4 passed)"
 sources:
   - id: ch05-spec
     resource: repo:.agents/bundles/specs/vdp-stacked-prs/chapters/ch05-http-lame-duck-h2-otlp/spec.md

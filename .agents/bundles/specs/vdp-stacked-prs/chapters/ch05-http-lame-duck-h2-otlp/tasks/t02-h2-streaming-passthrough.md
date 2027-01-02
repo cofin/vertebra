@@ -5,7 +5,7 @@ chapter_id: ch05-http-lame-duck-h2-otlp
 title: "Add boxed ResponseBody and streaming HTTP/2 request pass-through"
 description: "Convert ResponseBody to a 3-variant enum with a boxed streaming variant, add OwnedAdmissionPermit, and add Rust-level streaming service mounts on ServerState bypassing collect_request_body for streaming gRPC and Arrow Flight routes."
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: behavior_tdd
 worksheet_format: full
@@ -50,7 +50,14 @@ plan_revision: 2
 plan_commit: "9e85026a8"
 claimed_by: null
 claimed_at: null
-commit: null
+commit: "3eb3cc803"
+last_verified_commit: "3eb3cc803"
+last_verified_at: "2027-01-02T02:56:00Z"
+verification_evidence:
+  - "cargo clippy -p vertebra-http --no-default-features --features tls --all-targets -- -D warnings (exit 0)"
+  - "cargo check -p vertebra-http --features tls,http3,compression --all-targets (exit 0)"
+  - "cargo test -p vertebra-http --no-default-features --features tls --lib response::tests --quiet (34 passed)"
+  - "cargo test -p vertebra-http --no-default-features --features tls --test it -- h2_streaming grpc_wire streaming_body --quiet (36 passed)"
 sources:
   - id: ch05-spec
     resource: repo:.agents/bundles/specs/vdp-stacked-prs/chapters/ch05-http-lame-duck-h2-otlp/spec.md

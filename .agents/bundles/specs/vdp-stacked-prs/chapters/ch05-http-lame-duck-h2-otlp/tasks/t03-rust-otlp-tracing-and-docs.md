@@ -5,7 +5,7 @@ chapter_id: ch05-http-lame-duck-h2-otlp
 title: "Add feature-gated Rust otel-otlp tracing layer and sync docs"
 description: "Add Cargo feature otel-otlp with opentelemetry-otlp (grpc-tonic), expose a reusable pure-Rust OTLP layer wired to W3cTraceContext and main.rs, test against a local mock OTLP collector, and update OKF and usage docs."
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: integration_acceptance
 worksheet_format: compact
@@ -44,7 +44,17 @@ plan_revision: 2
 plan_commit: "9e85026a8"
 claimed_by: null
 claimed_at: null
-commit: null
+commit: "6e515d6d8"
+last_verified_commit: "6e515d6d8"
+last_verified_at: "2027-01-02T02:56:00Z"
+verification_evidence:
+  - "cargo clippy --offline -p vertebra-http --no-default-features --features tls,otel-otlp --all-targets -- -D warnings (exit 0)"
+  - "cargo check --offline -p vertebra-http --no-default-features (exit 0)"
+  - "cargo check --offline -p vertebra-http --features tls,http3,compression,otel-otlp --all-targets (exit 0)"
+  - "cargo test --offline -p vertebra-http --no-default-features --features tls,otel-otlp --lib otlp::tests --quiet (2 passed)"
+  - "cargo test --offline -p vertebra-http --no-default-features --features tls,otel-otlp --test it -- lame_duck alpn h2_streaming grpc_wire streaming_body otlp_export --quiet (41 passed)"
+  - "flow okf validate --strict --json (190 files, 0 errors, 0 warnings)"
+  - "make review-check (exit 0)"
 sources:
   - id: ch05-spec
     resource: repo:.agents/bundles/specs/vdp-stacked-prs/chapters/ch05-http-lame-duck-h2-otlp/spec.md

@@ -6,7 +6,7 @@ chapter_id: ch05-http-lame-duck-h2-otlp
 title: "HTTP Lame-Duck Drain, Streaming HTTP/2 Pass-Through & Rust OTLP"
 description: "Wire Kubernetes lame-duck readiness draining, configurable TlsAcceptor ALPN, Rust-level streaming HTTP/2 request/response pass-through, and feature-gated OTLP gRPC tracing into vertebra-http."
 status: stable
-state: planned
+state: active
 planning_quality: standard
 planning_degraded_reason: null
 planning_status: complete
@@ -15,8 +15,8 @@ depends_on_chapters:
 replan_trigger: null
 plan_revision: 2
 plan_commit: "9e85026a8"
-current_task: "ch05:t01"
-last_verified_checkpoint: null
+current_task: null
+last_verified_checkpoint: "6e515d6d8"
 last_reviewed_commit: null
 generated:
   by: "flow/0.30.1"
@@ -188,7 +188,7 @@ This chapter closes all four gaps inside `crates/vertebra-http` while keeping de
 
 ## 3. Documentation & OKF Knowledge Plan
 
-Status: `[0/3 files documented]`
+Status: `[3/3 files documented]`
 
 | Target File | Kind | Task | Update Summary |
 | --- | --- | --- | --- |
@@ -207,9 +207,9 @@ Status: `[0/3 files documented]`
 
 ## 5. Implementation Plan
 
-- [ ] `ch05:t01` — Add lame-duck shutdown drain state machine and configurable `TlsAcceptor` ALPN (`tasks/t01-lame-duck-and-alpn.md`)
-- [ ] `ch05:t02` — Add boxed `ResponseBody` and Rust streaming HTTP/2 request/response pass-through (`tasks/t02-h2-streaming-passthrough.md`)
-- [ ] `ch05:t03` — Add feature-gated pure-Rust `otel-otlp` tracing layer and sync OKF/user docs (`tasks/t03-rust-otlp-tracing-and-docs.md`)
+- [x] [ba1199d22] `ch05:t01` — Add lame-duck shutdown drain state machine and configurable `TlsAcceptor` ALPN (`tasks/t01-lame-duck-and-alpn.md`)
+- [x] [3eb3cc803] `ch05:t02` — Add boxed `ResponseBody` and Rust streaming HTTP/2 request/response pass-through (`tasks/t02-h2-streaming-passthrough.md`)
+- [x] [6e515d6d8] `ch05:t03` — Add feature-gated pure-Rust `otel-otlp` tracing layer and sync OKF/user docs (`tasks/t03-rust-otlp-tracing-and-docs.md`)
 
 ### Fast Chapter Check (`< 60s`)
 
@@ -219,9 +219,9 @@ cargo fmt --all -- --check && cargo clippy -p vertebra-http --no-default-feature
 
 ## 6. Current State & Remaining Plan Snapshot
 
-- **State**: `planned` (`status: stable`, `plan_revision: 2`, `plan_commit: "9e85026a8"`).
-- **Progress**: `0/3` tasks completed (`ch05:t01`..`ch05:t03` pending).
-- **Next Task**: `ch05:t01` (`tasks/t01-lame-duck-and-alpn.md`).
+- **State**: `active` (`status: stable`, `plan_revision: 2`, `plan_commit: "9e85026a8"`, `last_verified_checkpoint: "6e515d6d8"`).
+- **Progress**: `3/3` tasks implemented and verified (`ch05:t01`..`ch05:t03`); awaiting independent review before closeout.
+- **Next Task**: Independent review (`ch05-http-lame-duck-h2-otlp`).
 
 [^root-spec]: `.agents/bundles/specs/vdp-stacked-prs/spec.md` — Master stacked-PR roadmap specification for `vdp-stacked-prs`.
 [^http-cargo]: `crates/vertebra-http/Cargo.toml` — `vertebra-http` manifest, features, and optional dependencies.

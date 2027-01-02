@@ -25,8 +25,8 @@ chapters:
   - ch14-cdc-durable-checkpoints
   - ch15-ords-clean-break-and-api
   - ch16-datafusion-federation
-current_chapter: ch03-streaming-arrow-wire-vre2
-current_task: "ch03:t01"
+current_chapter: ch05-http-lame-duck-h2-otlp
+current_task: null
 parent_flow: null
 chapter_id: null
 planning_status: complete
@@ -34,7 +34,7 @@ depends_on_chapters: []
 replan_trigger: null
 plan_revision: 2
 plan_commit: "9e85026a8"
-last_verified_checkpoint: "4ad1d2188"
+last_verified_checkpoint: "6e515d6d8"
 last_reviewed_chapter: ch02-arrow-stream-and-c-abi
 last_reviewed_commit: "4ad1d2188"
 generated:
@@ -306,7 +306,7 @@ Wave 4:  ├── ch08 (#737 vertebra-wire Arrow Flight + Flight SQL)        [a
 
 ## 3. Documentation & OKF Knowledge Plan
 
-Status: `[3/39 files documented]` (each owning chapter updates its corresponding user docs, skills, and OKF chapters in present tense before chapter review):
+Status: `[6/39 files documented]` (each owning chapter updates its corresponding user docs, skills, and OKF chapters in present tense before chapter review):
 
 | Target File | Kind | Owning Chapter | Summary of Update |
 | --- | --- | --- | --- |
