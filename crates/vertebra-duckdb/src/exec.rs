@@ -15,8 +15,8 @@ use vertebra_db::arrow_ffi::{
 };
 use vertebra_db::arrow_shm::next_shm_name;
 use vertebra_db::arrow_shm::{
-    ArrowIpcDelivery, ShmArrowBatchWriter, write_batches_to_shm_ipc,
-    write_batches_to_shm_unregistered, write_shm_arrow_region_unregistered,
+    ArrowIpcDelivery, write_batches_to_shm_ipc, write_batches_to_shm_unregistered,
+    write_shm_arrow_region_unregistered,
 };
 use vertebra_db::{ArrowStreamSource, BoxFuture, CancelHandle, TransportError};
 
@@ -262,7 +262,6 @@ fn rechunk_record_batches(batches: Vec<RecordBatch>, target_batch_size: usize) -
 #[derive(Clone, Copy)]
 pub(crate) enum ArrowPayloadMode {
     Auto { threshold_rows: usize },
-    NamedShm,
 }
 
 pub(crate) fn query_arrow_payload_on_conn(
@@ -301,27 +300,7 @@ fn collect_arrow_payload(
         raw_batches.push(batch);
     }
     let batches = rechunk_record_batches(raw_batches, batch_size);
-    let threshold_rows = match mode {
-        ArrowPayloadMode::Auto { threshold_rows } => threshold_rows,
-        ArrowPayloadMode::NamedShm => {
-            let seg_name = next_shm_name("/vtb-dd", '-');
-            let mut writer =
-                ShmArrowBatchWriter::create_named(&seg_name, 64 * 1024, schema.as_ref())
-                    .map_err(DuckDBClientError::ShmArrow)?;
-            for batch in &batches {
-                writer.write(batch).map_err(DuckDBClientError::ShmArrow)?;
-            }
-            let (shm_name, byte_len, row_count, region) = writer
-                .finish_unregistered()
-                .map_err(DuckDBClientError::ShmArrow)?;
-            return Ok(ArrowResultPayload::Shm {
-                shm_name,
-                byte_len,
-                row_count,
-                region,
-            });
-        }
-    };
+    let ArrowPayloadMode::Auto { threshold_rows } = mode;
     let seg_name = next_shm_name("/vtb-dd", '-');
     match write_batches_to_shm_ipc(&seg_name, &schema, &batches, threshold_rows)
         .map_err(DuckDBClientError::ShmArrow)?

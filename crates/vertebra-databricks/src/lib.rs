@@ -6,6 +6,7 @@ pub mod arrow_rows;
 pub mod async_client;
 #[cfg(feature = "pyo3")]
 pub mod async_cursor;
+pub mod broker;
 pub mod client;
 pub mod codec;
 #[cfg(feature = "pyo3")]
@@ -28,6 +29,9 @@ pub use crate::arrow_ipc::{
     DatabricksArrowStream, DatabricksCancelHandle, DatabricksIpcChunk,
     databricks_error_to_transport,
 };
+pub use crate::broker::DatabricksBrokerBackend;
+#[cfg(feature = "pyo3")]
+pub use crate::broker::broker_engine_capsule;
 
 #[cfg(feature = "pyo3")]
 use pyo3::prelude::*;
@@ -50,6 +54,7 @@ pub fn _databricks(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     m.add("FREE_THREADED", FREE_THREADED)?;
     m.add("GIL_USED", false)?;
+    m.add_function(wrap_pyfunction!(broker::broker_engine_capsule, m)?)?;
     cursor::register(m)?;
     async_cursor::register(m)?;
     sync_client::register(m)?;
@@ -64,6 +69,7 @@ pub fn _databricks(m: &Bound<'_, PyModule>) -> PyResult<()> {
             "SyncDatabricksClient",
             "SyncDatabricksCursor",
             "__version__",
+            "broker_engine_capsule",
         ],
     )?;
     Ok(())

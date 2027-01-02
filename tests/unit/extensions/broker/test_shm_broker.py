@@ -283,7 +283,7 @@ def test_broker_engine_discovery_skips_missing_and_fails_on_broken_module(
     """Verify discovery uses import_optional cleanly, skips missing wheels, and fails loud on broken modules."""
     BrokerEngineDiscovery.register_installed()
     tags = BrokerEngineRegistry.registered_tags()
-    assert {1, 2, 4, 5, 6}.issubset(set(tags))
+    assert {1, 2, 4, 5, 6, 7, 13}.issubset(set(tags))
 
     monkeypatch.setattr(
         "vertebra.extensions.broker.engines.import_optional",
@@ -291,7 +291,7 @@ def test_broker_engine_discovery_skips_missing_and_fails_on_broken_module(
     )
     partial_tags = BrokerEngineDiscovery.register_installed()
     assert 4 not in partial_tags
-    assert {1, 2, 5, 6}.issubset(set(partial_tags))
+    assert {1, 2, 5, 6, 7, 13}.issubset(set(partial_tags))
 
     broken_mod = types.ModuleType("vertebra._fake_broken")
 
@@ -320,6 +320,8 @@ def test_broker_engine_discovery_skips_missing_and_fails_on_broken_module(
             "invalid://localhost/master",
         ),
         ("vertebra.db.adapters.duckdb._native", 6, "SELECT :id", "SELECT ?", 1, "invalid://localhost/db"),
+        ("vertebra.db.adapters.bigquery._native", 7, "SELECT :id", "SELECT ?", 1, "invalid://localhost/db"),
+        ("vertebra.db.adapters.databricks._native", 13, "SELECT :id", "SELECT ?", 1, "invalid://localhost/db"),
     ],
 )
 def test_engine_capsules_register_normalize_and_fail_loud(
@@ -440,14 +442,28 @@ def test_duckdb_broker_capsule_execute_vtbarrow_and_error_handling() -> None:
         )
         arrow_resp = decode_dbrpc_response(BrokerEngineRegistry.execute(6, pool_id, arrow_req))
         assert arrow_resp.status == 0
-        assert arrow_resp.arrow_shm is not None and arrow_resp.arrow_shm.startswith("/vtb-dd-")
-        assert arrow_resp.rowcount == 300
+        assert arrow_resp.arrow_shm is not None and arrow_resp.arrow_shm.startswith("/vtb-duckdb-")
+        assert arrow_resp.rowcount == 128
+        assert arrow_resp.has_more is True
+        assert arrow_resp.columns == ("n",)
         shm_bytes = read_shm_bytes(arrow_resp.arrow_shm)
         assert shm_bytes[:8] == b"VTBARROW"
         byte_len = struct.unpack("<Q", shm_bytes[8:16])[0]
-        cursor = ArrowCursor(arrow_resp.arrow_shm, byte_len, 300)
-        assert cursor.row_count == 300
+        cursor = ArrowCursor(arrow_resp.arrow_shm, byte_len, 128)
+        assert cursor.row_count == 128
         assert len(memoryview(cursor)) == byte_len
+
+        next_req = encode_dbrpc_request(
+            DBRPCRequest(DBRPC_VERSION, int(DBRPCOp.FETCH_CHUNK), 5, 0, 1, None, (), None, 128)
+        )
+        page2 = decode_dbrpc_response(BrokerEngineRegistry.execute(6, pool_id, next_req))
+        assert page2.status == 0
+        assert page2.rowcount == 128
+        assert page2.has_more is True
+        page3 = decode_dbrpc_response(BrokerEngineRegistry.execute(6, pool_id, next_req))
+        assert page3.status == 0
+        assert page3.rowcount == 44
+        assert page3.has_more is False
     finally:
         BrokerEngineRegistry.close_pool(6, pool_id)
         BrokerEngineRegistry.close_pool(6, pool_id)

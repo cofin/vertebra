@@ -1508,22 +1508,6 @@ impl DuckDBInner {
         )
     }
 
-    pub(crate) fn query_named_arrow_shm(
-        &self,
-        sql: String,
-        params: BoundParams,
-        batch_size: usize,
-        cancel_flag: &Arc<CancelFlag>,
-    ) -> Result<ArrowResultPayload, DuckDBClientError> {
-        self.query_arrow_payload_mode(
-            sql,
-            params,
-            batch_size,
-            ArrowPayloadMode::NamedShm,
-            cancel_flag,
-        )
-    }
-
     fn query_arrow_payload_mode(
         &self,
         sql: String,
@@ -2022,11 +2006,12 @@ impl PinnedDuckTx {
         Ok(res)
     }
 
-    pub(crate) fn query_named_arrow_shm(
+    pub(crate) fn query_arrow_payload(
         &mut self,
         sql: String,
         params: BoundParams,
         batch_size: usize,
+        threshold_rows: usize,
         cancel_flag: &Arc<CancelFlag>,
     ) -> Result<ArrowResultPayload, DuckDBClientError> {
         self.ensure_active()?;
@@ -2043,7 +2028,7 @@ impl PinnedDuckTx {
             params.effective_sql(&sql, &facts.named_sql),
             &params,
             batch_size,
-            ArrowPayloadMode::NamedShm,
+            ArrowPayloadMode::Auto { threshold_rows },
             cancel_flag,
             use_cache,
         )?;

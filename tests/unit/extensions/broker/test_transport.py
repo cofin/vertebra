@@ -322,10 +322,12 @@ def test_broker_plugin_host_framework_attribute_state_and_zpages() -> None:
         "bigquery",
         "spanner",
         "spangres",
+        "databricks",
+        "mongodb",
     ],
 )
 def test_broker_dialect_tags_cover_all_nine_sql_dialects(dialect: str) -> None:
-    """Verify SyncBrokerTransport._DIALECT_TAGS maps all 9 SQL dialects and aliases to distinct tags 1..9."""
+    """Verify SyncBrokerTransport._DIALECT_TAGS maps all SQL and document dialects to distinct tags."""
     tags = SyncBrokerTransport._DIALECT_TAGS
     assert tags["postgresql"] == 1
     assert tags["postgres"] == 1
@@ -339,6 +341,9 @@ def test_broker_dialect_tags_cover_all_nine_sql_dialects(dialect: str) -> None:
     assert tags["bigquery"] == 7
     assert tags["spanner"] == 8
     assert tags["spangres"] == 9
+    assert tags["databricks"] == 13
+    assert tags["mongodb"] == 14
+    assert {7, 13}.issubset(SyncBrokerTransport._SUPPORTED_BROKER_DIALECT_TAGS)
 
     transport = SyncBrokerTransport(BrokerConfig())
     sql = "SELECT * FROM events WHERE tenant_id = :tenant_id"
@@ -368,6 +373,8 @@ def test_broker_dialect_tags_cover_all_nine_sql_dialects(dialect: str) -> None:
     [
         ("vertebra.db.adapters.db2._native", 15, ("db2",), "sybase"),
         ("vertebra.db.adapters.sybase._native", 16, ("sybase", "ase"), "db2"),
+        ("vertebra.db.adapters.bigquery._native", 7, ("bigquery",), "databricks"),
+        ("vertebra.db.adapters.databricks._native", 13, ("databricks",), "bigquery"),
     ],
 )
 def test_broker_engine_discovery_loads_db2_and_sybase_capsules(
@@ -799,9 +806,14 @@ def test_stream_dbrpc_vtbarrow_and_cancel_quarantine() -> None:
             chunk_size=128,
         )
         chunks = list(arrow_stream)
-        assert len(chunks) == 1
-        assert chunks[0].arrow_shm is not None and chunks[0].arrow_shm.startswith("/vtb-dd-")
-        assert chunks[0].rowcount == 150
+        assert len(chunks) == 2
+        assert chunks[0].arrow_shm is not None and chunks[0].arrow_shm.startswith("/vtb-duckdb-")
+        assert chunks[0].rowcount == 128
+        assert chunks[0].has_more is True
+        assert chunks[0].columns == ("i", "label")
+        assert chunks[1].arrow_shm is not None and chunks[1].arrow_shm.startswith("/vtb-duckdb-")
+        assert chunks[1].rowcount == 22
+        assert chunks[1].has_more is False
         lease_arrow.release()
 
         lease_cancel = transport.acquire(worker_id=78002)
@@ -1030,9 +1042,14 @@ async def test_async_broker_stream_multi_frame_order_and_idempotent_aclose() -> 
                 chunk_size=128,
             )
             arrow_chunks = [chunk async for chunk in arrow_stream]
-            assert len(arrow_chunks) == 1
-            assert arrow_chunks[0].arrow_shm is not None and arrow_chunks[0].arrow_shm.startswith("/vtb-dd-")
-            assert arrow_chunks[0].rowcount == 150
+            assert len(arrow_chunks) == 2
+            assert arrow_chunks[0].arrow_shm is not None and arrow_chunks[0].arrow_shm.startswith("/vtb-duckdb-")
+            assert arrow_chunks[0].rowcount == 128
+            assert arrow_chunks[0].has_more is True
+            assert arrow_chunks[0].columns == ("i", "label")
+            assert arrow_chunks[1].arrow_shm is not None and arrow_chunks[1].arrow_shm.startswith("/vtb-duckdb-")
+            assert arrow_chunks[1].rowcount == 22
+            assert arrow_chunks[1].has_more is False
 
             cancel_lease = await transport.acquire(worker_id=82002)
             cancel_called: list[bool] = []
@@ -1264,7 +1281,8 @@ async def test_broker_streams_emit_close_once_for_started_native_streams_only(
         )
         first_sync = next(sync_stream)
         assert first_sync.status == 0
-        assert first_sync.rowcount == 5
+        assert first_sync.rowcount == 2
+        assert first_sync.has_more is True
         sync_stream.close()
         sync_stream.close()
         assert len(recorded_close_ops) == 1
@@ -1312,7 +1330,8 @@ async def test_broker_streams_emit_close_once_for_started_native_streams_only(
         )
         first_async = await anext(async_stream)
         assert first_async.status == 0
-        assert first_async.rowcount == 5
+        assert first_async.rowcount == 2
+        assert first_async.has_more is True
         await async_stream.aclose()
         await async_stream.aclose()
         assert len(recorded_close_ops) == 2
@@ -1740,7 +1759,7 @@ async def test_execute_dbrpc_named_params_typed_errors_and_dialect_validation(
         assert captured[2].params is None
         assert captured[2].named_params == {}
 
-        for bad_tag in (7, 8, 9, 0, -1, True):
+        for bad_tag in (8, 9, 14, 0, -1, True):
             before_count = len(captured)
             with pytest.raises(NotSupportedError):
                 await settle(

@@ -1,6 +1,7 @@
 //! `vertebra-bigquery` crate and `vertebra.db.adapters.bigquery._native` PyO3 extension module.
 
 pub mod arrow_ipc;
+pub mod broker;
 pub mod client;
 pub mod codec;
 #[cfg(feature = "pyo3")]
@@ -8,6 +9,9 @@ pub mod cursor;
 pub mod errors;
 
 pub use crate::arrow_ipc::{BigQueryArrowStream, bigquery_error_to_transport};
+pub use crate::broker::BigQueryBrokerBackend;
+#[cfg(feature = "pyo3")]
+pub use crate::broker::broker_engine_capsule;
 
 #[cfg(any(feature = "pyo3", test))]
 use std::collections::HashMap;
@@ -1244,9 +1248,23 @@ pub fn _bigquery(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     m.add("FREE_THREADED", FREE_THREADED)?;
     m.add("GIL_USED", false)?;
+    m.add_function(wrap_pyfunction!(broker::broker_engine_capsule, m)?)?;
     m.add_class::<SyncBigQueryClient>()?;
     m.add_class::<AsyncBigQueryClient>()?;
     cursor::register(m)?;
+    m.add(
+        "__all__",
+        vec![
+            "FREE_THREADED",
+            "GIL_USED",
+            "AsyncBigQueryClient",
+            "AsyncBigQueryCursor",
+            "SyncBigQueryClient",
+            "SyncBigQueryCursor",
+            "__version__",
+            "broker_engine_capsule",
+        ],
+    )?;
     Ok(())
 }
 

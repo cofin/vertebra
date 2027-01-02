@@ -70,7 +70,10 @@ __all__ = [
     "SyncDatabricksClient",
     "SyncDatabricksCursor",
     "__version__",
+    "broker_engine_capsule",
 ]
+
+def broker_engine_capsule() -> object: ...
 
 @final
 class SyncDatabricksCursor:

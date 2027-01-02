@@ -106,11 +106,13 @@ class BaseBrokerTransport:
         "bigquery": 7,
         "spanner": 8,
         "spangres": 9,
+        "databricks": 13,
+        "mongodb": 14,
         "db2": 15,
         "sybase": 16,
         "ase": 16,
     }
-    _SUPPORTED_BROKER_DIALECT_TAGS: Final[frozenset[int]] = frozenset({1, 2, 3, 4, 5, 6, 15, 16})
+    _SUPPORTED_BROKER_DIALECT_TAGS: Final[frozenset[int]] = frozenset({1, 2, 3, 4, 5, 6, 7, 13, 15, 16})
     _SAVEPOINT_NAME_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$", re.ASCII)
 
     def __init__(

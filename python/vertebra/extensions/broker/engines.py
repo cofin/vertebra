@@ -20,6 +20,8 @@ class BrokerEngineDiscovery:
         "vertebra.db.adapters.sqlite._native",
         "vertebra.db.adapters.db2._native",
         "vertebra.db.adapters.sybase._native",
+        "vertebra.db.adapters.bigquery._native",
+        "vertebra.db.adapters.databricks._native",
     )
 
     @classmethod
