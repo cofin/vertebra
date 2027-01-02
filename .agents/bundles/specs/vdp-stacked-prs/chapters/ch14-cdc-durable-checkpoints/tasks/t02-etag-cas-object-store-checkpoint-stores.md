@@ -5,7 +5,7 @@ chapter_id: ch14-cdc-durable-checkpoints
 title: "Add ETag-CAS SyncObjectStoreCheckpointStore and AsyncObjectStoreCheckpointStore"
 description: "Implement SyncObjectStoreCheckpointStore and AsyncObjectStoreCheckpointStore in vertebra.db.driver.change_stream using SyncObjectStore and AsyncObjectStore conditional if_not_exists and if_match puts."
 status: stable
-state: pending
+state: completed
 priority: P2
 verification_strategy: behavior_tdd
 worksheet_format: compact
@@ -31,7 +31,7 @@ plan_revision: 2
 plan_commit: "9e85026a8"
 claimed_by: null
 claimed_at: null
-commit: null
+commit: "b6340af54"
 sources:
   - id: py-cdc-stream
     resource: repo:python/vertebra/db/driver/change_stream.py::_validate_cas_save

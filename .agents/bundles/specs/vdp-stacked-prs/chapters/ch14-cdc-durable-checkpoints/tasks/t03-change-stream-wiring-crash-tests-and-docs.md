@@ -5,7 +5,7 @@ chapter_id: ch14-cdc-durable-checkpoints
 title: "Wire durable stores into Oracle and polling ChangeFeeds, add crash tests, and sync OKF docs"
 description: "Update AsyncPollingChangeStreamSource and OracleChangeStream to cleanly await async checkpoint stores, add simulated crash-recovery Parquet flush integration tests, and update OKF query-pipeline-cdc-and-tenancy.md."
 status: stable
-state: pending
+state: completed
 priority: P2
 verification_strategy: integration_acceptance
 worksheet_format: full
@@ -33,7 +33,7 @@ plan_revision: 2
 plan_commit: "9e85026a8"
 claimed_by: null
 claimed_at: null
-commit: null
+commit: "b6340af54"
 sources:
   - id: py-cdc-stream
     resource: repo:python/vertebra/db/driver/change_stream.py::AsyncPollingChangeStreamSource
