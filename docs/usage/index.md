@@ -28,6 +28,7 @@ Practical guides for building, scaling, testing, and deploying applications with
 | **[Cloud Dialers](cloud-dialers.md)** | Direct mTLS and IAM authentication for Cloud SQL, AlloyDB, AWS RDS, Aurora DSQL, and Azure Entra ID without proxy sidecars. |
 | **[RLS, CDC and Arrow Analytics](analytics-and-cdc.md)** | Multi-tenant row-level security, logical replication and change streams, shared-memory Arrow cursors, DuckDB secret rotation, and DataFusion queries. |
 | **[SQLSpec, SQLAlchemy and Extensions](extensions.md)** | Integrations for Litestar, SQLSpec, SQLAlchemy, Advanced Alchemy, Django, gRPC, Oracle ORDS/APEX, and shared-memory session brokers. |
+| **[Wire Protocols (PGWire & Delta Sharing)](wire-protocols.md)** | Native PostgreSQL Wire Protocol v3.0 and Delta Sharing REST servers backed by Arrow streams and multi-cloud presigned URLs. |
 
 ## Object storage
 

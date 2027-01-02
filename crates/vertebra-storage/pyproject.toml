@@ -79,6 +79,7 @@ exclude = [
     "**/python/vertebra/_testing.py*",
     "**/python/vertebra/framework/**",
     "**/python/vertebra/server/**",
+    "**/python/vertebra/extensions/**",
     "**/python/vertebra/build/**",
     "**/python/vertebra/db/**",
 ]

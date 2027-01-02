@@ -28,9 +28,10 @@ pub const MAX_ARROW_COPY_CALL_BYTES: usize = 16 * 1024 * 1024;
 /// Hard per-batch decoded Arrow array memory ceiling accepted during `COPY` import (`8 MiB`).
 pub const MAX_ARROW_COPY_BATCH_BYTES: usize = 8 * 1024 * 1024;
 
-pub(super) const UNIX_TO_PG_EPOCH_DAYS: i64 = 10_957;
-pub(super) const UNIX_TO_PG_EPOCH_MICROS: i128 = 946_684_800_000_000;
-pub(super) const MILLIS_PER_DAY: i64 = 86_400_000;
+pub(super) use vertebra_db::postgres::{
+    BinaryTargetKind, DictKeyType, FloatTargetKind, IntTargetKind, MILLIS_PER_DAY,
+    StringTargetKind, TemporalStructTarget, UNIX_TO_PG_EPOCH_DAYS, UNIX_TO_PG_EPOCH_MICROS,
+};
 
 /// Quote a non-empty, NUL-free PostgreSQL identifier (`"..."` with `"` doubled to `""`).
 pub(crate) fn quote_postgres_identifier(ident: &str) -> Result<String, PostgresError> {
@@ -238,53 +239,6 @@ pub fn decode_bounded_ipc_batches(
         ));
     }
     Ok((schema, batches))
-}
-
-#[derive(Clone, Debug)]
-pub(super) enum DictKeyType {
-    Int8,
-    Int16,
-    Int32,
-    Int64,
-    UInt8,
-    UInt16,
-    UInt32,
-    UInt64,
-}
-
-#[derive(Clone, Copy, Debug)]
-pub(super) enum IntTargetKind {
-    Int2,
-    Int4,
-    Int8,
-    OidU32,
-    Numeric,
-}
-
-#[derive(Clone, Copy, Debug)]
-pub(super) enum FloatTargetKind {
-    Float4,
-    Float8,
-}
-
-#[derive(Clone, Copy, Debug)]
-pub(super) enum StringTargetKind {
-    Text,
-    Json,
-    NumericDecimal,
-}
-
-#[derive(Clone, Copy, Debug)]
-pub(super) enum BinaryTargetKind {
-    Bytea,
-    Uuid,
-}
-
-#[derive(Clone, Copy, Debug)]
-pub(super) enum TemporalStructTarget {
-    Date,
-    Timestamp,
-    TimestampTz,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -511,17 +465,7 @@ impl PostgresArrowImportPlan {
                 base_oid,
             )?);
         }
-        let col_count_i16 = i16::try_from(columns.len()).map_err(|_| {
-            PostgresError::Data(format!(
-                "COPY FROM Arrow column count {} exceeds i16::MAX",
-                columns.len()
-            ))
-        })?;
-        Ok(BoundBatchEncoder {
-            columns,
-            col_count_i16,
-            num_rows: batch.num_rows(),
-        })
+        BoundBatchEncoder::new(columns, batch.num_rows())
     }
 
     /// Encode a single [`RecordBatch`] into PostgreSQL binary `COPY` frames via `encoder`, leaving
@@ -541,7 +485,8 @@ impl PostgresArrowImportPlan {
             )));
         }
         let bound = self.bind_batch(batch, catalog)?;
-        if bound.num_rows == 0 {
+        let num_rows = bound.num_rows();
+        if num_rows == 0 {
             return Ok(());
         }
         if encoder.is_finished() {
@@ -549,10 +494,10 @@ impl PostgresArrowImportPlan {
                 "cannot encode row after PGCOPY binary trailer was written".to_string(),
             ));
         }
-        if bound.columns.len() != encoder.expected_columns() {
+        if bound.num_columns() != encoder.expected_columns() {
             return Err(PostgresError::Data(format!(
                 "COPY column_oids length {} does not match expected column count {}",
-                bound.columns.len(),
+                bound.num_columns(),
                 encoder.expected_columns()
             )));
         }
@@ -565,14 +510,11 @@ impl PostgresArrowImportPlan {
         field_ctx.max_field_bytes = field_ctx.max_field_bytes.min(max_field_bytes);
 
         encoder.write_header(out);
-        let reserve_hint = mem_bytes.saturating_add(
-            bound
-                .num_rows
-                .saturating_mul(2 + bound.columns.len().saturating_mul(4)),
-        );
+        let reserve_hint = mem_bytes
+            .saturating_add(num_rows.saturating_mul(2 + bound.num_columns().saturating_mul(4)));
         out.reserve(reserve_hint.min(MAX_ARROW_COPY_BATCH_BYTES * 2));
 
-        for row_idx in 0..bound.num_rows {
+        for row_idx in 0..num_rows {
             if let Err(err) = bound.encode_row_into(
                 row_idx,
                 max_field_bytes,

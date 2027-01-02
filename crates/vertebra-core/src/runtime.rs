@@ -148,6 +148,7 @@ mod tests {
             "storage",
             "sybase",
             "valkey",
+            "wire",
         ];
         for label in labels {
             let formatted = format_runtime_thread_name(Some(label));

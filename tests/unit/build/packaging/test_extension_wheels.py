@@ -89,6 +89,7 @@ def test_pyproject_sqlalchemy_dialect_entry_points_resolve(engine: str, suffix: 
         ("storage", "vertebra.storage._native", "vertebra/storage/_native.pyi"),
         ("sybase", "vertebra.db.adapters.sybase._native", "vertebra/db/adapters/sybase/_native.pyi"),
         ("valkey", "vertebra.db.adapters.valkey._native", "vertebra/db/adapters/valkey/_native.pyi"),
+        ("wire", "vertebra.extensions.wire._native", "vertebra/extensions/wire/_native.pyi"),
     ],
 )
 def test_optional_extension_pyproject_isolation_and_bundler_extra(
@@ -106,7 +107,7 @@ def test_optional_extension_pyproject_isolation_and_bundler_extra(
     assert project["name"] == f"vertebra-{pkg_slug}"
     assert project["description"]
     assert project["license"] == "MIT"
-    assert project["authors"] == [{"name": "Vertebra Contributors"}]
+    assert project["authors"] == [{"name": "Cody Fincher"}]
     assert "Programming Language :: Python :: Free Threading :: 3 - Stable" in project["classifiers"]
     assert not any(c.startswith("License ::") for c in project["classifiers"])
     maturin_cfg = ext_toml["tool"]["maturin"]

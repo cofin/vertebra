@@ -7,7 +7,7 @@ use vertebra_postgres::codecs::numeric::{
     decode_numeric_binary, decode_numeric_text, encode_decimal128_binary, encode_decimal256_binary,
     encode_numeric_binary, encode_numeric_text, numeric_from_decimal_parts,
 };
-use vertebra_postgres::errors::PostgresError;
+use vertebra_postgres::errors::{PgCodecError, PostgresError};
 use vertebra_postgres::result::PgNumeric;
 
 #[test]
@@ -79,9 +79,11 @@ fn numeric_50_digit_precision_specials_and_malformed_wire_rejection() {
         assert_eq!(decode_numeric_binary(&raw).unwrap(), expected);
     }
 
+    let snan_err = PgNumeric::from_decimal_parts(false, &[1], 0, true).unwrap_err();
+    assert!(matches!(snan_err, PgCodecError::Data(_)));
     assert!(matches!(
-        PgNumeric::from_decimal_parts(false, &[1], 0, true),
-        Err(PostgresError::Data(_))
+        PostgresError::from(snan_err),
+        PostgresError::Data(_)
     ));
     assert!(matches!(
         decode_numeric_text("sNaN"),

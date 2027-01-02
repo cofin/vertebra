@@ -24,6 +24,7 @@ use crate::session::{
     CommandBudget, ExchangeState, PostgresConnection, SessionAccess, SessionHandle,
 };
 use crate::transaction::TransactionOwner;
+use crate::types::TypeCatalogDiscoverExt;
 
 fn is_ddl_or_cache_clear_tag(tag: &str) -> bool {
     tag.starts_with("ALTER ")

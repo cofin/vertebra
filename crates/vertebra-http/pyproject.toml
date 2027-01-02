@@ -89,6 +89,7 @@ sqlite = ["vertebra-sqlite==0.14.0"]
 storage = ["vertebra-storage==0.14.0"]
 sybase = ["vertebra-sybase==0.14.0"]
 valkey = ["vertebra-valkey==0.14.0"]
+wire = ["vertebra-wire==0.14.0"]
 
 [project.entry-points."vacpack.plugins"]
 vertebra = "vertebra.build.packaging:PackagingPlugin"
@@ -163,6 +164,7 @@ exclude = [
     "**/python/vertebra/bin/**",
     "**/python/vertebra/extensions/__init__.py",
     "**/python/vertebra/extensions/storage_common.py",
+    "**/python/vertebra/extensions/wire/**",
     "**/python/vertebra/extensions/alchemy/__init__.py",
     "**/python/vertebra/extensions/alchemy/broker.py",
     "**/python/vertebra/extensions/alchemy/cache.py",

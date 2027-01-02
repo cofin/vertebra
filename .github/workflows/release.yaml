@@ -349,6 +349,24 @@ jobs:
             p4_path: crates/vertebra-storage
             p4_module: vertebra.storage._native
             p4_exports: SyncObjectStore AsyncObjectStore
+          - name: wire-platform
+            check_windows_postgres: false
+            p1_name: wire
+            p1_path: crates/vertebra-wire
+            p1_module: vertebra.extensions.wire._native
+            p1_exports: PgWireServerHandle DeltaSharingServerHandle
+            p2_name: ""
+            p2_path: ""
+            p2_module: ""
+            p2_exports: ""
+            p3_name: ""
+            p3_path: ""
+            p3_module: ""
+            p3_exports: ""
+            p4_name: ""
+            p4_path: ""
+            p4_module: ""
+            p4_exports: ""
         exclude:
           - platform:
               os: ubuntu-latest
@@ -397,7 +415,7 @@ jobs:
       CIBW_BEFORE_ALL_LINUX: "if [ -e /etc/alpine-release ]; then apk add --no-cache cmake perl linux-headers; fi && ([ -x /root/.cargo/bin/cargo ] || curl https://sh.rustup.rs -sSf | sh -s -- -y --profile minimal --default-toolchain stable)"
       CIBW_ENVIRONMENT_LINUX: ${{ matrix.platform.libc == 'musllinux' && 'PATH="/tmp/cibw-bin:$HOME/.cargo/bin:$PATH" CARGO_TARGET_DIR="/tmp/cibw-target" CARGO_REGISTRIES_CRATES_IO_PROTOCOL="sparse" CARGO_INCREMENTAL="0" RUSTFLAGS="-C target-feature=-crt-static"' || 'PATH="/tmp/cibw-bin:$HOME/.cargo/bin:$PATH" CARGO_TARGET_DIR="/tmp/cibw-target" CARGO_REGISTRIES_CRATES_IO_PROTOCOL="sparse" CARGO_INCREMENTAL="0"' }}
       CIBW_ENVIRONMENT_PASS_LINUX: "RUSTC_WRAPPER AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY SCCACHE_BUCKET SCCACHE_ENDPOINT SCCACHE_REGION SCCACHE_S3_KEY_PREFIX SCCACHE_GCS_BUCKET SCCACHE_GCS_KEY_PREFIX SCCACHE_GCS_RW_MODE"
-      CIBW_REPAIR_WHEEL_COMMAND_WINDOWS: "delvewheel repair --namespace-pkg \"vertebra;vertebra.build;vertebra.storage;vertebra.db;vertebra.db.adapters;vertebra.db.adapters.bigquery;vertebra.db.adapters.databricks;vertebra.db.adapters.db2;vertebra.db.adapters.duckdb;vertebra.db.adapters.mongodb;vertebra.db.adapters.mssql;vertebra.db.adapters.mysql;vertebra.db.adapters.oracle;vertebra.db.adapters.postgres;vertebra.db.adapters.redis;vertebra.db.adapters.spanner;vertebra.db.adapters.sqlite;vertebra.db.adapters.sybase;vertebra.db.adapters.valkey\" -w {dest_dir} -v {wheel}"
+      CIBW_REPAIR_WHEEL_COMMAND_WINDOWS: "delvewheel repair --namespace-pkg \"vertebra;vertebra.build;vertebra.storage;vertebra.extensions;vertebra.extensions.wire;vertebra.db;vertebra.db.adapters;vertebra.db.adapters.bigquery;vertebra.db.adapters.databricks;vertebra.db.adapters.db2;vertebra.db.adapters.duckdb;vertebra.db.adapters.mongodb;vertebra.db.adapters.mssql;vertebra.db.adapters.mysql;vertebra.db.adapters.oracle;vertebra.db.adapters.postgres;vertebra.db.adapters.redis;vertebra.db.adapters.spanner;vertebra.db.adapters.sqlite;vertebra.db.adapters.sybase;vertebra.db.adapters.valkey\" -w {dest_dir} -v {wheel}"
       CIBW_TEST_ENVIRONMENT: "PIP_NO_DEPS=1"
 
     steps:
@@ -544,7 +562,7 @@ jobs:
         run: |
           uv build --sdist --out-dir dist
           uv build "crates/vertebra-http" --sdist --out-dir dist
-          for package in bigquery bundler databricks db2 duckdb mongodb mssql mysql oracle postgres redis spanner sqlite storage sybase valkey; do
+          for package in bigquery bundler databricks db2 duckdb mongodb mssql mysql oracle postgres redis spanner sqlite storage sybase valkey wire; do
             uv build "crates/vertebra-$package" --sdist --out-dir dist
           done
       - uses: actions/upload-artifact@v7
@@ -647,7 +665,7 @@ jobs:
           if missing_req:
               sys.exit(f"Missing required wheels: {missing_req}")
           version = next(w.name.split("-")[1] for w in wheels if w.name.startswith("vertebra_core-"))
-          expected_count = 14 if os.environ["MATRIX_OS"] == "windows-11-arm" else 18
+          expected_count = 15 if os.environ["MATRIX_OS"] == "windows-11-arm" else 19
           if len(names) != expected_count:
               sys.exit(
                   f"Expected {expected_count} wheel packages on {os.environ['MATRIX_OS']}, found {len(names)}: {names}"
@@ -764,11 +782,20 @@ jobs:
                   "SyncValkeyListener",
                   "AsyncValkeyListener",
               ),
+              "wire": ("PgWireServerHandle", "DeltaSharingServerHandle"),
           }.items():
               mod_path = (
                   "vertebra.build._native"
                   if name == "bundler"
-                  else ("vertebra.storage._native" if name == "storage" else f"vertebra.db.adapters.{name}._native")
+                  else (
+                      "vertebra.storage._native"
+                      if name == "storage"
+                      else (
+                          "vertebra.extensions.wire._native"
+                          if name == "wire"
+                          else f"vertebra.db.adapters.{name}._native"
+                      )
+                  )
               )
               module = importlib.import_module(mod_path)
               assert pathlib.Path(module.__file__).is_relative_to(sys.prefix)
@@ -809,6 +836,8 @@ jobs:
           assert not hasattr(_vertebra, "SyncPostgresClient")
           assert not hasattr(_vertebra, "SyncSpannerClient")
           assert not hasattr(_vertebra, "SyncSybaseClient")
+          assert not hasattr(_vertebra, "PgWireServerHandle")
+          assert not hasattr(_vertebra, "DeltaSharingServerHandle")
           assert pathlib.Path(vertebra.__file__).is_relative_to(sys.prefix)
           PY
 
@@ -892,6 +921,7 @@ jobs:
               "storage",
               "sybase",
               "valkey",
+              "wire",
           }
           wheel_pkgs: set[str] = set()
           sdist_pkgs: set[str] = set()
@@ -1082,6 +1112,7 @@ jobs:
           - storage
           - sybase
           - valkey
+          - wire
     environment:
       name: pypi-${{ matrix.package }}
       url: https://pypi.org/p/vertebra-${{ matrix.package }}

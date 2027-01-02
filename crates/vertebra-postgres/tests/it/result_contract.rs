@@ -2,7 +2,7 @@
 
 extern crate _postgres as vertebra_postgres;
 
-use vertebra_postgres::errors::PostgresError;
+use vertebra_postgres::errors::{PgCodecError, PostgresError};
 use vertebra_postgres::result::{
     Column, Format, PG_DATE_NEG_INF, PG_DATE_POS_INF, PG_INTERVAL_NEG_INF, PG_INTERVAL_POS_INF,
     PG_TIME_MAX_MICROS, PG_TS_NEG_INF, PG_TS_POS_INF, PgNumeric, PgValue, QueryResult,
@@ -77,9 +77,11 @@ fn query_result_rejects_row_width_mismatch_and_invalid_column_oid_or_format() {
         Column::try_new("bad", 0, Format::Text, -1, 0, 0),
         Err(PostgresError::Protocol(_))
     ));
+    let fmt_err = Format::from_code(2).unwrap_err();
+    assert!(matches!(fmt_err, PgCodecError::Protocol(_)));
     assert!(matches!(
-        Format::from_code(2),
-        Err(PostgresError::Protocol(_))
+        PostgresError::from(fmt_err),
+        PostgresError::Protocol(_)
     ));
     assert_eq!(Format::from_code(0).unwrap().code(), 0);
     assert_eq!(Format::from_code(1).unwrap().code(), 1);

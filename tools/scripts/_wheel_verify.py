@@ -86,6 +86,7 @@ _CORE_REQUIRED_EXTENSION_FILES: tuple[str, ...] = (
     "vertebra/extensions/sqlspec/__init__.py",
     "vertebra/extensions/alchemy/__init__.py",
     "vertebra/extensions/broker/__init__.py",
+    "vertebra/extensions/wire/__init__.py",
 )
 _CORE_ALLOWED_ENTRY_POINT_GROUPS: frozenset[str] = frozenset({"sqlalchemy.dialects"})
 _CORE_FORBIDDEN_ENTRY_POINT_GROUPS: frozenset[str] = frozenset(

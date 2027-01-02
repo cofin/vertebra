@@ -131,7 +131,10 @@ paths = [
 [areas.http-ingress]
 prefix = "HTTP"
 title = "HTTP ingress and protocols"
-paths = ["crates/vertebra-http/**"]
+paths = [
+  "crates/vertebra-http/**",
+  "crates/vertebra-wire/**"
+]
 knowledge = [
   ".agents/bundles/knowledge/architecture/http/ingress-and-routing.md",
   ".agents/bundles/knowledge/architecture/http/batching-dispatch-and-backpressure.md",
@@ -198,10 +201,13 @@ paths = [
   "crates/vertebra-valkey/**",
   "crates/vertebra-bundler/src/lib.rs",
   "crates/vertebra-storage/src/lib.rs",
+  "crates/vertebra-wire/src/lib.rs",
+  "crates/vertebra-wire/src/py.rs",
   "python/vertebra/_vertebra.pyi",
   "python/vertebra/_testing.py*",
   "python/vertebra/build/_native.pyi",
   "python/vertebra/storage/_native.pyi",
+  "python/vertebra/extensions/wire/_native.pyi",
   "python/vertebra/db/adapters/mysql/_native.pyi",
   "python/vertebra/db/adapters/bigquery/_native.pyi",
   "python/vertebra/db/adapters/databricks/_native.pyi",

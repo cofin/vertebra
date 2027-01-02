@@ -3,6 +3,7 @@ use crate::errors::PostgresError;
 use crate::extended::Parameter;
 use crate::result::{Column, Format, PgValue};
 use crate::session::{PostgresConnection, validate_single_copy_sql};
+use crate::types::TypeCatalogDiscoverExt;
 
 const QUALIFIED_COPY_COLUMNS_SQL: &str = "SELECT n.nspname, c.oid, a.attname, a.atttypid, a.atttypmod, a.attnum \
 FROM pg_catalog.pg_class c \
