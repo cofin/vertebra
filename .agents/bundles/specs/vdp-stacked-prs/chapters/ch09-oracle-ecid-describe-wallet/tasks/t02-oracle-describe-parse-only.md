@@ -5,7 +5,7 @@ chapter_id: ch09-oracle-ecid-describe-wallet
 title: "Add DDL-safe parse-only Describe WorkerCommand and describe() APIs"
 description: "Implement parse-only WorkerCommand::Describe using oracledb ensure_fully_parsed and out_metadata with strict local DDL/DML/PLSQL guards, char_length metadata on OracleColumn, and Rust plus Python sync/async describe() methods."
 status: stable
-state: pending
+state: completed
 priority: P2
 verification_strategy: behavior_tdd
 worksheet_format: full
@@ -43,7 +43,7 @@ plan_revision: 2
 plan_commit: "9e85026a8"
 claimed_by: null
 claimed_at: null
-commit: null
+commit: "9ffab3f05"
 sources:
   - id: oracle-types
     resource: repo:crates/vertebra-oracle/src/types.rs::OracleColumn
@@ -145,11 +145,11 @@ cargo test -p vertebra-oracle --lib && cargo check -p vertebra-oracle --no-defau
 
 ## Acceptance Criteria
 
-- [ ] `OracleColumn` exposes `char_length: Option<usize>` in Rust and Python stubs (`_native.pyi`) without breaking existing `OracleColumn(...)` construction.
-- [ ] `WorkerCommand::Describe` rejects DDL, DML, and PL/SQL locally before any `oracledb` wire round-trip or `ensure_fully_parsed()` call.
-- [ ] `WorkerCommand::Describe` parses queries via `stmt.ensure_fully_parsed()` + `stmt.out_metadata()` without fetching rows and does not set `may_have_open_txn`.
-- [ ] `describe()` works in pure Rust (`--no-default-features`), PyO3 (`SyncOracleClient`, `AsyncOracleClient`), and Python drivers (`SyncOracleDriver`, `AsyncOracleDriver`).
-- [ ] Rust unit, Python unit, typecheck, and live Oracle conformance test blueprints are implemented and scoped checks pass.
+- [x] `OracleColumn` exposes `char_length: Option<usize>` in Rust and Python stubs (`_native.pyi`) without breaking existing `OracleColumn(...)` construction.
+- [x] `WorkerCommand::Describe` rejects DDL, DML, and PL/SQL locally before any `oracledb` wire round-trip or `ensure_fully_parsed()` call.
+- [x] `WorkerCommand::Describe` parses queries via `stmt.ensure_fully_parsed()` + `stmt.out_metadata()` without fetching rows and does not set `may_have_open_txn`.
+- [x] `describe()` works in pure Rust (`--no-default-features`), PyO3 (`SyncOracleClient`, `AsyncOracleClient`), and Python drivers (`SyncOracleDriver`, `AsyncOracleDriver`).
+- [x] Rust unit, Python unit, typecheck, and live Oracle conformance test blueprints are implemented and scoped checks pass.
 
 ## Notes & Discoveries
 

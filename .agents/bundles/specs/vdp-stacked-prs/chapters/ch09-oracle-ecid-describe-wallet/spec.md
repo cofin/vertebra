@@ -6,7 +6,7 @@ chapter_id: ch09-oracle-ecid-describe-wallet
 title: "Oracle ECID Forwarding, Parse-Only Describe, Proxy User, Timezone & Wallet TLS"
 description: "Forward Oracle ECID end-to-end with pool reset, add DDL-safe parse-only Describe, wire proxy_user, configurable session_timezone, in-memory wallet material, strict TLS probing, and LONG/CLOB dictionary view tests."
 status: stable
-state: planned
+state: completed
 planning_quality: standard
 planning_degraded_reason: null
 planning_status: complete
@@ -15,13 +15,16 @@ depends_on_chapters:
 replan_trigger: null
 plan_revision: 2
 plan_commit: "9e85026a8"
-current_task: "ch09:t01"
-last_verified_checkpoint: null
-last_reviewed_commit: null
+current_task: null
+last_verified_checkpoint: "9ffab3f05"
+last_reviewed_commit: 9ffab3f05
 generated:
   by: "flow/0.30.1"
   at: "2027-01-01T22:30:00Z"
 verified:
+  - by: "agent:code-reviewer"
+    at: "2027-01-02T03:42:00Z"
+    commit: "9ffab3f05"
   - by: "agent:spec-reviewer"
     at: "2027-01-01T23:21:01Z"
     commit: "9e85026a8"
@@ -154,7 +157,7 @@ Before coding each hook (`Connection::set_ecid`, native in-memory PEM/wallet API
 
 ## 3. Documentation & OKF Knowledge Plan
 
-Status: [0/2 files documented]
+Status: [2/2 files documented]
 
 | Target File | Kind | Task | Summary of Update |
 | --- | --- | --- | --- |
@@ -171,9 +174,9 @@ Status: [0/2 files documented]
 
 ## 5. Implementation Plan
 
-- [ ] `ch09:t01` — Forward Oracle `ecid` onto `oracledb::Connection` and clear on pool return ([`tasks/t01-oracle-ecid-wire-propagation.md`](tasks/t01-oracle-ecid-wire-propagation.md))
-- [ ] `ch09:t02` — Add DDL-safe parse-only `Describe` `WorkerCommand` and `describe()` APIs ([`tasks/t02-oracle-describe-parse-only.md`](tasks/t02-oracle-describe-parse-only.md))
-- [ ] `ch09:t03` — Wire `proxy_user`, `session_timezone`, in-memory wallet, strict TLS check, `LONG`/`CLOB` tests, and OKF sync ([`tasks/t03-oracle-proxy-tz-wallet-tls-lobs.md`](tasks/t03-oracle-proxy-tz-wallet-tls-lobs.md))
+- [x] [9ffab3f] `ch09:t01` — Forward Oracle `ecid` onto `oracledb::Connection` and clear on pool return ([`tasks/t01-oracle-ecid-wire-propagation.md`](tasks/t01-oracle-ecid-wire-propagation.md))
+- [x] [9ffab3f] `ch09:t02` — Add DDL-safe parse-only `Describe` `WorkerCommand` and `describe()` APIs ([`tasks/t02-oracle-describe-parse-only.md`](tasks/t02-oracle-describe-parse-only.md))
+- [x] [9ffab3f] `ch09:t03` — Wire `proxy_user`, `session_timezone`, in-memory wallet, strict TLS check, `LONG`/`CLOB` tests, and OKF sync ([`tasks/t03-oracle-proxy-tz-wallet-tls-lobs.md`](tasks/t03-oracle-proxy-tz-wallet-tls-lobs.md))
 
 ### Fast Chapter Check (`< 60s`)
 
@@ -185,9 +188,9 @@ Reserve live Oracle container verification (`make db-conformance ENGINE=oracle`)
 
 ## 6. Current State & Remaining Plan Snapshot
 
-- **State**: `planned` (`status: stable`, `plan_revision: 2`, `plan_commit: "9e85026a8"`).
-- **Progress**: `0/3` tasks completed (`ch09:t01` next after `ch01-optional-pyo3-and-upgrades` lands).
-- **Blockers**: Empirical inspection of upgraded `oracledb` APIs (`set_ecid`, native in-memory wallet, custom `rustls::ClientConfig`) occurs at execution time under the Upstream Honesty Policy.
+- **State**: `completed` (`status: stable`, `plan_revision: 2`, `plan_commit: "9e85026a8"`, `last_verified_checkpoint: "9ffab3f05"`, `last_reviewed_commit: "9ffab3f05"`).
+- **Progress**: `3/3` tasks completed (`9ffab3f05`); independently audited (2/2 `APPROVE`), `vertebra-oracle` wheel rebuilt + `stubtest` passing, 100/100 Rust unit tests and 360/360 Python unit tests passing.
+- **Upstream Blocker Review Notes**: Confirmed against `oracledb = "=26.0.0-beta.7"` (no `Connection::set_ecid`, no in-memory PEM setter, no custom `rustls::ClientConfig`); all three documented in `database-driver-limitations.md`.
 
 [^root-spec]: `.agents/bundles/specs/vdp-stacked-prs/spec.md` — Master stacked-PR roadmap and Upstream Blocker Policy.
 [^oracle-config]: `crates/vertebra-oracle/src/config.rs::OracleClientConfig` — Validated Oracle client options and TLS profile enforcement.

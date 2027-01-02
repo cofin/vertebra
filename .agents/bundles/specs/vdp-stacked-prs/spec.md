@@ -34,13 +34,16 @@ depends_on_chapters: []
 replan_trigger: null
 plan_revision: 2
 plan_commit: "9e85026a8"
-last_verified_checkpoint: "48de80298"
-last_reviewed_chapter: ch04-ipc-cross-uid-slab-dbrpc
-last_reviewed_commit: "48de80298"
+last_verified_checkpoint: "9ffab3f05"
+last_reviewed_chapter: ch09-oracle-ecid-describe-wallet
+last_reviewed_commit: "9ffab3f05"
 generated:
   by: "flow/0.30.1"
   at: "2027-01-01T22:28:00Z"
 verified:
+  - by: "agent:code-reviewer"
+    at: "2027-01-02T03:42:00Z"
+    commit: "9ffab3f05"
   - by: "agent:code-reviewer"
     at: "2027-01-02T03:32:00Z"
     commit: "48de80298"
@@ -390,7 +393,7 @@ Status: `[13/39 files documented]` (each owning chapter updates its correspondin
 - [ ] `ch06-storage-enterprise-signing` — Add S3 STS tokens, Azure User Delegation SAS, and dynamic OCI PAR creation (`chapters/ch06-storage-enterprise-signing/spec.md`)
 - [ ] `ch07-wire-pgwire-and-delta-sharing` — Lift PG codecs to `vertebra-db` and add `vertebra-wire` (`pgwire` + `delta-sharing`) (`chapters/ch07-wire-pgwire-and-delta-sharing/spec.md`)
 - [ ] `ch08-wire-arrow-flight-sql` — Add Arrow Flight and Flight SQL server module to `vertebra-wire` over HTTP/2 (`chapters/ch08-wire-arrow-flight-sql/spec.md`)
-- [ ] `ch09-oracle-ecid-describe-wallet` — Forward Oracle ECID and add `Describe`, wallets/TLS, `proxy_user`, and `session_timezone` (`chapters/ch09-oracle-ecid-describe-wallet/spec.md`)
+- [x] [9ffab3f] `ch09-oracle-ecid-describe-wallet` — Forward Oracle ECID and add `Describe`, wallets/TLS, `proxy_user`, and `session_timezone` (`chapters/ch09-oracle-ecid-describe-wallet/spec.md`)
 - [ ] `ch10-bigquery-streaming-jobs-cancel` — Add BigQuery streaming Storage Read, LZ4/ZSTD IPC, `DestinationTableRef`, cancel, and TLS (`chapters/ch10-bigquery-streaming-jobs-cancel/spec.md`)
 - [x] [dd33aae] `ch11-mssql-typed-arrow-export` — Export MSSQL `Decimal128`, `Time64(Nanosecond)`, and `FixedSizeBinary(16)` Arrow columns (`chapters/ch11-mssql-typed-arrow-export/spec.md`)
 - [ ] `ch12-snowflake-driver-and-wheel` — Add pure-Rust `vertebra-snowflake` driver crate, Python wheel, and adapters (`chapters/ch12-snowflake-driver-and-wheel/spec.md`)
@@ -411,9 +414,9 @@ Reserve slow release gates (full workspace tests, wheel isolation verification, 
 
 ## 6. Current State & Remaining Plan Snapshot
 
-- **State**: `active` (`status: stable`, `plan_revision: 2`, `plan_commit: "9e85026a8"`, `last_verified_checkpoint: "48de80298"`, `last_reviewed_chapter: ch04-ipc-cross-uid-slab-dbrpc`, `last_reviewed_commit: "48de80298"`).
-- **Progress**: `5/16` chapters completed (`ch01-optional-pyo3-and-upgrades` `#718` at `b28f0f11b`, `ch02-arrow-stream-and-c-abi` `#733`/`#736` at `4ad1d2188`, `ch05-http-lame-duck-h2-otlp` `#726` at `f5b9ec4d9`, `ch11-mssql-typed-arrow-export` `#735` at `dd33aaeda`, `ch04-ipc-cross-uid-slab-dbrpc` `#725` at `48de80298`).
-- **Active Chapter**: `ch09-oracle-ecid-describe-wallet` (next stacked chapter in integration queue; `ch03` unblocked for parallel worktree implementation).
+- **State**: `active` (`status: stable`, `plan_revision: 2`, `plan_commit: "9e85026a8"`, `last_verified_checkpoint: "9ffab3f05"`, `last_reviewed_chapter: ch09-oracle-ecid-describe-wallet`, `last_reviewed_commit: "9ffab3f05"`).
+- **Progress**: `6/16` chapters completed (`ch01-optional-pyo3-and-upgrades` `#718` at `b28f0f11b`, `ch02-arrow-stream-and-c-abi` `#733`/`#736` at `4ad1d2188`, `ch05-http-lame-duck-h2-otlp` `#726` at `f5b9ec4d9`, `ch11-mssql-typed-arrow-export` `#735` at `dd33aaeda`, `ch04-ipc-cross-uid-slab-dbrpc` `#725` at `48de80298`, `ch09-oracle-ecid-describe-wallet` `#719`/`#732` at `9ffab3f05`).
+- **Active Chapter**: `ch10-bigquery-streaming-jobs-cancel` (next stacked chapter in integration queue).
 
 [^root-pyproject]: `pyproject.toml` — Root `vertebra-core` manifest, extras, and tool configuration.
 [^server-pyproject]: `crates/vertebra-http/pyproject.toml` — `vertebra-server` package manifest and wheel include/exclude boundaries.

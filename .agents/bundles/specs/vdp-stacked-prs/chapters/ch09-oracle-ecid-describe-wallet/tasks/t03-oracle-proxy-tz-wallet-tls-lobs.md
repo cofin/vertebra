@@ -5,7 +5,7 @@ chapter_id: ch09-oracle-ecid-describe-wallet
 title: "Wire proxy_user, session_timezone, wallet material, strict TLS, LONG/CLOB tests & OKF"
 description: "Add Oracle proxy_user and validated session_timezone options, wire in-memory zip/PEM wallet material safely, probe upgraded oracledb for strict TLS support, add LONG/CLOB dictionary view conformance tests, and synchronize OKF chapters."
 status: stable
-state: pending
+state: completed
 priority: P2
 verification_strategy: behavior_tdd
 worksheet_format: full
@@ -55,7 +55,7 @@ plan_revision: 2
 plan_commit: "9e85026a8"
 claimed_by: null
 claimed_at: null
-commit: null
+commit: "9ffab3f05"
 sources:
   - id: oracle-config
     resource: repo:crates/vertebra-oracle/src/config.rs::OracleClientConfig
@@ -179,12 +179,17 @@ cargo fmt --all -- --check && cargo check -p vertebra-oracle --no-default-featur
 
 ## Acceptance Criteria
 
-- [ ] `proxy_user` is validated, included in `pool_key()`, and forwarded to `oracledb::Config::set_proxy_user`.
-- [ ] `session_timezone` supports `None` (default `'+00:00'`), `"inherit"`, and strictly validated offsets/IANA zones, rejecting malformed or injectable inputs before I/O.
-- [ ] In-memory `.zip` bytes, `.zip` file paths, and `pem_cert_data` wire into `oracledb` natively (if supported) or via zeroized `0o700`/`0o600` `EphemeralWalletDir` with verified cleanup on `Drop`, and `discover_seps_wallet` in `seps.rs` extracts `cwallet.sso` from `b"PK"` `cfg.cwallet_sso_data` so `auth_mode="external"` works with in-memory `.zip` wallets.
-- [ ] `tls_profile="strict"` is either wired via custom `rustls::ClientConfig` (if upgraded `oracledb` supports it) or kept fail-closed with an Upstream Blocker Review Note.
-- [ ] `LONG` and `CLOB` dictionary view conformance tests (`ALL_VIEWS`, `USER_VIEWS`, `V$SQL_PLAN`) are added to `tests/integration/db/test_oracle_native.py`.
-- [ ] `database-drivers-and-dialers.md` and `database-driver-limitations.md` are updated in present tense and pass `flow okf validate --strict --json`.
+- [x] `proxy_user` is validated, included in `pool_key()`, and forwarded to `oracledb::Config::set_proxy_user`.
+- [x] `session_timezone` supports `None` (default `'+00:00'`), `"inherit"`, and strictly validated offsets/IANA zones, rejecting malformed or injectable inputs before I/O.
+- [x] In-memory `.zip` bytes, `.zip` file paths, and `pem_cert_data` wire into `oracledb` natively (if supported) or via zeroized `0o700`/`0o600` `EphemeralWalletDir` with verified cleanup on `Drop`, and `discover_seps_wallet` in `seps.rs` extracts `cwallet.sso` from `b"PK"` `cfg.cwallet_sso_data` so `auth_mode="external"` works with in-memory `.zip` wallets.
+- [x] `tls_profile="strict"` is either wired via custom `rustls::ClientConfig` (if upgraded `oracledb` supports it) or kept fail-closed with an Upstream Blocker Review Note.
+- [x] `LONG` and `CLOB` dictionary view conformance tests (`ALL_VIEWS`, `USER_VIEWS`, `V$SQL_PLAN`) are added to `tests/integration/db/test_oracle_native.py`.
+- [x] `database-drivers-and-dialers.md` and `database-driver-limitations.md` are updated in present tense and pass `flow okf validate --strict --json`.
+
+## Upstream Blocker Review Notes
+
+- `oracledb = "=26.0.0-beta.7"` does not expose a native in-memory PEM/wallet setter on `oracledb::Config`; `EphemeralWalletDir` materializes only `ewallet.pem` into a Unix `0o700` directory with `0o600` `create_new` file permissions and zeroizes before unlinking on `Drop` (including error paths).
+- `oracledb = "=26.0.0-beta.7"` does not expose a custom `rustls::ClientConfig` hook on `oracledb::Config`; `tls_profile="strict"` remains fail-closed in both Rust (`OracleError::Config`) and Python (`ImproperConfigurationError`). Both blockers are documented in `.agents/bundles/knowledge/domains/data/database-driver-limitations.md`.
 
 ## Notes & Discoveries
 

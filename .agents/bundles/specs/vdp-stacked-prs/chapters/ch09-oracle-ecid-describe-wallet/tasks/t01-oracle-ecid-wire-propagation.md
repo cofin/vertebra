@@ -5,7 +5,7 @@ chapter_id: ch09-oracle-ecid-describe-wallet
 title: "Forward Oracle ECID onto oracledb::Connection and reset on pool return"
 description: "Propagate attrs.ecid and cfg.ecid through dial_oracledb_inner and WorkerSession::ensure_connected_and_flush_attrs, including clearing on pool return, with unit and Oracle SYS_CONTEXT('USERENV', 'ECID') conformance tests."
 status: stable
-state: pending
+state: completed
 priority: P0
 verification_strategy: behavior_tdd
 worksheet_format: compact
@@ -33,7 +33,7 @@ plan_revision: 2
 plan_commit: "9e85026a8"
 claimed_by: null
 claimed_at: null
-commit: null
+commit: "9ffab3f05"
 sources:
   - id: oracle-session
     resource: repo:crates/vertebra-oracle/src/client/worker/session.rs::WorkerSession
@@ -103,11 +103,15 @@ cargo test -p vertebra-oracle --lib && cargo check -p vertebra-oracle --no-defau
 
 ## Acceptance Criteria
 
-- [ ] Upgraded `oracledb` API inspected; if `set_ecid` (or equivalent wire setter) exists, `dial_oracledb_inner` and `WorkerSession::ensure_connected_and_flush_attrs` forward `ecid` including `""` clearing on pool return.
-- [ ] If upgraded `oracledb` still omits `set_ecid`, ECID remains documented as local-only diagnostic staging (clearing local staging on pool reset via `reset_untagged_session_attrs` / `reset_for_new_purity`) with an explicit Upstream Blocker Review Note (exact crate version and missing API) recorded in `.agents/bundles/knowledge/domains/data/database-driver-limitations.md` rather than silently claiming wire propagation.
-- [ ] Rust unit tests cover `ecid` dirty tracking, untagged pool reset, and `purity="NEW"` reset.
-- [ ] Live Oracle conformance test in `tests/integration/db/test_oracle_native.py` asserts `SYS_CONTEXT('USERENV', 'ECID')` propagation and pool reset when `set_ecid` is supported.
-- [ ] `cargo check -p vertebra-oracle --no-default-features`, `cargo test -p vertebra-oracle --lib`, and scoped Oracle pytest checks pass.
+- [x] Upgraded `oracledb` API inspected; if `set_ecid` (or equivalent wire setter) exists, `dial_oracledb_inner` and `WorkerSession::ensure_connected_and_flush_attrs` forward `ecid` including `""` clearing on pool return.
+- [x] If upgraded `oracledb` still omits `set_ecid`, ECID remains documented as local-only diagnostic staging (clearing local staging on pool reset via `reset_untagged_session_attrs` / `reset_for_new_purity`) with an explicit Upstream Blocker Review Note (exact crate version and missing API) recorded in `.agents/bundles/knowledge/domains/data/database-driver-limitations.md` rather than silently claiming wire propagation.
+- [x] Rust unit tests cover `ecid` dirty tracking, untagged pool reset, and `purity="NEW"` reset.
+- [x] Live Oracle conformance test in `tests/integration/db/test_oracle_native.py` asserts `SYS_CONTEXT('USERENV', 'ECID')` propagation and pool reset when `set_ecid` is supported.
+- [x] `cargo check -p vertebra-oracle --no-default-features`, `cargo test -p vertebra-oracle --lib`, and scoped Oracle pytest checks pass.
+
+## Upstream Blocker Review Note
+
+- `oracledb = "=26.0.0-beta.7"` does not expose a `Connection::set_ecid` (or equivalent wire ECID) API. ECID remains explicitly documented as local-only diagnostic staging that clears local state on untagged pool return (`reset_untagged_session_attrs`) and `purity="NEW"` (`reset_for_new_purity`), recorded in `.agents/bundles/knowledge/domains/data/database-driver-limitations.md`.
 
 [^oracle-session]: `crates/vertebra-oracle/src/client/worker/session.rs::WorkerSession`
 [^oracle-dialer]: `crates/vertebra-oracle/src/dialer.rs::dial_oracledb_inner`
