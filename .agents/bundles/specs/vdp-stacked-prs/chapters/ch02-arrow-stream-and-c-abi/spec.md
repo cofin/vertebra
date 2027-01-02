@@ -6,7 +6,7 @@ chapter_id: ch02-arrow-stream-and-c-abi
 title: "Chapter 2: ArrowStreamSource, Arrow C ABI & OLAP Broker Parity (#733, #736)"
 description: "Define pure-Rust ArrowStreamSource and Arrow C Data Interface boundaries in vertebra-db, implement ArrowStreamSource across all 12 Arrow-capable Rust drivers, and add streaming BrokerEngineCapsule parity for BigQuery, Databricks, and DuckDB."
 status: stable
-state: active
+state: completed
 planning_quality: standard
 planning_degraded_reason: null
 planning_status: complete
@@ -17,11 +17,14 @@ plan_revision: 2
 plan_commit: "9e85026a8"
 current_task: null
 last_verified_checkpoint: "4ad1d2188"
-last_reviewed_commit: null
+last_reviewed_commit: 4ad1d2188
 generated:
   by: "flow/0.30.1"
   at: "2027-01-01T22:30:00Z"
 verified:
+  - by: "agent:code-reviewer"
+    at: "2027-01-02T02:27:00Z"
+    commit: "4ad1d2188"
   - by: "agent:spec-reviewer"
     at: "2027-01-01T23:21:01Z"
     commit: "9e85026a8"
@@ -177,10 +180,10 @@ Status: [2/2 files documented]
 
 ## 5. Implementation Plan
 
-- [x] [ae0108a88] `ch02:t01` — Define pure-Rust `ArrowStreamSource`, `ArrowStreamBlockingReader`, and `DIALECT_TAG_DATABRICKS`/`MONGODB` (`tasks/t01-arrow-stream-source-and-dialect-tags.md`)
-- [x] [05742f0d7] `ch02:t02` — Implement pure-Rust Arrow C Data Interface & raw IPC `Bytes` boundaries in `arrow_c_abi.rs` (`tasks/t02-pure-rust-arrow-c-abi-and-ipc.md`)
-- [x] [bf14b94e5] `ch02:t03` — Implement pure-Rust `ArrowStreamSource` across all 12 Arrow-capable Rust driver crates (`tasks/t03-driver-arrow-stream-source-impls.md`)
-- [x] [5ce076f30] `ch02:t04` — Add streaming broker capsules for BigQuery, Databricks, and DuckDB paging, wire Python discovery, and sync OKF docs (`tasks/t04-olap-broker-capsules-and-docs.md`)
+- [x] [ae0108a] `ch02:t01` — Define pure-Rust `ArrowStreamSource`, `ArrowStreamBlockingReader`, and `DIALECT_TAG_DATABRICKS`/`MONGODB` (`tasks/t01-arrow-stream-source-and-dialect-tags.md`)
+- [x] [05742f0] `ch02:t02` — Implement pure-Rust Arrow C Data Interface & raw IPC `Bytes` boundaries in `arrow_c_abi.rs` (`tasks/t02-pure-rust-arrow-c-abi-and-ipc.md`)
+- [x] [bf14b94] `ch02:t03` — Implement pure-Rust `ArrowStreamSource` across all 12 Arrow-capable Rust driver crates (`tasks/t03-driver-arrow-stream-source-impls.md`)
+- [x] [5ce076f] `ch02:t04` — Add streaming broker capsules for BigQuery, Databricks, and DuckDB paging, wire Python discovery, and sync OKF docs (`tasks/t04-olap-broker-capsules-and-docs.md`)
 
 ### Fast Chapter Gate (`< 60s`)
 
@@ -194,9 +197,9 @@ Reserve full workspace lint/stubtest, companion wheel isolation checks, and live
 
 ## 6. Current State & Remaining Plan Snapshot
 
-- **State**: `active` (`status: stable`, `plan_revision: 2`, `plan_commit: "9e85026a8"`, `last_verified_checkpoint: "4ad1d2188"`).
-- **Progress**: `4/4` tasks completed (`ch02:t01` `ae0108a88`, `ch02:t02` `05742f0d7`, `ch02:t03` `bf14b94e5`, `ch02:t04` `5ce076f30`; review fixes at `5fed69281` and `4ad1d2188`), pending final independent review sign-off.
-- **Next Action**: Complete independent code conformance and quality/debloat reviews across `e37cf7cef..HEAD` and stamp `last_reviewed_commit`.
+- **State**: `completed` (`status: stable`, `plan_revision: 2`, `plan_commit: "9e85026a8"`, `last_verified_checkpoint: "4ad1d2188"`, `last_reviewed_commit: "4ad1d2188"`).
+- **Progress**: `4/4` tasks completed (`ch02:t01` `ae0108a88`, `ch02:t02` `05742f0d7`, `ch02:t03` `bf14b94e5`, `ch02:t04` `5ce076f30`; review fixes at `5fed69281` and `4ad1d2188`) and unanimously approved by independent code conformance, quality/debloat, and runtime IPC/FFI reviewers.
+- **Next Action**: Stack `ch05-http-lame-duck-h2-otlp` atop `feat/ch02-arrow-stream-and-c-abi`.
 
 [^db-cargo]: `crates/vertebra-db/Cargo.toml` — `vertebra-db` Cargo features (`arrow-ffi`, `arrow-shm`, `broker`, `transport`).
 [^db-lib]: `crates/vertebra-db/src/lib.rs` — `vertebra-db` public exports and feature gates.

@@ -25,8 +25,8 @@ chapters:
   - ch14-cdc-durable-checkpoints
   - ch15-ords-clean-break-and-api
   - ch16-datafusion-federation
-current_chapter: ch02-arrow-stream-and-c-abi
-current_task: null
+current_chapter: ch03-streaming-arrow-wire-vre2
+current_task: "ch03:t01"
 parent_flow: null
 chapter_id: null
 planning_status: complete
@@ -35,12 +35,15 @@ replan_trigger: null
 plan_revision: 2
 plan_commit: "9e85026a8"
 last_verified_checkpoint: "4ad1d2188"
-last_reviewed_chapter: ch01-optional-pyo3-and-upgrades
-last_reviewed_commit: "b28f0f11b"
+last_reviewed_chapter: ch02-arrow-stream-and-c-abi
+last_reviewed_commit: "4ad1d2188"
 generated:
   by: "flow/0.30.1"
   at: "2027-01-01T22:28:00Z"
 verified:
+  - by: "agent:code-reviewer"
+    at: "2027-01-02T02:27:00Z"
+    commit: "4ad1d2188"
   - by: "agent:code-reviewer"
     at: "2027-01-02T00:43:00Z"
     commit: "b28f0f11b"
@@ -370,8 +373,8 @@ Status: `[3/39 files documented]` (each owning chapter updates its corresponding
 
 ## 5. Implementation Plan
 
-- [x] [b28f0f11b] `ch01-optional-pyo3-and-upgrades` — Upgrade dependencies and make `pyo3` optional across all driver and storage crates (`chapters/ch01-optional-pyo3-and-upgrades/spec.md`)
-- [~] `ch02-arrow-stream-and-c-abi` — Add `ArrowStreamSource`, Arrow C Data Interface, and OLAP broker capsule parity (`chapters/ch02-arrow-stream-and-c-abi/spec.md`)
+- [x] [b28f0f1] `ch01-optional-pyo3-and-upgrades` — Upgrade dependencies and make `pyo3` optional across all driver and storage crates (`chapters/ch01-optional-pyo3-and-upgrades/spec.md`)
+- [x] [4ad1d21] `ch02-arrow-stream-and-c-abi` — Add `ArrowStreamSource`, Arrow C Data Interface, and OLAP broker capsule parity (`chapters/ch02-arrow-stream-and-c-abi/spec.md`)
 - [ ] `ch03-streaming-arrow-wire-vre2` — Lift streaming `ArrowWireTranscoder`, zero-copy `ArrowCursor`, and >64 MiB `VRE2` streaming (`chapters/ch03-streaming-arrow-wire-vre2/spec.md`)
 - [ ] `ch04-ipc-cross-uid-slab-dbrpc` — Add cross-UID broker attach, `ArrowSlabRing` with spill fallback, and cross-process DBRPC (`chapters/ch04-ipc-cross-uid-slab-dbrpc/spec.md`)
 - [ ] `ch05-http-lame-duck-h2-otlp` — Add HTTP lame-duck drain, streaming HTTP/2 gRPC pass-through, ALPN config, and Rust OTLP (`chapters/ch05-http-lame-duck-h2-otlp/spec.md`)
@@ -399,9 +402,9 @@ Reserve slow release gates (full workspace tests, wheel isolation verification, 
 
 ## 6. Current State & Remaining Plan Snapshot
 
-- **State**: `active` (`status: stable`, `plan_revision: 2`, `plan_commit: "9e85026a8"`, `last_verified_checkpoint: "4ad1d2188"`, `last_reviewed_chapter: ch01-optional-pyo3-and-upgrades`, `last_reviewed_commit: "b28f0f11b"`).
-- **Progress**: `1/16` chapters closed (`ch01-optional-pyo3-and-upgrades` `#718` at `b28f0f11b`); `ch02-arrow-stream-and-c-abi` (`#733`, `#736`) has `4/4` tasks implemented and verified on `feat/ch02-arrow-stream-and-c-abi` (`4ad1d2188`), awaiting final independent review sign-off.
-- **Next Active Chapter**: `ch02-arrow-stream-and-c-abi` (finish independent review closeout, then continue Wave 2: `ch05`, `ch06`, `ch09`).
+- **State**: `active` (`status: stable`, `plan_revision: 2`, `plan_commit: "9e85026a8"`, `last_verified_checkpoint: "4ad1d2188"`, `last_reviewed_chapter: ch02-arrow-stream-and-c-abi`, `last_reviewed_commit: "4ad1d2188"`).
+- **Progress**: `2/16` chapters completed (`ch01-optional-pyo3-and-upgrades` `#718` at `b28f0f11b`, `ch02-arrow-stream-and-c-abi` `#733`/`#736` at `4ad1d2188`); `14` chapters remain (`ch03`–`ch16`).
+- **Next Active Chapter**: `ch05-http-lame-duck-h2-otlp` (Wave 2 remaining: `ch05`, `ch06`, `ch09`; Wave 3 now unblocked by `ch02`).
 
 [^root-pyproject]: `pyproject.toml` — Root `vertebra-core` manifest, extras, and tool configuration.
 [^server-pyproject]: `crates/vertebra-http/pyproject.toml` — `vertebra-server` package manifest and wheel include/exclude boundaries.
