@@ -5,6 +5,7 @@ edition.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
+documentation.workspace = true
 publish = false
 description = "Shared dev-only test harnesses, protocol wire builders, and broker-pinning conformance macros for Vertebra"
 

@@ -5,6 +5,7 @@ edition.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
+documentation.workspace = true
 description = "Pure-Rust MongoDB and wire-compatible document database client for Vertebra"
 
 [lib]

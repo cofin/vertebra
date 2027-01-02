@@ -5,6 +5,7 @@ edition.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
+documentation.workspace = true
 description = "Google Cloud Spanner v1 data-plane and DatabaseAdmin native client for Vertebra"
 
 [lib]

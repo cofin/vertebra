@@ -173,32 +173,16 @@ def verify_logo_parity(
     docs_dir: Path = Path("docs"),
     site_dir: Path | None = None,
 ) -> list[str]:
-    """Verify logo asset existence and parity across README.md, docs/index.md, and docs/usage/."""
+    """Verify logo asset existence across docs/usage/ and optional parity when landing pages include logo blocks."""
     violations: list[str] = []
-    readme_blocks = _extract_logo_blocks(readme_path)
+    readme_blocks = _extract_logo_blocks(readme_path) if readme_path.is_file() else {}
     docs_index_path = docs_dir / "index.md"
-    index_blocks = _extract_logo_blocks(docs_index_path)
+    index_blocks = _extract_logo_blocks(docs_index_path) if docs_index_path.is_file() else {}
 
-    all_readme_logos: list[str] = []
+    all_usage_logos: list[str] = []
     for group, usage_rel_path in _LOGO_GROUP_DOCS.items():
-        readme_entries = readme_blocks.get(group)
-        if readme_entries is None:
-            violations.append(f"{readme_path}: missing <!-- logos:{group} --> block")
-            continue
-        violations.extend(
-            _check_logo_list(
-                readme_path,
-                group,
-                readme_entries,
-                docs_dir=docs_dir,
-                site_dir=site_dir,
-                required_src_prefix=_README_LOGO_URL_PREFIX,
-            )
-        )
-        readme_logos = [rel for _, rel in readme_entries if rel]
-        all_readme_logos.extend(readme_logos)
-
         usage_path = docs_dir / usage_rel_path.relative_to("docs")
+        usage_logos: list[str] = []
         if not usage_path.is_file():
             violations.append(f"{usage_path}: missing usage documentation file for logo group {group!r}")
         else:
@@ -207,30 +191,45 @@ def verify_logo_parity(
             if usage_entries is None:
                 violations.append(f"{usage_path}: missing <!-- logos:{group} --> block")
             else:
+                if not usage_entries:
+                    violations.append(f"{usage_path} (logos:{group}): logo block is empty")
                 violations.extend(
                     _check_logo_list(usage_path, group, usage_entries, docs_dir=docs_dir, site_dir=site_dir)
                 )
                 usage_logos = [rel for _, rel in usage_entries if rel]
-                if sorted(readme_logos) != sorted(usage_logos):
-                    violations.append(
-                        f"Logo mismatch for group {group!r} between {readme_path} and {usage_path}: "
-                        f"only_in_readme={sorted(set(readme_logos) - set(usage_logos))}, "
-                        f"only_in_usage={sorted(set(usage_logos) - set(readme_logos))}"
-                    )
+                all_usage_logos.extend(usage_logos)
+
+        readme_entries = readme_blocks.get(group)
+        if readme_entries is not None:
+            violations.extend(
+                _check_logo_list(
+                    readme_path,
+                    group,
+                    readme_entries,
+                    docs_dir=docs_dir,
+                    site_dir=site_dir,
+                    required_src_prefix=_README_LOGO_URL_PREFIX,
+                )
+            )
+            readme_logos = [rel for _, rel in readme_entries if rel]
+            if usage_logos and sorted(readme_logos) != sorted(usage_logos):
+                violations.append(
+                    f"Logo mismatch for group {group!r} between {readme_path} and {usage_path}: "
+                    f"only_in_readme={sorted(set(readme_logos) - set(usage_logos))}, "
+                    f"only_in_usage={sorted(set(usage_logos) - set(readme_logos))}"
+                )
 
     index_all_entries = index_blocks.get("all")
-    if index_all_entries is None:
-        violations.append(f"{docs_index_path}: missing <!-- logos:all --> block")
-    else:
+    if index_all_entries is not None:
         violations.extend(
             _check_logo_list(docs_index_path, "all", index_all_entries, docs_dir=docs_dir, site_dir=site_dir)
         )
         index_all = [rel for _, rel in index_all_entries if rel]
-        if sorted(all_readme_logos) != sorted(index_all):
+        if sorted(all_usage_logos) != sorted(index_all):
             violations.append(
-                f"Logo mismatch between {readme_path} and {docs_index_path}: "
-                f"only_in_readme={sorted(set(all_readme_logos) - set(index_all))}, "
-                f"only_in_index={sorted(set(index_all) - set(all_readme_logos))}"
+                f"Logo mismatch between usage docs and {docs_index_path}: "
+                f"only_in_usage={sorted(set(all_usage_logos) - set(index_all))}, "
+                f"only_in_index={sorted(set(index_all) - set(all_usage_logos))}"
             )
 
     return violations

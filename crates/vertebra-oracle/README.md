@@ -10,25 +10,13 @@ Install `vertebra-oracle` directly for standalone database access:
 uv add vertebra-oracle
 ```
 
-Or with pip:
-
-```bash
-pip install vertebra-oracle
-```
-
 Installing `vertebra-oracle` pulls only `vertebra-oracle`, its matching `vertebra-core`, and `msgspec` (3 packages total) with no web framework, HTTP server, `click`, or `libclntsh` / Oracle Instant Client C libraries.
 
 `uv add "vertebra-core[oracle]"` installs the same three packages.
 
 ### Add the server later
 
-To add the Vertebra web server to the same project, run:
-
-```bash
-uv add vertebra-server
-```
-
-`uv add "vertebra-core[server]"` does the same.
+Add `vertebra-server` (`uv add vertebra-server` or `uv add "vertebra-core[server]"`) in the same project to include the HTTP/gRPC server, web framework, and `vtb` CLI.
 
 The web framework, the `vtb` command, and the Litestar, FastAPI, Flask, Django, and Starlette integrations need `vertebra-server`. So do `AlchemyPlugin`, `SQLSpecPlugin`, `BrokerPlugin`, `SQLAlchemyStore`, and `SQLSpecStore`.
 

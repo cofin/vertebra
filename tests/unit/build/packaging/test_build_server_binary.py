@@ -16,6 +16,7 @@ from types import SimpleNamespace
 
 import pytest
 import yaml
+from tools.docs import verify_docs_artifacts as verify_docs_artifacts_mod
 from tools.scripts import build_ci_wheels as build_ci_wheels_mod
 from tools.scripts import build_server_binary as build_server_binary_mod
 from tools.scripts import check_package_metadata as check_package_metadata_mod
@@ -1243,3 +1244,86 @@ def test_check_package_metadata_parity_passes_and_detects_drift(tmp_path: Path) 
     assert "optional-dependencies drift" in problems
     assert "vertebra-sqlite/pyproject.toml: version" in problems
     assert "package.json: version" in problems
+
+
+def test_check_package_metadata_and_workspace_metadata(tmp_path: Path) -> None:
+    """Verify check_package_metadata validates PEP 639/753 fields, Cargo inheritance, and TS package metadata."""
+    repo_root = Path(__file__).resolve().parents[4]
+    for pyproject in check_package_metadata_mod.iter_package_pyprojects(repo_root):
+        assert check_package_metadata_mod.find_metadata_problems(pyproject) == [], pyproject
+    assert check_package_metadata_mod.find_workspace_metadata_problems(repo_root) == []
+
+    fake_root = tmp_path / "repo"
+    (fake_root / "crates" / "vertebra-demo").mkdir(parents=True)
+    (fake_root / "js" / "vertebra-client").mkdir(parents=True)
+    (fake_root / "LICENSE").write_text("MIT\n", encoding="utf-8")
+    (fake_root / "README.md").write_text("# demo\n", encoding="utf-8")
+    (fake_root / "pyproject.toml").write_text(
+        '[build-system]\nrequires = ["maturin>=1.12,<2"]\n'
+        '[project]\nname = "demo"\nversion = "0.1.0"\ndescription = "d"\nreadme = "README.md"\n'
+        'license = "MIT"\nauthors = [{ name = "A" }]\nclassifiers = ["Typing :: Typed"]\n'
+        '[project.urls]\nHomepage = "https://example.com"\n',
+        encoding="utf-8",
+    )
+    (fake_root / "crates" / "vertebra-demo" / "pyproject.toml").write_text(
+        '[project]\nname = "vertebra-demo"\n',
+        encoding="utf-8",
+    )
+    (fake_root / "crates" / "vertebra-demo" / "Cargo.toml").write_text(
+        '[package]\nname = "vertebra-demo"\nlicense.workspace = true\n',
+        encoding="utf-8",
+    )
+    (fake_root / "js" / "vertebra-client" / "package.json").write_text(
+        '{"name": "@vertebra/client"}\n', encoding="utf-8"
+    )
+
+    pkg_problems = "\n".join(check_package_metadata_mod.find_metadata_problems(fake_root / "pyproject.toml"))
+    assert "missing [project] license-files" in pkg_problems
+    assert "missing [project] keywords" in pkg_problems
+    assert "missing Development Status classifier" in pkg_problems
+    assert "missing [project.urls] Repository" in pkg_problems
+
+    ws_problems = "\n".join(check_package_metadata_mod.find_workspace_metadata_problems(fake_root))
+    assert "repository.workspace = true" in ws_problems
+    assert "documentation.workspace = true" in ws_problems
+    assert "missing 'license'" in ws_problems
+
+
+def test_verify_logo_parity_checks_usage_guides_without_requiring_landing_duplicates(tmp_path: Path) -> None:
+    """Verify logo validation covers docs/usage/ blocks while keeping landing-page blocks optional."""
+    repo_root = Path(__file__).resolve().parents[4]
+    assert (
+        verify_docs_artifacts_mod.verify_logo_parity(
+            readme_path=repo_root / "README.md",
+            docs_dir=repo_root / "docs",
+        )
+        == []
+    )
+
+    docs_dir = tmp_path / "docs"
+    for subdir in ("protocols", "frameworks", "databases", "storage"):
+        (docs_dir / "assets" / "logos" / subdir).mkdir(parents=True)
+        (docs_dir / "assets" / "logos" / subdir / "sample.svg").write_text("<svg/>", encoding="utf-8")
+    (docs_dir / "usage").mkdir(parents=True)
+    (docs_dir / "index.md").write_text("# Home\n", encoding="utf-8")
+    (tmp_path / "README.md").write_text("# Repo\n", encoding="utf-8")
+    (docs_dir / "usage" / "server-and-workers.md").write_text(
+        '<!-- logos:protocols --><img src="../assets/logos/protocols/sample.svg"><!-- /logos:protocols -->\n'
+        '<!-- logos:frameworks --><img src="../assets/logos/frameworks/sample.svg"><!-- /logos:frameworks -->\n',
+        encoding="utf-8",
+    )
+    (docs_dir / "usage" / "databases.md").write_text(
+        '<!-- logos:databases --><img src="../assets/logos/databases/sample.svg"><!-- /logos:databases -->\n',
+        encoding="utf-8",
+    )
+    (docs_dir / "usage" / "storage.md").write_text(
+        '<!-- logos:storage --><img src="../assets/logos/storage/missing.svg"><!-- /logos:storage -->\n',
+        encoding="utf-8",
+    )
+
+    violations = verify_docs_artifacts_mod.verify_logo_parity(
+        readme_path=tmp_path / "README.md",
+        docs_dir=docs_dir,
+    )
+    assert len(violations) == 1
+    assert "missing.svg" in violations[0]

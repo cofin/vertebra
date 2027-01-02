@@ -4,9 +4,7 @@ Define typed HTTP routes, assemble an application, and run it locally.
 
 ## Create an application
 
-Save this example as `app.py`.
-
-```python
+```python title="app.py"
 import msgspec
 
 from vertebra import Vertebra, get, post

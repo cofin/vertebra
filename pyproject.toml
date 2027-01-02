@@ -5,27 +5,35 @@ build-backend = "maturin"
 [project]
 name = "vertebra-core"
 version = "0.14.0"
-description = "Core runtime for Vertebra: shared IPC, cloud auth, HTTP client, and standalone database and storage base for Python."
+description = "Core Python and Rust runtime for the Vertebra monorepo: IPC, cloud auth, HTTP client, and shared base for standalone database and storage drivers."
 readme = "README.md"
 requires-python = ">=3.12"
 license = "MIT"
-authors = [{ name = "Vertebra Contributors" }]
+license-files = ["LICENSE"]
+authors = [{ name = "Cody Fincher" }]
 keywords = [
     "vertebra",
+    "python",
     "rust",
     "pyo3",
+    "asyncio",
+    "msgspec",
+    "ipc",
+    "cloud-auth",
     "database",
     "dbapi",
     "sqlalchemy",
     "sqlspec",
     "object-storage",
     "arrow",
+    "apache-arrow",
     "free-threaded",
 ]
 dependencies = [
     "msgspec>=0.23.0",
 ]
 classifiers = [
+    "Development Status :: 4 - Beta",
     "Framework :: AsyncIO",
     "Intended Audience :: Developers",
     "Operating System :: MacOS",
@@ -40,14 +48,17 @@ classifiers = [
     "Programming Language :: Python :: Implementation :: CPython",
     "Programming Language :: Rust",
     "Topic :: Database",
+    "Topic :: Internet :: WWW/HTTP",
     "Topic :: Software Development :: Libraries :: Python Modules",
+    "Topic :: System :: Distributed Computing",
+    "Topic :: System :: Filesystems",
     "Typing :: Typed",
 ]
 
 [project.urls]
 Homepage = "https://cofin.github.io/vertebra/"
 Documentation = "https://cofin.github.io/vertebra/"
-Source = "https://github.com/cofin/vertebra"
+Repository = "https://github.com/cofin/vertebra"
 Issues = "https://github.com/cofin/vertebra/issues"
 Changelog = "https://cofin.github.io/vertebra/changelog/"
 

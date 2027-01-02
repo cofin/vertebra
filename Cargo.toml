@@ -5,8 +5,9 @@ members = ["crates/*"]
 [workspace.package]
 version = "0.14.0"
 edition = "2024"
-authors = ["Vertebra Contributors"]
+authors = ["Cody Fincher"]
 license = "MIT"
+documentation = "https://cofin.github.io/vertebra/"
 repository = "https://github.com/cofin/vertebra"
 
 [workspace.lints.rust]

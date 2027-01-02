@@ -2,6 +2,34 @@
   "name": "@vertebra/client",
   "version": "0.14.0",
   "description": "TypeScript client SDK for Vertebra typed routes, realtime streams, live state, and agent protocols.",
+  "license": "MIT",
+  "author": "Cody Fincher",
+  "homepage": "https://cofin.github.io/vertebra/usage/typescript-sdk/",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/cofin/vertebra.git",
+    "directory": "js/vertebra-client"
+  },
+  "bugs": {
+    "url": "https://github.com/cofin/vertebra/issues"
+  },
+  "keywords": [
+    "vertebra",
+    "typescript",
+    "sdk",
+    "http-client",
+    "sse",
+    "websocket",
+    "mcp",
+    "a2a",
+    "inertia",
+    "react",
+    "vue",
+    "svelte",
+    "angular",
+    "htmx",
+    "vite"
+  ],
   "type": "module",
   "main": "./dist/index.js",
   "module": "./dist/index.js",

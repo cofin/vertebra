@@ -6,29 +6,9 @@ Vertebra supports peer-to-peer Agent-to-Agent (A2A 1.0) discovery and streaming 
 
 Install `a2a-sdk[signing]` to serve A2A 1.0.1. Requests use `A2A-Version: 1.0`. `AgentPlugin` publishes the Agent Card and mounts JSON-RPC and HTTP+JSON bindings onto `Vertebra`'s streaming response path.
 
-=== "uv"
-
-    ```bash
-    uv add "a2a-sdk[signing]"
-    ```
-
-=== "pip"
-
-    ```bash
-    pip install "a2a-sdk[signing]"
-    ```
-
-=== "pdm"
-
-    ```bash
-    pdm add "a2a-sdk[signing]"
-    ```
-
-=== "poetry"
-
-    ```bash
-    poetry add "a2a-sdk[signing]"
-    ```
+```bash
+uv add "a2a-sdk[signing]"
+```
 
 Configure the public origin used for discovery and register `AgentPlugin` on `Vertebra(plugins=[...])`:
 
@@ -372,29 +352,9 @@ Mount `SlackBotAdapter`, `DiscordBotAdapter`, and `GoogleChatBotAdapter` on `Age
 
 Install optional third-party packages directly when using Discord Ed25519 signature verification (`cryptography`) or local Slack Socket Mode and Discord Gateway dev loops (`websockets`):
 
-=== "uv"
-
-    ```bash
-    uv add cryptography websockets
-    ```
-
-=== "pip"
-
-    ```bash
-    pip install cryptography websockets
-    ```
-
-=== "pdm"
-
-    ```bash
-    pdm add cryptography websockets
-    ```
-
-=== "poetry"
-
-    ```bash
-    poetry add cryptography websockets
-    ```
+```bash
+uv add cryptography websockets
+```
 
 Configure the adapters and mount them on `Vertebra`:
 

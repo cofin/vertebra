@@ -9,7 +9,7 @@ description = "HTTP/1.1, HTTP/2, HTTP/3, and gRPC/gRPC-Web server (ASGI/WSGI/RSG
 readme = "README.md"
 requires-python = ">=3.12"
 license = "MIT"
-authors = [{ name = "Vertebra Contributors" }]
+authors = [{ name = "Cody Fincher" }]
 keywords = [
     "vertebra",
     "http-server",
@@ -23,12 +23,26 @@ keywords = [
     "web-framework",
     "rust",
     "free-threaded",
+    "python",
+    "pyo3",
+    "msgspec",
+    "websocket",
+    "sse",
+    "mcp",
+    "a2a",
+    "litestar",
+    "fastapi",
+    "starlette",
+    "django",
+    "flask",
 ]
 dependencies = [
     "vertebra-core==0.14.0",
     "click>=8.1",
 ]
 classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Web Environment",
     "Framework :: AsyncIO",
     "Intended Audience :: Developers",
     "Operating System :: MacOS",
@@ -42,14 +56,18 @@ classifiers = [
     "Programming Language :: Python :: Free Threading :: 3 - Stable",
     "Programming Language :: Python :: Implementation :: CPython",
     "Programming Language :: Rust",
+    "Topic :: Internet :: WWW/HTTP :: Dynamic Content",
     "Topic :: Internet :: WWW/HTTP :: HTTP Servers",
+    "Topic :: Internet :: WWW/HTTP :: WSGI :: Server",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Topic :: Software Development :: Libraries :: Application Frameworks",
     "Typing :: Typed",
 ]
 
 [project.urls]
 Homepage = "https://cofin.github.io/vertebra/"
-Documentation = "https://cofin.github.io/vertebra/"
-Source = "https://github.com/cofin/vertebra/tree/main/crates/vertebra-http"
+Documentation = "https://cofin.github.io/vertebra/usage/server-and-workers/"
+Repository = "https://github.com/cofin/vertebra/tree/main/crates/vertebra-http"
 Issues = "https://github.com/cofin/vertebra/issues"
 Changelog = "https://cofin.github.io/vertebra/changelog/"
 

@@ -5,6 +5,7 @@ edition.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
+documentation.workspace = true
 description = "Standalone PyO3 native extension for MySQL 8.4/9 and MariaDB wire protocol, Cloud SQL IAM/mTLS, and VTBARROW shared-memory cursors."
 
 [lib]

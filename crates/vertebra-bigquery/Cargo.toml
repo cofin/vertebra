@@ -5,6 +5,7 @@ edition.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
+documentation.workspace = true
 description = "Google Cloud BigQuery REST v2 and Storage Read/Write API v1 native client for Vertebra"
 
 [lib]

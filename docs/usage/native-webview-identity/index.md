@@ -24,29 +24,9 @@ policies, DI-in-Guards, CSRF, security headers, and rate limiting.
 
 Install the optional third-party packages needed for WebAuthn and OIDC signature verification directly:
 
-=== "uv"
-
-    ```bash
-    uv add webauthn "pyjwt[crypto]" cryptography
-    ```
-
-=== "pip"
-
-    ```bash
-    pip install webauthn "pyjwt[crypto]" cryptography
-    ```
-
-=== "pdm"
-
-    ```bash
-    pdm add webauthn "pyjwt[crypto]" cryptography
-    ```
-
-=== "poetry"
-
-    ```bash
-    poetry add webauthn "pyjwt[crypto]" cryptography
-    ```
+```bash
+uv add webauthn "pyjwt[crypto]" cryptography
+```
 
 When OpenTelemetry is installed, the OAuth and passkey counters record
 bounded ceremony and outcome labels. Callback bodies, tokens, and account

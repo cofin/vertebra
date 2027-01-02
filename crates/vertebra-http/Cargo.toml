@@ -4,6 +4,8 @@ version.workspace = true
 edition.workspace = true
 authors.workspace = true
 license.workspace = true
+repository.workspace = true
+documentation.workspace = true
 description = "Native HTTP server, router, and batch collector for Vertebra"
 default-run = "vertebra-server"
 

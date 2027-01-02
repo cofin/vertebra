@@ -10,22 +10,10 @@ HTTP/1.1, HTTP/2, HTTP/3, and gRPC/gRPC-Web server binary, Python web framework 
 uv add vertebra-server
 ```
 
-Or with pip:
-
-```bash
-pip install vertebra-server
-```
-
 Add any of the 16 mirrored native companion packages as extras:
 
 ```bash
 uv add "vertebra-server[postgres,storage]"
-```
-
-Or with pip:
-
-```bash
-pip install "vertebra-server[postgres,storage]"
 ```
 
 Available companion extras:
@@ -35,29 +23,6 @@ Available companion extras:
 - **Packaging**: `pack` (`vacpack>=0.3.0`, for standalone single-file executables).
 
 Install other third-party frameworks or libraries directly alongside `vertebra-server` (for example `uv add vertebra-server litestar sqlalchemy pyarrow uvloop`).
-
-## Quickstart
-
-Create an application in `app.py`:
-
-```python
-from vertebra import Vertebra, get
-
-
-@get("/hello")
-async def hello() -> dict[str, str]:
-    return {"hello": "world"}
-
-
-app = Vertebra(route_handlers=[hello])
-```
-
-Run in production or development mode with live reload:
-
-```bash
-vtb run app:app --host 0.0.0.0 --port 8000 --workers 4
-vtb dev app:app --port 8000
-```
 
 ## Serving Existing ASGI, WSGI, and RSGI Apps
 
@@ -98,6 +63,25 @@ app = Vertebra(
 ```
 
 For zero-copy Protobuf routes over native ingress framing, register `grpc_unary_route` or `grpc_stream_route` (from `vertebra.extensions.grpc.routes`) on `GrpcPlugin(routes=[...])`.
+
+## Optional Vertebra Web Framework
+
+```python
+from vertebra import Vertebra, get
+
+
+@get("/hello")
+async def hello() -> dict[str, str]:
+    return {"hello": "world"}
+
+
+app = Vertebra(route_handlers=[hello])
+```
+
+```bash
+vtb run app:app --host 0.0.0.0 --port 8000 --workers 4
+vtb dev app:app --port 8000
+```
 
 ## Features
 

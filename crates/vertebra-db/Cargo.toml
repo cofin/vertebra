@@ -5,6 +5,7 @@ edition.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
+documentation.workspace = true
 description = "Database wire codecs, Cloud SQL and AlloyDB dialers, shared transport, and shared-memory Arrow framing for Vertebra"
 
 [lib]
