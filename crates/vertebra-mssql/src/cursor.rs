@@ -658,10 +658,7 @@ mod tests {
     }
 
     fn make_desc(py: Python<'_>) -> Py<PyTuple> {
-        let cols = vec![MssqlColumnMeta {
-            name: "id".to_string(),
-            column_type: ColumnType::Int4,
-        }];
+        let cols = vec![MssqlColumnMeta::new("id", ColumnType::Int4)];
         describe_columns(py, &cols).unwrap().unwrap()
     }
 
@@ -769,18 +766,9 @@ mod tests {
             assert!(describe_columns(py, &[]).unwrap().is_none());
 
             let cols = vec![
-                MssqlColumnMeta {
-                    name: "id".to_string(),
-                    column_type: ColumnType::Int4,
-                },
-                MssqlColumnMeta {
-                    name: "label".to_string(),
-                    column_type: ColumnType::NVarchar,
-                },
-                MssqlColumnMeta {
-                    name: "empty".to_string(),
-                    column_type: ColumnType::Null,
-                },
+                MssqlColumnMeta::new("id", ColumnType::Int4),
+                MssqlColumnMeta::new("label", ColumnType::NVarchar),
+                MssqlColumnMeta::new("empty", ColumnType::Null),
             ];
             let desc = describe_columns(py, &cols).unwrap().unwrap();
             let desc_bound = desc.bind(py);
@@ -1016,10 +1004,7 @@ mod tests {
             let cursor = SyncMSSQLCursor::new(client, false);
 
             let first = MssqlQueryResult {
-                columns: vec![MssqlColumnMeta {
-                    name: "first_id".to_string(),
-                    column_type: ColumnType::Int4,
-                }],
+                columns: vec![MssqlColumnMeta::new("first_id", ColumnType::Int4)],
                 rows: vec![
                     vec![MssqlCellValue::Int64(10)],
                     vec![MssqlCellValue::Int64(20)],
@@ -1027,10 +1012,7 @@ mod tests {
                 rows_affected: 2,
                 extra_sets: vec![
                     MssqlQueryResult {
-                        columns: vec![MssqlColumnMeta {
-                            name: "second_id".to_string(),
-                            column_type: ColumnType::Int4,
-                        }],
+                        columns: vec![MssqlColumnMeta::new("second_id", ColumnType::Int4)],
                         rows: vec![vec![MssqlCellValue::Int64(99)]],
                         rows_affected: 1,
                         extra_sets: Vec::new(),
@@ -1076,10 +1058,7 @@ mod tests {
             assert!(cursor.fetchall(py).unwrap().bind(py).is_empty());
 
             let reset_res = MssqlQueryResult {
-                columns: vec![MssqlColumnMeta {
-                    name: "a".to_string(),
-                    column_type: ColumnType::Int4,
-                }],
+                columns: vec![MssqlColumnMeta::new("a", ColumnType::Int4)],
                 rows: vec![vec![MssqlCellValue::Int64(1)]],
                 rows_affected: 1,
                 extra_sets: vec![MssqlQueryResult {

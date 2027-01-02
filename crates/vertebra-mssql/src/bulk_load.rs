@@ -17,16 +17,19 @@ use arrow_array::{
     TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
     TimestampSecondArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
 };
-use arrow_schema::{DataType, TimeUnit};
+use arrow_schema::{DataType, Field, TimeUnit};
 use chrono::{DateTime, NaiveDate};
 use tiberius::numeric::Numeric;
 use tiberius::{ColumnData, TokenRow};
+use uuid::Uuid;
 use vertebra_db::arrow_ffi::{ArrowFfiInput, decode_arrow_ipc};
 use vertebra_db::arrow_shm::read_shm_arrow_frame_with;
 
+use crate::arrow_export::{ARROW_EXTENSION_NAME_KEY, ARROW_UUID_EXTENSION_NAME};
 use crate::errors::MssqlError;
 
 const UNIX_EPOCH_CE_DAYS: i32 = 719_163;
+const NANOS_PER_DAY: i64 = 86_400_000_000_000;
 
 /// Decode an Arrow IPC stream or file byte slice into a vector of [`RecordBatch`]es.
 pub fn decode_arrow_ipc_batches(ipc_bytes: &[u8]) -> Result<Vec<RecordBatch>, MssqlError> {
@@ -66,6 +69,15 @@ fn format_time_micros(total_us: i64) -> String {
     format!("{hours:02}:{mins:02}:{secs:02}.{us:06}")
 }
 
+fn format_time_100ns(total_ns: i64) -> String {
+    let ticks_100ns = total_ns.rem_euclid(NANOS_PER_DAY) / 100;
+    let hours = ticks_100ns / 36_000_000_000;
+    let mins = (ticks_100ns % 36_000_000_000) / 600_000_000;
+    let secs = (ticks_100ns % 600_000_000) / 10_000_000;
+    let frac_100ns = ticks_100ns % 10_000_000;
+    format!("{hours:02}:{mins:02}:{secs:02}.{frac_100ns:07}")
+}
+
 /// Per-column typed Arrow array reader bound once per [`RecordBatch`] for TDS `0x07` `BulkLoad`.
 pub enum MssqlColumnReader<'a> {
     Null,
@@ -88,6 +100,7 @@ pub enum MssqlColumnReader<'a> {
     LargeBinary(&'a LargeBinaryArray),
     BinaryView(&'a BinaryViewArray),
     FixedSizeBinary(&'a FixedSizeBinaryArray),
+    Uuid(&'a FixedSizeBinaryArray),
     Date32(&'a Date32Array),
     Date64(&'a Date64Array),
     Time32Second(&'a Time32SecondArray),
@@ -101,6 +114,27 @@ pub enum MssqlColumnReader<'a> {
 }
 
 impl<'a> MssqlColumnReader<'a> {
+    /// Bind an Arrow column array using its [`Field`] metadata (e.g. `arrow.uuid` extension).
+    pub fn bind_field(field: &Field, col: &'a dyn Array) -> Result<Self, MssqlError> {
+        if matches!(field.data_type(), DataType::FixedSizeBinary(16))
+            && field
+                .metadata()
+                .get(ARROW_EXTENSION_NAME_KEY)
+                .map(String::as_str)
+                == Some(ARROW_UUID_EXTENSION_NAME)
+        {
+            if col.data_type() != &DataType::FixedSizeBinary(16) {
+                return Err(MssqlError::data(format!(
+                    "column `{}` declared as arrow.uuid FixedSizeBinary(16), got {:?}",
+                    field.name(),
+                    col.data_type()
+                )));
+            }
+            return Ok(Self::Uuid(col.as_fixed_size_binary()));
+        }
+        Self::bind(col)
+    }
+
     /// Bind an Arrow column array once for fast row-by-row TDS encoding.
     pub fn bind(col: &'a dyn Array) -> Result<Self, MssqlError> {
         match col.data_type() {
@@ -276,6 +310,17 @@ impl<'a> MssqlColumnReader<'a> {
             } else {
                 ColumnData::Binary(Some(Cow::Owned(a.value(row_idx).to_vec())))
             }),
+            Self::Uuid(a) => {
+                if a.is_null(row_idx) {
+                    return Ok(ColumnData::Guid(None));
+                }
+                let uuid = Uuid::from_slice(a.value(row_idx)).map_err(|e| {
+                    MssqlError::data(format!(
+                        "invalid 16-byte arrow.uuid value at row {row_idx}: {e}"
+                    ))
+                })?;
+                Ok(ColumnData::Guid(Some(uuid)))
+            }
             Self::Date32(a) => {
                 if a.is_null(row_idx) {
                     return Ok(ColumnData::String(None));
@@ -315,9 +360,7 @@ impl<'a> MssqlColumnReader<'a> {
             Self::Time64Nanosecond(a) => Ok(if a.is_null(row_idx) {
                 ColumnData::String(None)
             } else {
-                ColumnData::String(Some(Cow::Owned(format_time_micros(
-                    a.value(row_idx).div_euclid(1_000),
-                ))))
+                ColumnData::String(Some(Cow::Owned(format_time_100ns(a.value(row_idx)))))
             }),
             Self::TimestampSecond(a) => {
                 if a.is_null(row_idx) {
@@ -374,15 +417,22 @@ pub struct MssqlBatchReader<'a> {
 impl<'a> MssqlBatchReader<'a> {
     /// Bind all selected columns in `batch` once.
     pub fn bind(batch: &'a RecordBatch, indices: Option<&[usize]>) -> Result<Self, MssqlError> {
+        let schema = batch.schema_ref();
         let mut columns =
             Vec::with_capacity(indices.map_or_else(|| batch.num_columns(), <[usize]>::len));
         if let Some(col_indices) = indices {
             for &idx in col_indices {
-                columns.push(MssqlColumnReader::bind(batch.column(idx).as_ref())?);
+                columns.push(MssqlColumnReader::bind_field(
+                    schema.field(idx),
+                    batch.column(idx).as_ref(),
+                )?);
             }
         } else {
-            for col in batch.columns() {
-                columns.push(MssqlColumnReader::bind(col.as_ref())?);
+            for (idx, col) in batch.columns().iter().enumerate() {
+                columns.push(MssqlColumnReader::bind_field(
+                    schema.field(idx),
+                    col.as_ref(),
+                )?);
             }
         }
         Ok(Self {
@@ -455,5 +505,204 @@ mod tests {
         assert_eq!(decoded.len(), 1);
         let token_rows = record_batch_to_token_rows(&decoded[0]).unwrap();
         assert_eq!(token_rows.len(), 2);
+    }
+
+    #[test]
+    fn typed_arrow_export_roundtrips_decimal_time100ns_uuid_and_plain_fixed_binary() {
+        use arrow_array::builder::FixedSizeBinaryBuilder;
+        use chrono::NaiveTime;
+        use tiberius::ColumnType;
+
+        use crate::arrow_export::{build_arrow_schema, rows_to_record_batch};
+        use crate::codecs::{MssqlCellValue, MssqlColumnMeta};
+
+        let u1 = Uuid::parse_str("01020304-0506-0708-090a-0b0c0d0e0f10").unwrap();
+        let u2 = Uuid::parse_str("f1e2d3c4-b5a6-9788-7766-554433221100").unwrap();
+        let raw_hash: [u8; 16] = [0xAA; 16];
+
+        let cols = vec![
+            MssqlColumnMeta::new("amount", ColumnType::Decimaln).with_decimal_meta(18, 4),
+            MssqlColumnMeta::new("max_frac", ColumnType::Numericn).with_decimal_meta(38, 38),
+            MssqlColumnMeta::new("event_time", ColumnType::Timen),
+            MssqlColumnMeta::new("item_id", ColumnType::Guid),
+        ];
+        let rows = vec![
+            vec![
+                MssqlCellValue::Decimal(Numeric::new_with_scale(123_456_789, 4)),
+                MssqlCellValue::Decimal(Numeric::new_with_scale(-1, 38)),
+                MssqlCellValue::Time(
+                    NaiveTime::from_hms_nano_opt(12, 34, 56, 123_456_700).unwrap(),
+                ),
+                MssqlCellValue::Uuid(u1),
+            ],
+            vec![
+                MssqlCellValue::Decimal(Numeric::new_with_scale(-98_765_432, 4)),
+                MssqlCellValue::Decimal(Numeric::new_with_scale(0, 38)),
+                MssqlCellValue::Time(
+                    NaiveTime::from_hms_nano_opt(23, 59, 59, 999_999_900).unwrap(),
+                ),
+                MssqlCellValue::Uuid(u2),
+            ],
+            vec![
+                MssqlCellValue::Null,
+                MssqlCellValue::Null,
+                MssqlCellValue::Null,
+                MssqlCellValue::Null,
+            ],
+        ];
+
+        let exported_schema = build_arrow_schema(&cols, &rows);
+        let exported_batch = rows_to_record_batch(exported_schema, &rows).unwrap();
+
+        let mut fields: Vec<Field> = exported_batch
+            .schema()
+            .fields()
+            .iter()
+            .map(|f| f.as_ref().clone())
+            .collect();
+        fields.push(Field::new("digest", DataType::FixedSizeBinary(16), true));
+
+        let mut digest_builder = FixedSizeBinaryBuilder::with_capacity(3, 16);
+        digest_builder.append_value(raw_hash).unwrap();
+        digest_builder.append_null();
+        digest_builder.append_value([0x55; 16]).unwrap();
+
+        let mut arrays = exported_batch.columns().to_vec();
+        arrays.push(Arc::new(digest_builder.finish()));
+
+        let combined = RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays).unwrap();
+        let token_rows = record_batch_to_token_rows(&combined).unwrap();
+        assert_eq!(token_rows.len(), 3);
+
+        let r0: Vec<ColumnData<'static>> = token_rows[0].clone().into_iter().collect();
+        assert_eq!(
+            r0[0],
+            ColumnData::Numeric(Some(Numeric::new_with_scale(123_456_789, 4)))
+        );
+        assert_eq!(
+            r0[1],
+            ColumnData::Numeric(Some(Numeric::new_with_scale(-1, 38)))
+        );
+        assert_eq!(
+            r0[2],
+            ColumnData::String(Some(Cow::Borrowed("12:34:56.1234567")))
+        );
+        assert_eq!(r0[3], ColumnData::Guid(Some(u1)));
+        assert_eq!(
+            r0[4],
+            ColumnData::Binary(Some(Cow::Owned(raw_hash.to_vec())))
+        );
+
+        let r1: Vec<ColumnData<'static>> = token_rows[1].clone().into_iter().collect();
+        assert_eq!(
+            r1[0],
+            ColumnData::Numeric(Some(Numeric::new_with_scale(-98_765_432, 4)))
+        );
+        assert_eq!(
+            r1[1],
+            ColumnData::Numeric(Some(Numeric::new_with_scale(0, 38)))
+        );
+        assert_eq!(
+            r1[2],
+            ColumnData::String(Some(Cow::Borrowed("23:59:59.9999999")))
+        );
+        assert_eq!(r1[3], ColumnData::Guid(Some(u2)));
+        assert_eq!(r1[4], ColumnData::Binary(None));
+
+        let r2: Vec<ColumnData<'static>> = token_rows[2].clone().into_iter().collect();
+        assert_eq!(r2[0], ColumnData::Numeric(None));
+        assert_eq!(r2[1], ColumnData::Numeric(None));
+        assert_eq!(r2[2], ColumnData::String(None));
+        assert_eq!(r2[3], ColumnData::Guid(None));
+        assert_eq!(r2[4], ColumnData::Binary(Some(Cow::Owned(vec![0x55; 16]))));
+
+        let projected = MssqlBatchReader::bind(&combined, Some(&[3, 4])).unwrap();
+        assert_eq!(projected.num_rows(), 3);
+        let p0: Vec<ColumnData<'static>> = projected.build_row(0).unwrap().into_iter().collect();
+        assert_eq!(p0.len(), 2);
+        assert_eq!(p0[0], ColumnData::Guid(Some(u1)));
+        assert_eq!(
+            p0[1],
+            ColumnData::Binary(Some(Cow::Owned(raw_hash.to_vec())))
+        );
+        let p1: Vec<ColumnData<'static>> = projected.build_row(1).unwrap().into_iter().collect();
+        assert_eq!(p1[0], ColumnData::Guid(Some(u2)));
+        assert_eq!(p1[1], ColumnData::Binary(None));
+        let p2: Vec<ColumnData<'static>> = projected.build_row(2).unwrap().into_iter().collect();
+        assert_eq!(p2[0], ColumnData::Guid(None));
+        assert_eq!(p2[1], ColumnData::Binary(Some(Cow::Owned(vec![0x55; 16]))));
+    }
+
+    #[test]
+    fn bulk_load_edge_cases_uuid_validation_scale0_negative_decimal_and_time_wrap() {
+        use std::collections::HashMap;
+
+        use arrow_array::builder::FixedSizeBinaryBuilder;
+
+        use crate::errors::MssqlErrorKind;
+
+        let mut uuid_meta = HashMap::with_capacity(1);
+        uuid_meta.insert(
+            ARROW_EXTENSION_NAME_KEY.to_string(),
+            ARROW_UUID_EXTENSION_NAME.to_string(),
+        );
+
+        let uuid_field = Field::new("item_id", DataType::FixedSizeBinary(16), true)
+            .with_metadata(uuid_meta.clone());
+        let wrong_bin = BinaryArray::from_opt_vec(vec![Some(b"0123456789abcdef".as_slice())]);
+        let err = match MssqlColumnReader::bind_field(&uuid_field, &wrong_bin) {
+            Ok(_) => panic!("arrow.uuid Field bound to BinaryArray must error"),
+            Err(err) => err,
+        };
+        assert_eq!(err.kind, MssqlErrorKind::Data);
+
+        let mut eight_byte_builder = FixedSizeBinaryBuilder::with_capacity(1, 8);
+        eight_byte_builder.append_value([0x11; 8]).unwrap();
+        let eight_byte_arr = eight_byte_builder.finish();
+
+        let bad_uuid_reader = MssqlColumnReader::Uuid(&eight_byte_arr);
+        let err = bad_uuid_reader
+            .read_column_data(0)
+            .expect_err("Uuid reader with 8-byte FixedSizeBinaryArray must error");
+        assert_eq!(err.kind, MssqlErrorKind::Data);
+
+        let short_uuid_field =
+            Field::new("short_id", DataType::FixedSizeBinary(8), true).with_metadata(uuid_meta);
+        let short_reader = MssqlColumnReader::bind_field(&short_uuid_field, &eight_byte_arr)
+            .expect("FixedSizeBinary(8) with arrow.uuid metadata falls back to Binary");
+        assert_eq!(
+            short_reader.read_column_data(0).unwrap(),
+            ColumnData::Binary(Some(Cow::Owned(vec![0x11; 8])))
+        );
+
+        let scale0_arr = Decimal128Array::from(vec![Some(-42i128), Some(0i128), None])
+            .with_precision_and_scale(10, 0)
+            .unwrap();
+        let scale0_field = Field::new("neg_int_dec", DataType::Decimal128(10, 0), true);
+        let scale0_reader =
+            MssqlColumnReader::bind_field(&scale0_field, &scale0_arr).expect("bind scale-0 dec");
+        assert_eq!(
+            scale0_reader.read_column_data(0).unwrap(),
+            ColumnData::Numeric(Some(Numeric::new_with_scale(-42, 0)))
+        );
+        assert_eq!(
+            scale0_reader.read_column_data(1).unwrap(),
+            ColumnData::Numeric(Some(Numeric::new_with_scale(0, 0)))
+        );
+        assert_eq!(
+            scale0_reader.read_column_data(2).unwrap(),
+            ColumnData::Numeric(None)
+        );
+
+        assert_eq!(format_time_100ns(0), "00:00:00.0000000");
+        assert_eq!(format_time_100ns(100), "00:00:00.0000001");
+        assert_eq!(format_time_100ns(-100), "23:59:59.9999999");
+        assert_eq!(format_time_100ns(-NANOS_PER_DAY), "00:00:00.0000000");
+        assert_eq!(format_time_100ns(NANOS_PER_DAY), "00:00:00.0000000");
+        assert_eq!(format_time_100ns(NANOS_PER_DAY + 100), "00:00:00.0000001");
+        assert_eq!(
+            format_time_100ns(2 * NANOS_PER_DAY + 3_600_000_000_000 + 500),
+            "01:00:00.0000005"
+        );
     }
 }

@@ -1,11 +1,14 @@
 """Unit tests for MSSQL sync and async drivers, loopback wire execution, and leases."""
 
 import asyncio
+import datetime
 import gc
 import inspect
 import socket
 import struct
+import uuid
 import weakref
+from decimal import Decimal
 from typing import Any, Literal, Self, cast
 from unittest.mock import AsyncMock, Mock
 
@@ -1399,3 +1402,55 @@ def test_mssql_stream_arrow_batches_native_and_driver_defaults_match(native_cls:
     native_default = inspect.signature(native_cls.stream_arrow_batches).parameters["batch_size"].default
     driver_default = inspect.signature(driver_cls.stream_arrow_batches).parameters["batch_size"].default
     assert native_default == driver_default == 65_536
+
+
+@pytest.mark.parametrize("threshold_rows", [0, 10])
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_mssql_driver_typed_arrow_export_decimal_time_uuid(
+    mode: Literal["sync", "async"],
+    threshold_rows: int,
+) -> None:
+    """Verify MSSQL TDS Decimaln, Timen(7), and Guid export as typed Arrow Decimal128, Time64(ns), and arrow.uuid."""
+    u1 = uuid.UUID("01020304-0506-0708-090a-0b0c0d0e0f10")
+    u2 = uuid.UUID("f1e2d3c4-b5a6-9788-7766-554433221100")
+    server = LoopbackTdsServer()
+    driver: Any = SyncMSSQLDriver(server.dsn) if mode == "sync" else AsyncMSSQLDriver(server.dsn)
+    try:
+        with await settle(mode, driver.select_to_arrow("SELECT_TYPED_ARROW", threshold_rows=threshold_rows)) as cursor:
+            assert isinstance(cursor, ArrowCursor)
+            assert cursor.used_shm is (threshold_rows == 0)
+            assert cursor.row_count == 3
+            assert cursor.columns == ["amount", "event_time", "item_id"]
+
+            table = cursor.to_pyarrow()
+            amount_field = table.schema.field("amount")
+            assert amount_field.type == pa.decimal128(9, 4)
+            assert table["amount"].to_pylist() == [Decimal("12345.6789"), Decimal("-9876.5432"), None]
+
+            time_field = table.schema.field("event_time")
+            assert time_field.type == pa.time64("ns")
+            assert table["event_time"].cast(pa.int64()).to_pylist() == [
+                45_296_123_456_700,
+                86_399_999_999_900,
+                None,
+            ]
+            assert table["event_time"].to_pylist() == [
+                datetime.time(12, 34, 56, 123456),
+                datetime.time(23, 59, 59, 999999),
+                None,
+            ]
+
+            uuid_field = table.schema.field("item_id")
+            assert uuid_field.type == pa.uuid()
+            assert uuid_field.type.storage_type == pa.binary(16)
+            assert uuid_field.type.extension_name == "arrow.uuid"
+            assert table["item_id"].to_pylist() == [u1, u2, None]
+            assert table["item_id"].combine_chunks().storage.to_pylist() == [u1.bytes, u2.bytes, None]
+
+            stream_table = pa.ipc.open_stream(pa.py_buffer(cursor.buffer_view())).read_all()
+            assert stream_table.schema == table.schema
+            assert stream_table.equals(table)
+            assert stream_table["item_id"].to_pylist() == [u1, u2, None]
+    finally:
+        await settle(mode, driver.close())
+        server.close()
