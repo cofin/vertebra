@@ -3,6 +3,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::ops::Range;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -27,12 +28,13 @@ use vertebra_core::TlsProfile;
 use vertebra_core::util::{constant_time_eq, url_is_local_endpoint};
 
 use crate::signing::{
-    SigningError, cached_rsa_signing_key, format_host_with_port, parse_unix_timestamp,
-    rfc3986_encode, sign_rsa_pkcs1_sha256, url_origin_matches, validate_expires_in_secs,
+    MAX_CONTROL_PLANE_RESPONSE_BYTES, SigningError, cached_rsa_signing_key, format_host_with_port,
+    parse_unix_timestamp, read_bounded_response_bytes, rfc3986_encode, sign_rsa_pkcs1_sha256,
+    url_origin_matches, validate_expires_in_secs,
 };
 use crate::store::{
     HttpTimeoutConfig, MultipartCondition, StorageError, redact_url_for_error, select_http_client,
-    validate_tls_profile_endpoint,
+    validate_object_path, validate_tls_profile_endpoint,
 };
 
 pub use crate::store::{R2_UNIFORM_PART_SIZE, chunk_uniform_parts};
@@ -49,6 +51,102 @@ pub fn sha256_base64(body: &[u8]) -> String {
     hasher.update(body);
     BASE64_STANDARD.encode(hasher.finalize())
 }
+
+/// Access permission for a dynamic object-scoped OCI Pre-Authenticated Request (PAR).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OciParAccessType {
+    ObjectRead,
+    ObjectWrite,
+    ObjectReadWrite,
+}
+
+impl OciParAccessType {
+    pub const fn as_oci_str(self) -> &'static str {
+        match self {
+            Self::ObjectRead => "ObjectRead",
+            Self::ObjectWrite => "ObjectWrite",
+            Self::ObjectReadWrite => "ObjectReadWrite",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, StorageError> {
+        match raw.trim() {
+            "ObjectRead" => Ok(Self::ObjectRead),
+            "ObjectWrite" => Ok(Self::ObjectWrite),
+            "ObjectReadWrite" => Ok(Self::ObjectReadWrite),
+            other => Err(StorageError::InvalidInput(format!(
+                "unsupported OCI PAR access_type `{other}`; expected ObjectRead, ObjectWrite, or ObjectReadWrite"
+            ))),
+        }
+    }
+
+    pub fn from_http_method(method: &str) -> Result<Self, StorageError> {
+        match method.trim().to_ascii_uppercase().as_str() {
+            "GET" | "HEAD" => Ok(Self::ObjectRead),
+            "PUT" | "POST" => Ok(Self::ObjectWrite),
+            other => Err(StorageError::InvalidInput(format!(
+                "unsupported HTTP method `{other}` for dynamic OCI PAR; expected GET, HEAD, PUT, or POST"
+            ))),
+        }
+    }
+}
+
+/// Metadata and presigned URL returned when creating a dynamic OCI Pre-Authenticated Request (PAR).
+#[derive(Clone, PartialEq, Eq)]
+pub struct OciParResult {
+    pub id: String,
+    pub name: String,
+    pub access_uri: String,
+    pub url: String,
+    pub object_name: String,
+    pub access_type: String,
+    pub time_created: Option<String>,
+    pub time_expires: String,
+}
+
+impl fmt::Debug for OciParResult {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OciParResult")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("access_uri", &"<redacted>")
+            .field("url", &"<redacted>")
+            .field("object_name", &self.object_name)
+            .field("access_type", &self.access_type)
+            .field("time_created", &self.time_created)
+            .field("time_expires", &self.time_expires)
+            .finish()
+    }
+}
+
+#[derive(Serialize)]
+struct OciCreateParRequest<'a> {
+    name: &'a str,
+    #[serde(rename = "objectName")]
+    object_name: &'a str,
+    #[serde(rename = "accessType")]
+    access_type: &'a str,
+    #[serde(rename = "timeExpires")]
+    time_expires: &'a str,
+}
+
+#[derive(Deserialize)]
+struct OciCreateParResponse {
+    id: String,
+    name: String,
+    #[serde(rename = "accessUri")]
+    access_uri: String,
+    #[serde(rename = "objectName", default)]
+    object_name: Option<String>,
+    #[serde(rename = "accessType")]
+    access_type: String,
+    #[serde(rename = "timeCreated", default)]
+    time_created: Option<String>,
+    #[serde(rename = "timeExpires")]
+    time_expires: String,
+}
+
+static OCI_PAR_NAME_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Configuration for building an OCI Object Storage Pre-Authenticated Request (PAR) URL.
 #[derive(Clone, PartialEq, Eq)]
@@ -656,6 +754,55 @@ fn is_cleartext_http_endpoint(endpoint: &str) -> bool {
             .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"))
 }
 
+fn is_dot_or_encoded_dot_segment(seg: &str) -> bool {
+    seg == "."
+        || seg == ".."
+        || seg.eq_ignore_ascii_case("%2e")
+        || seg.eq_ignore_ascii_case("%2e%2e")
+        || seg.eq_ignore_ascii_case(".%2e")
+        || seg.eq_ignore_ascii_case("%2e.")
+}
+
+fn validate_and_join_oci_par_access_uri(
+    endpoint: &str,
+    raw_access_uri: &str,
+) -> Result<(String, String), StorageError> {
+    let invalid_err = || {
+        StorageError::Signing(
+            "OCI CreatePreauthenticatedRequest returned an invalid accessUri; expected /p/... relative path"
+                .to_string(),
+        )
+    };
+    let access_uri = raw_access_uri.trim().to_string();
+    let Some(rest) = access_uri.strip_prefix("/p/") else {
+        return Err(invalid_err());
+    };
+    if rest.is_empty()
+        || rest.starts_with('/')
+        || access_uri.contains("://")
+        || access_uri
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '?' | '#' | '\\'))
+    {
+        return Err(invalid_err());
+    }
+    if access_uri.split('/').any(is_dot_or_encoded_dot_segment) {
+        return Err(invalid_err());
+    }
+    let base = Url::parse(endpoint).map_err(|_| invalid_err())?;
+    let url = format!("{endpoint}{access_uri}");
+    let joined = Url::parse(&url).map_err(|_| invalid_err())?;
+    let expected_prefix = format!("{}/p/", base.path().trim_end_matches('/'));
+    if !url_origin_matches(&joined, &base)
+        || joined.query().is_some()
+        || joined.fragment().is_some()
+        || !joined.path().starts_with(&expected_prefix)
+    {
+        return Err(invalid_err());
+    }
+    Ok((access_uri, url))
+}
+
 impl OciObjectStore {
     pub fn new(
         namespace: String,
@@ -688,12 +835,45 @@ impl OciObjectStore {
         tls_profile: TlsProfile,
         timeouts: HttpTimeoutConfig,
     ) -> Result<Self, StorageError> {
-        let resolved_endpoint = endpoint
+        let namespace = namespace.trim().to_string();
+        if namespace.is_empty() {
+            return Err(StorageError::InvalidInput(
+                "empty OCI namespace".to_string(),
+            ));
+        }
+        let bucket = bucket.trim().to_string();
+        if bucket.is_empty() {
+            return Err(StorageError::InvalidInput("empty OCI bucket".to_string()));
+        }
+        let region = region.trim().to_string();
+        let explicit_endpoint = endpoint
             .map(|ep| ep.trim().to_string())
-            .filter(|ep| !ep.is_empty())
-            .unwrap_or_else(|| format!("https://objectstorage.{region}.oraclecloud.com"))
-            .trim_end_matches('/')
-            .to_string();
+            .filter(|ep| !ep.is_empty());
+        let resolved_endpoint = match explicit_endpoint {
+            Some(ep) => ep.trim_end_matches('/').to_string(),
+            None => {
+                if region.is_empty() {
+                    return Err(StorageError::InvalidInput("empty OCI region".to_string()));
+                }
+                format!("https://objectstorage.{region}.oraclecloud.com")
+            }
+        };
+        let parsed_endpoint = Url::parse(&resolved_endpoint).map_err(|e| {
+            StorageError::InvalidInput(format!(
+                "invalid OCI endpoint `{}`: {e}",
+                redact_url_for_error(&resolved_endpoint)
+            ))
+        })?;
+        if !matches!(parsed_endpoint.scheme(), "http" | "https")
+            || parsed_endpoint.host_str().is_none_or(str::is_empty)
+            || parsed_endpoint.query().is_some()
+            || parsed_endpoint.fragment().is_some()
+        {
+            return Err(StorageError::InvalidInput(format!(
+                "OCI endpoint `{}` must use http:// or https:// with a valid host and no query or fragment",
+                redact_url_for_error(&resolved_endpoint)
+            )));
+        }
         validate_tls_profile_endpoint(tls_profile, allow_http, Some(resolved_endpoint.as_str()))?;
         if is_cleartext_http_endpoint(&resolved_endpoint)
             && !allow_http
@@ -745,6 +925,118 @@ impl OciObjectStore {
             "{}/p/{encoded_tok}/n/{}/b/{}/o/{encoded_name}",
             self.endpoint, self.namespace, self.bucket
         )
+    }
+
+    pub fn par_create_url(&self) -> String {
+        format!(
+            "{}/n/{}/b/{}/p/",
+            self.endpoint,
+            rfc3986_encode(&self.namespace, true),
+            rfc3986_encode(&self.bucket, true)
+        )
+    }
+
+    /// Create a dynamic object-scoped, time-bounded OCI Pre-Authenticated Request via `POST /n/{ns}/b/{bucket}/p/`.
+    pub async fn create_par(
+        &self,
+        object_path: &str,
+        access_type: OciParAccessType,
+        expires_in_secs: u64,
+        now_unix: i64,
+        name: Option<&str>,
+    ) -> Result<OciParResult, StorageError> {
+        if self.credentials.is_none() {
+            return Err(StorageError::InvalidInput(
+                "OCI Cavage credentials are required to create dynamic PARs".to_string(),
+            ));
+        }
+        validate_expires_in_secs(expires_in_secs).map_err(StorageError::from)?;
+        let normalized_path = validate_object_path(object_path)?;
+        let object_name = normalized_path.as_ref();
+
+        let expiry_unix = now_unix
+            .checked_add(expires_in_secs as i64)
+            .ok_or_else(|| {
+                StorageError::InvalidInput("OCI PAR expiry timestamp overflow".to_string())
+            })?;
+        let time_expires = parse_unix_timestamp(expiry_unix)
+            .map_err(StorageError::from)?
+            .format("%Y-%m-%dT%H:%M:%SZ")
+            .to_string();
+
+        let resolved_name = match name {
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    return Err(StorageError::InvalidInput(
+                        "OCI PAR name must not be empty".to_string(),
+                    ));
+                }
+                trimmed.to_string()
+            }
+            None => {
+                let seq = OCI_PAR_NAME_SEQ.fetch_add(1, Ordering::Relaxed);
+                format!("vtb-par-{now_unix}-{seq}")
+            }
+        };
+
+        let create_url = self.par_create_url();
+        let payload = OciCreateParRequest {
+            name: &resolved_name,
+            object_name,
+            access_type: access_type.as_oci_str(),
+            time_expires: &time_expires,
+        };
+        let resp = self
+            .send_json_post(&create_url, &payload, None, &[])
+            .await
+            .map_err(StorageError::from)?;
+        let status = resp.status();
+        if status != reqwest::StatusCode::OK && status != reqwest::StatusCode::CREATED {
+            return Err(StorageError::Signing(format!(
+                "OCI CreatePreauthenticatedRequest failed with HTTP {status}"
+            )));
+        }
+
+        let body_bytes = read_bounded_response_bytes(
+            resp,
+            MAX_CONTROL_PLANE_RESPONSE_BYTES,
+            "OCI CreatePreauthenticatedRequest",
+        )
+        .await
+        .map_err(StorageError::Signing)?;
+        let parsed: OciCreateParResponse = serde_json::from_slice(&body_bytes).map_err(|e| {
+            StorageError::Signing(format!(
+                "invalid OCI CreatePreauthenticatedRequest JSON: {e}"
+            ))
+        })?;
+        let (access_uri, url) =
+            validate_and_join_oci_par_access_uri(&self.endpoint, &parsed.access_uri)?;
+        if parsed.id.trim().is_empty()
+            || parsed.name.trim().is_empty()
+            || parsed.access_type.trim().is_empty()
+            || parsed.time_expires.trim().is_empty()
+        {
+            return Err(StorageError::Signing(
+                "OCI CreatePreauthenticatedRequest response is missing required metadata fields"
+                    .to_string(),
+            ));
+        }
+
+        let returned_object = parsed
+            .object_name
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| object_name.to_string());
+        Ok(OciParResult {
+            id: parsed.id,
+            name: parsed.name,
+            access_uri,
+            url,
+            object_name: returned_object,
+            access_type: parsed.access_type,
+            time_created: parsed.time_created,
+            time_expires: parsed.time_expires,
+        })
     }
 
     fn build_list_url(&self, delimiter: bool, prefix: Option<&str>, start: Option<&str>) -> String {
@@ -1659,6 +1951,41 @@ impl MultipartUpload for OciMultipartUpload {
     }
 }
 
+/// Create a dynamic object-scoped OCI Pre-Authenticated Request without constructing an `ObjectStoreEngine`.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Standalone pure-Rust OCI dynamic PAR helper accepts explicit backend coordinates, Cavage credentials, TLS profile, and timeouts"
+)]
+pub async fn create_oci_par(
+    namespace: &str,
+    bucket: &str,
+    region: &str,
+    endpoint: Option<&str>,
+    credentials: &OciCavageCredentials,
+    object_path: &str,
+    access_type: OciParAccessType,
+    expires_in_secs: u64,
+    now_unix: i64,
+    name: Option<&str>,
+    allow_http: bool,
+    tls_profile: TlsProfile,
+    timeouts: HttpTimeoutConfig,
+) -> Result<OciParResult, StorageError> {
+    let store = OciObjectStore::new_with_allow_http(
+        namespace.to_string(),
+        bucket.to_string(),
+        region.to_string(),
+        endpoint.map(str::to_string),
+        Some(credentials.clone()),
+        allow_http,
+        tls_profile,
+        timeouts,
+    )?;
+    store
+        .create_par(object_path, access_type, expires_in_secs, now_unix, name)
+        .await
+}
+
 #[cfg(test)]
 mod tests {
     use object_store::ObjectStoreExt;
@@ -1824,5 +2151,164 @@ mod tests {
             matches!(rustls_err, Some(rustls::Error::PeerIncompatible(_))),
             "expected TLS protocol incompatibility error from TLS 1.2 server, got: {server_err}"
         );
+    }
+
+    #[tokio::test]
+    async fn oci_par_access_type_and_fail_closed_validation() {
+        assert_eq!(
+            OciParAccessType::parse("ObjectRead").unwrap(),
+            OciParAccessType::ObjectRead
+        );
+        assert_eq!(
+            OciParAccessType::parse("ObjectWrite").unwrap(),
+            OciParAccessType::ObjectWrite
+        );
+        assert_eq!(
+            OciParAccessType::parse("ObjectReadWrite").unwrap(),
+            OciParAccessType::ObjectReadWrite
+        );
+        assert!(OciParAccessType::parse("AnyObjectRead").is_err());
+        assert_eq!(
+            OciParAccessType::from_http_method("get").unwrap(),
+            OciParAccessType::ObjectRead
+        );
+        assert_eq!(
+            OciParAccessType::from_http_method("HEAD").unwrap(),
+            OciParAccessType::ObjectRead
+        );
+        assert_eq!(
+            OciParAccessType::from_http_method("PUT").unwrap(),
+            OciParAccessType::ObjectWrite
+        );
+        assert_eq!(
+            OciParAccessType::from_http_method("post").unwrap(),
+            OciParAccessType::ObjectWrite
+        );
+        assert!(OciParAccessType::from_http_method("DELETE").is_err());
+
+        let unauth = OciObjectStore::new(
+            "ns 1".to_string(),
+            "bkt 1".to_string(),
+            "us-ashburn-1".to_string(),
+            Some("https://objectstorage.us-ashburn-1.oraclecloud.com".to_string()),
+            None,
+            TlsProfile::Compatible,
+            HttpTimeoutConfig::default(),
+        )
+        .expect("unauth store");
+        assert_eq!(
+            unauth.par_create_url(),
+            "https://objectstorage.us-ashburn-1.oraclecloud.com/n/ns%201/b/bkt%201/p/"
+        );
+        assert!(matches!(
+            unauth
+                .create_par(
+                    "a/b.txt",
+                    OciParAccessType::ObjectRead,
+                    600,
+                    1_700_000_000,
+                    None
+                )
+                .await,
+            Err(StorageError::InvalidInput(_))
+        ));
+
+        for (ns, bkt, region, ep) in [
+            ("   ", "bkt", "us-ashburn-1", None),
+            ("ns", "  ", "us-ashburn-1", None),
+            ("ns", "bkt", "   ", None),
+            ("ns", "bkt", "us-ashburn-1", Some("ftp://bad.example.com")),
+            (
+                "ns",
+                "bkt",
+                "us-ashburn-1",
+                Some("https://oci.example.com?foo=bar"),
+            ),
+            (
+                "ns",
+                "bkt",
+                "us-ashburn-1",
+                Some("https://oci.example.com#frag"),
+            ),
+        ] {
+            assert!(
+                matches!(
+                    OciObjectStore::new(
+                        ns.to_string(),
+                        bkt.to_string(),
+                        region.to_string(),
+                        ep.map(str::to_string),
+                        None,
+                        TlsProfile::Compatible,
+                        HttpTimeoutConfig::default(),
+                    ),
+                    Err(StorageError::InvalidInput(_))
+                ),
+                "expected InvalidInput for ({ns:?}, {bkt:?}, {region:?}, {ep:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn oci_par_access_uri_confinement_and_debug_redaction() {
+        let ep = "https://objectstorage.us-ashburn-1.oraclecloud.com";
+        let (uri, joined) =
+            validate_and_join_oci_par_access_uri(ep, "/p/secret-tok/n/ns1/b/bkt1/o/a/b.parquet")
+                .expect("valid /p/ accessUri");
+        assert_eq!(uri, "/p/secret-tok/n/ns1/b/bkt1/o/a/b.parquet");
+        assert_eq!(
+            joined,
+            "https://objectstorage.us-ashburn-1.oraclecloud.com/p/secret-tok/n/ns1/b/bkt1/o/a/b.parquet"
+        );
+
+        let prefixed_ep = "https://proxy.example.com/oci";
+        let (_, prefixed_joined) = validate_and_join_oci_par_access_uri(
+            prefixed_ep,
+            "/p/secret-tok/n/ns1/b/bkt1/o/item.bin",
+        )
+        .expect("valid /p/ accessUri with endpoint prefix");
+        assert_eq!(
+            prefixed_joined,
+            "https://proxy.example.com/oci/p/secret-tok/n/ns1/b/bkt1/o/item.bin"
+        );
+
+        for bad_uri in [
+            "/p/../n/ns/b/bkt/o/other",
+            "/p/%2e%2e/admin",
+            "/p/%2E%2e/admin",
+            "/p/.%2e/admin",
+            "/p/%2e./admin",
+            "/p/./n/ns/b/bkt/o/other",
+            "/p/%2e/n/ns/b/bkt/o/other",
+            "/p/",
+            "/p//empty-tok/n/ns/b/bkt/o/a",
+            "/p/tok?foo=bar#frag",
+            "/p/tok?foo=bar",
+            "/p/tok#frag",
+            "/p/\\evil.example",
+            "https://evil.example/p/tok/n/ns/b/bkt/o/a",
+        ] {
+            assert!(
+                matches!(
+                    validate_and_join_oci_par_access_uri(ep, bad_uri),
+                    Err(StorageError::Signing(_))
+                ),
+                "expected accessUri rejection for {bad_uri:?}"
+            );
+        }
+
+        let par = OciParResult {
+            id: "par-1".to_string(),
+            name: "p1".to_string(),
+            access_uri: "/p/super-secret-par-tok/n/ns1/b/bkt1/o/a.bin".to_string(),
+            url: format!("{ep}/p/super-secret-par-tok/n/ns1/b/bkt1/o/a.bin"),
+            object_name: "a.bin".to_string(),
+            access_type: "ObjectRead".to_string(),
+            time_created: None,
+            time_expires: "2026-01-01T00:00:00Z".to_string(),
+        };
+        let dbg = format!("{par:?}");
+        assert!(!dbg.contains("super-secret-par-tok"));
+        assert!(dbg.contains("<redacted>"));
     }
 }

@@ -22,8 +22,12 @@ __all__ = [
     "assemble_gcs_iam_v4_url",
     "build_gcs_v4_canonical_request",
     "chunk_r2_uniform_parts",
+    "create_oci_par",
+    "create_oci_par_async",
     "sign_aws_sigv4_headers",
     "sign_azure_sas_url",
+    "sign_azure_user_delegation_sas_url",
+    "sign_azure_user_delegation_sas_url_async",
     "sign_gcs_v4_iam_url",
     "sign_gcs_v4_iam_url_async",
     "sign_hmac_url",
@@ -31,6 +35,7 @@ __all__ = [
     "sign_oci_par_url",
     "sign_s3_v4_url",
     "verify_azure_sas_url",
+    "verify_azure_user_delegation_sas_url",
     "verify_gcs_v4_url",
     "verify_hmac_url",
     "verify_oci_par_url",
@@ -239,6 +244,22 @@ class SyncObjectStore:
         prefix: str | None = None,
     ) -> tuple[list[ObjectMeta], list[str]]: ...
     def list(self, prefix: str | None = None) -> list[ObjectMeta]: ...
+    def sign_azure_user_delegation_sas(
+        self,
+        method: str,
+        blob_path: str,
+        expires_in_secs: int = 3600,
+        timestamp: int | None = None,
+    ) -> str: ...
+    def create_oci_par(
+        self,
+        object_path: str,
+        *,
+        access_type: str = "ObjectRead",
+        expires_in_secs: int = 3600,
+        timestamp: int | None = None,
+        name: str | None = None,
+    ) -> tuple[str, str, str, str, str, str, str | None, str]: ...
 
 @final
 class AsyncObjectStore:
@@ -348,6 +369,22 @@ class AsyncObjectStore:
         self,
         prefix: str | None = None,
     ) -> TaskAwaitable: ...
+    def sign_azure_user_delegation_sas(
+        self,
+        method: str,
+        blob_path: str,
+        expires_in_secs: int = 3600,
+        timestamp: int | None = None,
+    ) -> TaskAwaitable: ...
+    def create_oci_par(
+        self,
+        object_path: str,
+        *,
+        access_type: str = "ObjectRead",
+        expires_in_secs: int = 3600,
+        timestamp: int | None = None,
+        name: str | None = None,
+    ) -> TaskAwaitable: ...
 
 def sign_hmac_url(
     base_url: str,
@@ -373,6 +410,7 @@ def sign_s3_v4_url(
     timestamp: int | None = None,
     endpoint: str | None = None,
     virtual_hosted_style: bool = False,
+    session_token: str | None = None,
 ) -> str: ...
 def verify_s3_v4_url(
     bucket: str,
@@ -384,6 +422,7 @@ def verify_s3_v4_url(
     timestamp: int,
     endpoint: str | None = None,
     virtual_hosted_style: bool = False,
+    session_token: str | None = None,
 ) -> bool: ...
 def sign_gcs_v4_iam_url(
     bucket: str,
@@ -434,6 +473,40 @@ def sign_azure_sas_url(
     timestamp: int | None = None,
     endpoint: str | None = None,
 ) -> str: ...
+def sign_azure_user_delegation_sas_url(
+    account: str,
+    container: str,
+    method: str,
+    blob_path: str,
+    expires_in_secs: int = 3600,
+    timestamp: int | None = None,
+    *,
+    tenant_id: str | None = None,
+    client_id: str | None = None,
+    client_secret: str | None = None,
+    access_token: str | None = None,
+    endpoint: str | None = None,
+    token_endpoint: str | None = None,
+    allow_http: bool = False,
+    tls_profile: str = "compatible",
+) -> str: ...
+def sign_azure_user_delegation_sas_url_async(
+    account: str,
+    container: str,
+    method: str,
+    blob_path: str,
+    expires_in_secs: int = 3600,
+    timestamp: int | None = None,
+    *,
+    tenant_id: str | None = None,
+    client_id: str | None = None,
+    client_secret: str | None = None,
+    access_token: str | None = None,
+    endpoint: str | None = None,
+    token_endpoint: str | None = None,
+    allow_http: bool = False,
+    tls_profile: str = "compatible",
+) -> TaskAwaitable: ...
 def verify_gcs_v4_url(
     bucket: str,
     service_account_email: str,
@@ -450,6 +523,21 @@ def verify_azure_sas_url(
     account: str,
     container: str,
     access_key: str,
+    method: str,
+    signed_url: str,
+    timestamp: int | None = None,
+    endpoint: str | None = None,
+) -> bool: ...
+def verify_azure_user_delegation_sas_url(
+    account: str,
+    container: str,
+    signed_oid: str,
+    signed_tid: str,
+    signed_start: str,
+    signed_expiry: str,
+    signed_service: str,
+    signed_version: str,
+    value_b64: str,
     method: str,
     signed_url: str,
     timestamp: int | None = None,
@@ -491,6 +579,42 @@ def sign_oci_par_url(
     expires_in_secs: int = 3600,
     endpoint: str | None = None,
 ) -> str: ...
+def create_oci_par(
+    namespace: str,
+    bucket: str,
+    region: str,
+    tenancy_ocid: str,
+    user_ocid: str,
+    fingerprint: str,
+    private_key_pem: str,
+    object_path: str,
+    *,
+    access_type: str = "ObjectRead",
+    expires_in_secs: int = 3600,
+    timestamp: int | None = None,
+    name: str | None = None,
+    endpoint: str | None = None,
+    allow_http: bool = False,
+    tls_profile: str = "compatible",
+) -> tuple[str, str, str, str, str, str, str | None, str]: ...
+def create_oci_par_async(
+    namespace: str,
+    bucket: str,
+    region: str,
+    tenancy_ocid: str,
+    user_ocid: str,
+    fingerprint: str,
+    private_key_pem: str,
+    object_path: str,
+    *,
+    access_type: str = "ObjectRead",
+    expires_in_secs: int = 3600,
+    timestamp: int | None = None,
+    name: str | None = None,
+    endpoint: str | None = None,
+    allow_http: bool = False,
+    tls_profile: str = "compatible",
+) -> TaskAwaitable: ...
 def build_gcs_v4_canonical_request(
     bucket: str,
     service_account_email: str,

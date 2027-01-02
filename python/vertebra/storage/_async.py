@@ -4,13 +4,14 @@ import contextlib
 import functools
 from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Buffer, Iterable, Mapping, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Self, cast
+from typing import TYPE_CHECKING, Any, Literal, Self, cast
 
 import vertebra.storage as storage_pkg
 from vertebra._vertebra import AsyncGcpTokenCache, SyncGcpTokenCache
 from vertebra.storage._common import BaseObjectStore, arrow
 from vertebra.storage.config import ObjectMeta, PutResult, StorageConfig
 from vertebra.storage.files import AsyncReadableFile, AsyncWritableFile
+from vertebra.storage.signing import OciParResult
 from vertebra.utils.concurrency import checkpoint, run_sync, shield_cleanup
 
 if TYPE_CHECKING:
@@ -594,6 +595,43 @@ class AsyncObjectStore(BaseObjectStore["NativeAsyncObjectStore"]):
     async def presign_put(self, path: str, *, expires_in_secs: int = 3600, timestamp: int | None = None) -> str:
         """Asynchronously generate a presigned PUT URL via Rust Tokio awaitable without blocking the GIL."""
         return await self._presign_async(path, method="PUT", expires_in_secs=expires_in_secs, timestamp=timestamp)
+
+    async def create_oci_par(
+        self,
+        path: str,
+        *,
+        access_type: Literal["ObjectRead", "ObjectWrite", "ObjectReadWrite"] = "ObjectRead",
+        expires_in_secs: int = 3600,
+        timestamp: int | None = None,
+        name: str | None = None,
+    ) -> OciParResult:
+        """Asynchronously create a dynamic object-scoped, time-bounded OCI Pre-Authenticated Request."""
+        (
+            url,
+            par_id,
+            par_name,
+            access_uri,
+            object_name,
+            resolved_access,
+            time_created,
+            time_expires,
+        ) = await self._require_native().create_oci_par(
+            self._key(path),
+            access_type=access_type,
+            expires_in_secs=expires_in_secs,
+            timestamp=timestamp,
+            name=name,
+        )
+        return OciParResult(
+            url=url,
+            id=par_id,
+            name=par_name,
+            access_uri=access_uri,
+            object_name=object_name,
+            access_type=resolved_access,
+            time_created=time_created,
+            time_expires=time_expires,
+        )
 
     def _require_sync_native(self) -> "NativeSyncObjectStore":
         """Return a cached synchronous native handle for the currently open store."""

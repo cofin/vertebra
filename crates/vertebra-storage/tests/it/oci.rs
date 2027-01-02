@@ -1240,3 +1240,297 @@ async fn test_oci_conditional_multipart_commit_headers_and_conflict_mapping() {
     assert!(seen[0].contains("if-none-match: *"));
     assert!(seen[1].contains("if-match: stale-etag"));
 }
+
+#[tokio::test]
+async fn test_oci_dynamic_par_creation_cavage_and_validation() {
+    use _storage::oci::{OciParAccessType, create_oci_par};
+    use _storage::store::{BackendConfig, StorageError};
+    use aws_lc_rs::rsa::KeyPair as RsaKeyPair;
+    use aws_lc_rs::signature::{KeyPair as _, ParsedPublicKey, RSA_PKCS1_2048_8192_SHA256};
+    use base64::Engine;
+    use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+    use rustls::pki_types::PrivateKeyDer;
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock oci par server");
+    let addr = listener.local_addr().expect("addr");
+    let endpoint = format!("http://{addr}");
+    let captured: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let captured_srv = Arc::clone(&captured);
+
+    let server = tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let log = Arc::clone(&captured_srv);
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 16384];
+                let mut total = 0usize;
+                loop {
+                    let n = socket.read(&mut buf[total..]).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    total += n;
+                    if let Some(hdr_end) = buf[..total].windows(4).position(|w| w == b"\r\n\r\n") {
+                        let hdr_str = String::from_utf8_lossy(&buf[..hdr_end]);
+                        let cl = hdr_str
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.trim()
+                                    .eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse::<usize>().ok())?
+                            })
+                            .unwrap_or(0);
+                        if total >= hdr_end + 4 + cl {
+                            break;
+                        }
+                    }
+                }
+                let req = String::from_utf8_lossy(&buf[..total]).into_owned();
+                let (head, body) = req.split_once("\r\n\r\n").unwrap_or((req.as_str(), ""));
+                log.lock()
+                    .expect("lock")
+                    .push((head.to_string(), body.to_string()));
+
+                let parsed_body: serde_json::Value =
+                    serde_json::from_str(body).unwrap_or(serde_json::Value::Null);
+                let obj = parsed_body["objectName"].as_str().unwrap_or("");
+                let resp = if obj == "forbidden.parquet" {
+                    "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_string()
+                } else if obj == "evil-uri.parquet" {
+                    let json = serde_json::json!({
+                        "id": "par-evil",
+                        "name": parsed_body["name"],
+                        "accessUri": "https://evil.example/p/tok/n/ns1/b/bkt1/o/evil",
+                        "objectName": obj,
+                        "accessType": parsed_body["accessType"],
+                        "timeExpires": parsed_body["timeExpires"],
+                    })
+                    .to_string();
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}",
+                        json.len()
+                    )
+                } else {
+                    let json = serde_json::json!({
+                        "id": "par-id-001",
+                        "name": parsed_body["name"],
+                        "accessUri": format!("/p/dyn-tok-123/n/ns1/b/bkt1/o/{obj}"),
+                        "objectName": obj,
+                        "accessType": parsed_body["accessType"],
+                        "timeCreated": "2023-11-14T22:13:20Z",
+                        "timeExpires": parsed_body["timeExpires"],
+                    })
+                    .to_string();
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}",
+                        json.len()
+                    )
+                };
+                let _ = socket.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let creds = OciCavageCredentials {
+        tenancy_ocid: "ocid1.tenancy.oc1..aaaa".to_string(),
+        user_ocid: "ocid1.user.oc1..bbbb".to_string(),
+        fingerprint: "12:34:56:78:90:ab:cd:ef".to_string(),
+        private_key_pem: TEST_OCI_RSA_PEM.to_string(),
+    };
+    let now = 1_700_000_000_i64;
+
+    // 1. Construct via ObjectStoreEngine::from_url("oci://...")
+    let opts = HashMap::from([
+        ("endpoint".to_string(), endpoint.clone()),
+        ("region".to_string(), "us-ashburn-1".to_string()),
+        ("tenancy_ocid".to_string(), creds.tenancy_ocid.clone()),
+        ("user_ocid".to_string(), creds.user_ocid.clone()),
+        ("fingerprint".to_string(), creds.fingerprint.clone()),
+        ("private_key_pem".to_string(), creds.private_key_pem.clone()),
+    ]);
+    let from_url_engine =
+        ObjectStoreEngine::from_url("oci://bkt1@ns1", Some(&opts)).expect("oci from_url");
+    let res1 = from_url_engine
+        .create_oci_par(
+            "reports/q4.parquet",
+            OciParAccessType::ObjectRead,
+            900,
+            now,
+            Some("custom-par"),
+        )
+        .await
+        .expect("from_url create_oci_par");
+    assert_eq!(res1.id, "par-id-001");
+    assert_eq!(res1.name, "custom-par");
+    assert_eq!(
+        res1.access_uri,
+        "/p/dyn-tok-123/n/ns1/b/bkt1/o/reports/q4.parquet"
+    );
+    assert_eq!(
+        res1.url,
+        format!("{endpoint}/p/dyn-tok-123/n/ns1/b/bkt1/o/reports/q4.parquet")
+    );
+    assert_eq!(res1.object_name, "reports/q4.parquet");
+    assert_eq!(res1.access_type, "ObjectRead");
+    assert_eq!(res1.time_created.as_deref(), Some("2023-11-14T22:13:20Z"));
+    assert_eq!(res1.time_expires, "2023-11-14T22:28:20Z");
+
+    // Verify Cavage RSA-SHA256 signature on captured request.
+    let (head1, body1) = captured.lock().expect("lock")[0].clone();
+    assert!(head1.starts_with("POST /n/ns1/b/bkt1/p/ HTTP/1.1"));
+    let find_hdr = |name: &str| -> String {
+        head1
+            .lines()
+            .skip(1)
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                k.trim()
+                    .eq_ignore_ascii_case(name)
+                    .then(|| v.trim().to_string())
+            })
+            .unwrap_or_else(|| panic!("missing header {name}"))
+    };
+    let auth = find_hdr("authorization");
+    let date = find_hdr("date");
+    let host = find_hdr("host");
+    let x_sha = find_hdr("x-content-sha256");
+    let ct = find_hdr("content-type");
+    let cl = find_hdr("content-length");
+    assert_eq!(ct, "application/json");
+    assert_eq!(cl, body1.len().to_string());
+    assert_eq!(x_sha, sha256_base64(body1.as_bytes()));
+    let sig_b64 = auth
+        .split("signature=\"")
+        .nth(1)
+        .and_then(|s| s.strip_suffix('"'))
+        .expect("cavage signature");
+    let sig_bytes = BASE64_STANDARD.decode(sig_b64).expect("decode sig");
+    let signing_string = format!(
+        "(request-target): post /n/ns1/b/bkt1/p/\ndate: {date}\nhost: {host}\nx-content-sha256: {x_sha}\ncontent-type: {ct}\ncontent-length: {cl}"
+    );
+    let PrivateKeyDer::Pkcs8(der) =
+        vertebra_core::tls::parse_pem_private_key(TEST_OCI_RSA_PEM.as_bytes())
+            .expect("parse pem")
+            .expect("key")
+    else {
+        panic!("expected pkcs8");
+    };
+    let priv_key = RsaKeyPair::from_pkcs8(der.secret_pkcs8_der()).expect("rsa");
+    ParsedPublicKey::new(&RSA_PKCS1_2048_8192_SHA256, priv_key.public_key().as_ref())
+        .expect("pubkey")
+        .verify_sig(signing_string.as_bytes(), &sig_bytes)
+        .expect("Cavage RSA signature on POST /p/ must verify");
+
+    // 2. Construct via ObjectStoreEngine::new(BackendConfig::Oci { ... })
+    let new_engine = ObjectStoreEngine::new(BackendConfig::Oci {
+        bucket: "bkt1".to_string(),
+        namespace: "ns1".to_string(),
+        region: "us-ashburn-1".to_string(),
+        endpoint: Some(endpoint.clone()),
+        credentials: Some(creds.clone()),
+        tls_profile: vertebra_core::TlsProfile::Compatible,
+        timeouts: Default::default(),
+    })
+    .expect("oci new engine");
+    let res2 = new_engine
+        .create_oci_par(
+            "uploads/new.bin",
+            OciParAccessType::ObjectWrite,
+            600,
+            now,
+            None,
+        )
+        .await
+        .expect("BackendConfig::Oci create_oci_par");
+    assert_eq!(res2.access_type, "ObjectWrite");
+    assert!(res2.name.starts_with("vtb-par-1700000000-"));
+
+    // 3. Standalone create_oci_par helper
+    let res3 = create_oci_par(
+        "ns1",
+        "bkt1",
+        "us-ashburn-1",
+        Some(&endpoint),
+        &creds,
+        "standalone/item.bin",
+        OciParAccessType::ObjectReadWrite,
+        1200,
+        now,
+        None,
+        false,
+        vertebra_core::TlsProfile::Compatible,
+        Default::default(),
+    )
+    .await
+    .expect("standalone create_oci_par");
+    assert_eq!(res3.access_type, "ObjectReadWrite");
+
+    // 4. Negative paths: 403, malicious accessUri, unauthenticated OCI, non-OCI, bad expiry.
+    let err_403 = from_url_engine
+        .create_oci_par(
+            "forbidden.parquet",
+            OciParAccessType::ObjectRead,
+            600,
+            now,
+            None,
+        )
+        .await
+        .expect_err("403 must fail");
+    assert!(
+        matches!(err_403, StorageError::Signing(ref m) if m.contains("403") && !m.contains("BEGIN PRIVATE KEY"))
+    );
+
+    let err_evil = from_url_engine
+        .create_oci_par(
+            "evil-uri.parquet",
+            OciParAccessType::ObjectRead,
+            600,
+            now,
+            None,
+        )
+        .await
+        .expect_err("off-origin accessUri must be rejected");
+    assert!(matches!(err_evil, StorageError::Signing(ref m) if m.contains("accessUri")));
+
+    let unauth_engine = ObjectStoreEngine::new(BackendConfig::Oci {
+        bucket: "bkt1".to_string(),
+        namespace: "ns1".to_string(),
+        region: "us-ashburn-1".to_string(),
+        endpoint: Some(endpoint),
+        credentials: None,
+        tls_profile: vertebra_core::TlsProfile::Compatible,
+        timeouts: Default::default(),
+    })
+    .expect("unauth oci engine");
+    assert!(matches!(
+        unauth_engine
+            .create_oci_par("a.bin", OciParAccessType::ObjectRead, 600, now, None)
+            .await,
+        Err(StorageError::InvalidInput(_))
+    ));
+
+    let mem_engine = ObjectStoreEngine::new(BackendConfig::Memory).expect("mem");
+    assert!(matches!(
+        mem_engine
+            .create_oci_par("a.bin", OciParAccessType::ObjectRead, 600, now, None)
+            .await,
+        Err(StorageError::InvalidInput(_))
+    ));
+
+    for bad_exp in [0_u64, 604_801_u64] {
+        assert!(matches!(
+            from_url_engine
+                .create_oci_par("a.bin", OciParAccessType::ObjectRead, bad_exp, now, None)
+                .await,
+            Err(StorageError::InvalidInput(_))
+        ));
+    }
+
+    server.abort();
+}

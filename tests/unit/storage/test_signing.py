@@ -23,12 +23,16 @@ from vertebra.storage import (
     AsyncObjectStore,
     AzureConfig,
     GCSConfig,
+    MemoryConfig,
     OCIConfig,
+    OciParResult,
     R2Config,
     S3Config,
     SigningConfig,
     SyncObjectStore,
 )
+from vertebra.storage.signing import derive_signing_from_config
+from vertebra.typing import ImproperConfigurationError
 
 
 def test_signing_functions_default_to_current_utc_timestamp() -> None:
@@ -958,9 +962,14 @@ def test_verify_presigned_url_gcs_missing_key_raises_value_error() -> None:
         "sign_gcs_v4_iam_url_async",
         "sign_oci_cavage_headers",
         "sign_azure_sas_url",
+        "sign_azure_user_delegation_sas_url",
+        "sign_azure_user_delegation_sas_url_async",
         "verify_gcs_v4_url",
         "verify_azure_sas_url",
+        "verify_azure_user_delegation_sas_url",
         "verify_oci_par_url",
+        "create_oci_par",
+        "create_oci_par_async",
         "chunk_r2_uniform_parts",
         "sign_aws_sigv4_headers",
     ],
@@ -1209,3 +1218,615 @@ async def test_signer_concurrent_gcs_token_cache_init_and_sync_async_separation(
     assert await store._presign_async("obj", method="GET", expires_in_secs=3600, timestamp=1_700_000_000) == async_url
     assert len(sync_creations) == 1
     assert len(async_creations) == 1
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+async def test_s3_sts_session_token_derivation_backfill_and_presign(asynchronous: bool) -> None:
+    """Verify S3Config(session_token=...) propagates through derivation, backfill, presign, and verify."""
+    token = "IQoJb3JpZ2luX2VjE+abc/def=="
+    ts = 1_700_000_000
+    cfg = S3Config(
+        bucket="sts-bucket",
+        region="us-east-1",
+        access_key_id="ASIAIOSFODNN7EXAMPLE",
+        secret_access_key="wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+        session_token=token,
+    )
+    derived = derive_signing_from_config(cfg)
+    assert derived is not None
+    assert derived.session_token == token
+
+    if asynchronous:
+        async_store = AsyncObjectStore(cfg)
+        assert async_store.options["session_token"] == token
+        signed = await async_store.presign_get("models/v1.parquet", expires_in_secs=900, timestamp=ts)
+        verifier: SyncObjectStore | AsyncObjectStore = async_store
+    else:
+        sync_store = SyncObjectStore(cfg)
+        assert sync_store.options["session_token"] == token
+        signed = sync_store.presign_get("models/v1.parquet", expires_in_secs=900, timestamp=ts)
+        verifier = sync_store
+
+    assert "X-Amz-Security-Token=IQoJb3JpZ2luX2VjE%2Babc%2Fdef%3D%3D" in signed
+    assert signed.index("X-Amz-Expires=") < signed.index("X-Amz-Security-Token=") < signed.index("X-Amz-SignedHeaders=")
+    assert verifier.verify_presigned_url(signed, method="GET", timestamp=ts + 30) is True
+    assert verifier.verify_presigned_url(signed, method="PUT", timestamp=ts + 30) is False
+
+    stripped = signed.replace("&X-Amz-Security-Token=IQoJb3JpZ2luX2VjE%2Babc%2Fdef%3D%3D", "")
+    assert verifier.verify_presigned_url(stripped, method="GET", timestamp=ts + 30) is False
+    assert (
+        verifier.verify_presigned_url(
+            f"{signed}&X-Amz-Security-Token=dup",
+            method="GET",
+            timestamp=ts + 30,
+        )
+        is False
+    )
+
+    mismatched_store = SyncObjectStore(
+        S3Config(
+            bucket="sts-bucket",
+            region="us-east-1",
+            access_key_id="ASIAIOSFODNN7EXAMPLE",
+            secret_access_key="wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+            session_token="wrong-token",
+        )
+    )
+    assert mismatched_store.verify_presigned_url(signed, method="GET", timestamp=ts + 30) is False
+
+    backfilled = SyncObjectStore(
+        "s3://sts-bucket",
+        signing=SigningConfig(
+            provider="s3",
+            bucket="sts-bucket",
+            region="us-east-1",
+            access_key_id="ASIAIOSFODNN7EXAMPLE",
+            secret_access_key="wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+            session_token=token,
+        ),
+    )
+    assert backfilled.options["session_token"] == token
+
+
+def test_azure_config_token_endpoint_validation_and_signing_derivation() -> None:
+    """Verify AzureConfig validates token_endpoint policy and derives Entra or Shared Key SigningConfig."""
+    entra_cfg = AzureConfig(
+        container="datasets",
+        account="lakeacct",
+        tenant_id="tenant-1",
+        client_id="client-1",
+        client_secret="secret-1",
+        endpoint="http://127.0.0.1:4577",
+        token_endpoint="http://127.0.0.1:4577/oauth2/v2.0/token",
+    )
+    url, opts = entra_cfg.to_url_and_options()
+    assert url == "az://datasets"
+    assert opts["azure_token_endpoint"] == "http://127.0.0.1:4577/oauth2/v2.0/token"
+
+    derived_entra = derive_signing_from_config(entra_cfg)
+    assert derived_entra is not None
+    assert derived_entra.provider == "azure"
+    assert derived_entra.azure_access_key == ""
+    assert derived_entra.tenant_id == "tenant-1"
+    assert derived_entra.client_id == "client-1"
+    assert derived_entra.client_secret == "secret-1"
+    assert derived_entra.azure_token_endpoint == "http://127.0.0.1:4577/oauth2/v2.0/token"
+
+    az_key = base64.b64encode(b"0123456789abcdef0123456789abcdef").decode("ascii")
+    both_cfg = AzureConfig(
+        container="datasets",
+        account="lakeacct",
+        access_key=az_key,
+        tenant_id="tenant-1",
+        client_id="client-1",
+        client_secret="secret-1",
+    )
+    derived_shared = derive_signing_from_config(both_cfg)
+    assert derived_shared is not None
+    assert derived_shared.azure_access_key == az_key
+    assert derived_shared.tenant_id is None
+
+    with pytest.raises(ImproperConfigurationError, match="strict"):
+        AzureConfig(
+            container="datasets",
+            account="lakeacct",
+            tenant_id="tenant-1",
+            client_id="client-1",
+            client_secret="secret-1",
+            token_endpoint="http://127.0.0.1:4577/token",
+            tls_profile="strict",
+        )
+
+    with pytest.raises(ImproperConfigurationError, match="non-loopback"):
+        AzureConfig(
+            container="datasets",
+            account="lakeacct",
+            tenant_id="tenant-1",
+            client_id="client-1",
+            client_secret="secret-1",
+            token_endpoint="http://remote.example.com/token",
+        )
+
+    with pytest.raises(ImproperConfigurationError, match="non-loopback"):
+        AzureConfig(
+            container="datasets",
+            account="lakeacct",
+            endpoint="http://remote.example.com",
+        )
+
+    for blank_ep in ("", "   "):
+        with pytest.raises(ImproperConfigurationError, match="token_endpoint"):
+            AzureConfig(
+                container="datasets",
+                account="lakeacct",
+                tenant_id="tenant-1",
+                client_id="client-1",
+                client_secret="secret-1",
+                token_endpoint=blank_ep,
+            )
+
+    with pytest.raises(ImproperConfigurationError, match="token_endpoint"):
+        SyncObjectStore(
+            "az://datasets",
+            signing=SigningConfig(
+                provider="azure",
+                account="lakeacct",
+                container="datasets",
+                tenant_id="tenant-1",
+                client_id="client-1",
+                client_secret="secret-1",
+                endpoint="http://127.0.0.1:4577",
+                azure_token_endpoint="http://remote.example.com/token",
+            ),
+        )
+
+
+def test_storage_config_and_signing_repr_redacts_secrets() -> None:
+    """Verify repr() on SigningConfig, provider configs, and OciParResult redacts all secret fields."""
+    s3_cfg = S3Config(
+        bucket="bkt",
+        access_key_id="AKIA123",
+        secret_access_key="s3-super-secret",
+        session_token="sts-super-secret",
+    )
+    s3_repr = repr(s3_cfg)
+    assert "s3-super-secret" not in s3_repr
+    assert "sts-super-secret" not in s3_repr
+    assert "secret_access_key='<redacted>'" in s3_repr
+    assert "session_token='<redacted>'" in s3_repr
+
+    az_cfg = AzureConfig(
+        container="datasets",
+        account="lakeacct",
+        access_key="az-shared-key-secret",
+        sas_token="sv=2022-11-02&sig=az-sas-secret",
+        tenant_id="tenant-1",
+        client_id="client-1",
+        client_secret="entra-client-secret",
+    )
+    az_repr = repr(az_cfg)
+    for secret in ("az-shared-key-secret", "az-sas-secret", "entra-client-secret"):
+        assert secret not in az_repr
+    assert "access_key='<redacted>'" in az_repr
+    assert "sas_token='<redacted>'" in az_repr
+    assert "client_secret='<redacted>'" in az_repr
+
+    oci_cfg = OCIConfig(
+        bucket="bkt",
+        namespace="ns",
+        private_key_pem="-----BEGIN PRIVATE KEY-----\noci-secret-pem",
+        par_token="oci-par-tok-secret",
+        par_url_prefix="https://objectstorage.us-ashburn-1.oraclecloud.com/p/oci-prefix-secret/n/ns/b/bkt/o/",
+    )
+    oci_repr = repr(oci_cfg)
+    for secret in ("oci-secret-pem", "oci-par-tok-secret", "oci-prefix-secret"):
+        assert secret not in oci_repr
+    assert "private_key_pem='<redacted>'" in oci_repr
+    assert "par_token='<redacted>'" in oci_repr
+    assert "par_url_prefix='<redacted>'" in oci_repr
+
+    signing_cfg = SigningConfig(
+        provider="azure",
+        secret_access_key="sig-s3-secret",
+        session_token="sig-sts-secret",
+        hmac_secret="sig-hmac-secret",
+        private_key_pem="sig-pem-secret",
+        access_token="sig-access-token-secret",
+        azure_access_key="sig-az-key-secret",
+        client_secret="sig-entra-secret",
+        par_token="sig-par-secret",
+        par_url_prefix="https://example.com/p/sig-prefix-secret/n/ns/b/b/o/",
+    )
+    sig_repr = repr(signing_cfg)
+    for secret in (
+        "sig-s3-secret",
+        "sig-sts-secret",
+        "sig-hmac-secret",
+        "sig-pem-secret",
+        "sig-access-token-secret",
+        "sig-az-key-secret",
+        "sig-entra-secret",
+        "sig-par-secret",
+        "sig-prefix-secret",
+    ):
+        assert secret not in sig_repr
+    assert sig_repr.count("'<redacted>'") == 9
+
+    par_res = OciParResult(
+        url="https://objectstorage.us-ashburn-1.oraclecloud.com/p/par-bearer-secret/n/ns/b/bkt/o/a.bin",
+        id="par-1",
+        name="n1",
+        access_uri="/p/par-bearer-secret/n/ns/b/bkt/o/a.bin",
+        object_name="a.bin",
+        access_type="ObjectRead",
+        time_expires="2026-01-01T00:00:00Z",
+    )
+    par_repr = repr(par_res)
+    assert "par-bearer-secret" not in par_repr
+    assert "url='<redacted>'" in par_repr
+    assert "access_uri='<redacted>'" in par_repr
+
+
+async def test_azure_user_delegation_sas_sync_async_and_verify() -> None:
+    """Verify Azure Entra ID User Delegation SAS works across sync/async stores and fail-closed verification."""
+    udk_value_b64 = base64.b64encode(b"azure-py-udk-secret-key-32-bytes").decode("ascii")
+    ts = 1_700_000_000
+    skt = "2023-11-14T22:13:20Z"
+    ske = "2023-11-15T00:13:20Z"
+    token_calls = 0
+    udk_calls = 0
+    lock = threading.Lock()
+
+    class MockAzureHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            _ = (format, args)
+
+        def do_POST(self) -> None:
+            nonlocal token_calls, udk_calls
+            length = int(self.headers.get("Content-Length", "0"))
+            _ = self.rfile.read(length) if length > 0 else b""
+            with lock:
+                if self.path == "/oauth2/v2.0/token":
+                    token_calls += 1
+                    body = json.dumps(
+                        {"token_type": "Bearer", "expires_in": 3600, "access_token": f"tok-{token_calls}"}
+                    ).encode("utf-8")
+                    self._send(200, "application/json", body)
+                    return
+                if self.path == "/?restype=service&comp=userdelegationkey":
+                    udk_calls += 1
+                    xml = (
+                        '<?xml version="1.0" encoding="utf-8"?>'
+                        "<UserDelegationKey>"
+                        "<SignedOid>oid-py-1</SignedOid>"
+                        "<SignedTid>tid-py-1</SignedTid>"
+                        f"<SignedStart>{skt}</SignedStart>"
+                        f"<SignedExpiry>{ske}</SignedExpiry>"
+                        "<SignedService>b</SignedService>"
+                        "<SignedVersion>2022-11-02</SignedVersion>"
+                        f"<Value>{udk_value_b64}</Value>"
+                        "</UserDelegationKey>"
+                    ).encode()
+                    self._send(200, "application/xml", xml)
+                    return
+            self.send_response(404)
+            self.end_headers()
+
+        def _send(self, status: int, content_type: str, body: bytes) -> None:
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), MockAzureHandler)
+    base_url = f"http://127.0.0.1:{server.server_port}"
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+    thread.start()
+    try:
+        sync_store = SyncObjectStore.from_azure(
+            "datasets",
+            "lakeacct",
+            tenant_id="tenant-1",
+            client_id="client-1",
+            client_secret="secret-1",
+            endpoint=base_url,
+            token_endpoint=f"{base_url}/oauth2/v2.0/token",
+        )
+        get_url = sync_store.presign_get("reports/q4.parquet", expires_in_secs=900, timestamp=ts)
+        get_params = parse_qs(urlparse(get_url).query)
+        assert get_params["sv"] == ["2022-11-02"]
+        assert get_params["sp"] == ["r"]
+        assert get_params["skoid"] == ["oid-py-1"]
+        assert get_params["sktid"] == ["tid-py-1"]
+        assert get_params["sks"] == ["b"]
+        assert get_params["skv"] == ["2022-11-02"]
+
+        with pytest.raises(ValueError, match="delegation_key"):
+            sync_store.verify_presigned_url(get_url, method="GET", timestamp=ts + 30)
+
+        udk_tuple = ("oid-py-1", "tid-py-1", skt, ske, "b", "2022-11-02", udk_value_b64)
+        assert (
+            sync_store.verify_presigned_url(
+                get_url,
+                method="GET",
+                timestamp=ts + 30,
+                delegation_key=udk_tuple,
+            )
+            is True
+        )
+        assert (
+            sync_store.verify_presigned_url(
+                get_url,
+                method="PUT",
+                timestamp=ts + 30,
+                delegation_key=udk_tuple,
+            )
+            is False
+        )
+        assert (
+            native_storage_mod.verify_azure_user_delegation_sas_url(
+                "lakeacct",
+                "datasets",
+                *udk_tuple,
+                "GET",
+                get_url,
+                ts + 30,
+                base_url,
+            )
+            is True
+        )
+
+        async_store = AsyncObjectStore.from_azure(
+            "datasets",
+            "lakeacct",
+            tenant_id="tenant-1",
+            client_id="client-1",
+            client_secret="secret-1",
+            endpoint=base_url,
+            token_endpoint=f"{base_url}/oauth2/v2.0/token",
+        )
+        put_url = await async_store.presign_put("uploads/in.parquet", expires_in_secs=900, timestamp=ts)
+        assert parse_qs(urlparse(put_url).query)["sp"] == ["cw"]
+        assert (
+            async_store.verify_presigned_url(
+                put_url,
+                method="PUT",
+                timestamp=ts + 30,
+                delegation_key=udk_tuple,
+            )
+            is True
+        )
+        assert token_calls == 2
+        assert udk_calls == 2
+
+        get_url_cached = sync_store.presign_get("reports/q4-cached.parquet", expires_in_secs=900, timestamp=ts + 10)
+        put_url_cached = await async_store.presign_put(
+            "uploads/in-cached.parquet", expires_in_secs=900, timestamp=ts + 10
+        )
+        assert sync_store.verify_presigned_url(
+            get_url_cached, method="GET", timestamp=ts + 30, delegation_key=udk_tuple
+        )
+        assert async_store.verify_presigned_url(
+            put_url_cached, method="PUT", timestamp=ts + 30, delegation_key=udk_tuple
+        )
+        assert token_calls == 2
+        assert udk_calls == 2
+
+        bearer_signing = SigningConfig(
+            provider="azure",
+            account="lakeacct",
+            container="datasets",
+            access_token="standalone-entra-bearer",
+            endpoint=base_url,
+        )
+        standalone_sync = SyncObjectStore("memory://", signing=bearer_signing)
+        standalone_async = AsyncObjectStore("memory://", signing=bearer_signing)
+        sa_sync_url = standalone_sync.presign_get("standalone/a.parquet", expires_in_secs=900, timestamp=ts)
+        sa_async_url = await standalone_async.presign_put("standalone/b.parquet", expires_in_secs=900, timestamp=ts)
+        assert standalone_sync.verify_presigned_url(
+            sa_sync_url, method="GET", timestamp=ts + 30, delegation_key=udk_tuple
+        )
+        assert standalone_async.verify_presigned_url(
+            sa_async_url, method="PUT", timestamp=ts + 30, delegation_key=udk_tuple
+        )
+        assert token_calls == 2
+        assert udk_calls == 4
+
+        abfs_store = SyncObjectStore(
+            "abfs://datasets@lakeacct.dfs.core.windows.net",
+            options={
+                "tenant_id": "tenant-1",
+                "client_id": "client-1",
+                "client_secret": "secret-1",
+                "endpoint": base_url,
+                "azure_token_endpoint": f"{base_url}/oauth2/v2.0/token",
+            },
+            signing=SigningConfig(
+                provider="azure",
+                account="lakeacct",
+                container="datasets",
+                tenant_id="tenant-1",
+                client_id="client-1",
+                client_secret="secret-1",
+                endpoint=base_url,
+                azure_token_endpoint=f"{base_url}/oauth2/v2.0/token",
+            ),
+        )
+        assert abfs_store._signer is not None
+        assert abfs_store._signer._can_use_store_azure_udk() is True
+        adl_store = SyncObjectStore(
+            "adl://lakeacct.azuredatalakestore.net/datasets",
+            options={
+                "tenant_id": "tenant-1",
+                "client_id": "client-1",
+                "client_secret": "secret-1",
+                "endpoint": base_url,
+                "azure_token_endpoint": f"{base_url}/oauth2/v2.0/token",
+            },
+            signing=SigningConfig(
+                provider="azure",
+                account="lakeacct",
+                container="datasets",
+                tenant_id="tenant-1",
+                client_id="client-1",
+                client_secret="secret-1",
+                endpoint=base_url,
+                azure_token_endpoint=f"{base_url}/oauth2/v2.0/token",
+            ),
+        )
+        assert adl_store._signer is not None
+        assert adl_store._signer._can_use_store_azure_udk() is True
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)
+
+
+async def test_oci_dynamic_par_derivation_sync_async_and_static_precedence() -> None:
+    """Verify dynamic OCI PAR creation, sync/async presigning, and static PAR precedence."""
+    pem_key, _ = generate_rsa_key_pair_pem()
+    ts = 1_700_000_000
+    seen_requests: list[tuple[str, str, dict[str, Any]]] = []
+    lock = threading.Lock()
+
+    class MockOciParHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            _ = (format, args)
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            raw_body = self.rfile.read(length) if length > 0 else b"{}"
+            payload = json.loads(raw_body.decode("utf-8"))
+            with lock:
+                seen_requests.append((self.path, self.headers.get("Authorization", ""), payload))
+            obj = payload["objectName"]
+            resp = json.dumps(
+                {
+                    "id": "par-py-001",
+                    "name": payload["name"],
+                    "accessUri": f"/p/dyn-py-tok/n/myns/b/lakehouse/o/{obj}",
+                    "objectName": obj,
+                    "accessType": payload["accessType"],
+                    "timeCreated": "2023-11-14T22:13:20Z",
+                    "timeExpires": payload["timeExpires"],
+                }
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(resp)))
+            self.end_headers()
+            self.wfile.write(resp)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), MockOciParHandler)
+    endpoint = f"http://127.0.0.1:{server.server_port}"
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+    thread.start()
+    try:
+        dyn_cfg = OCIConfig(
+            bucket="lakehouse",
+            namespace="myns",
+            region="us-ashburn-1",
+            tenancy_ocid="ocid1.tenancy.oc1..aaaa",
+            user_ocid="ocid1.user.oc1..bbbb",
+            fingerprint="12:34:56:78:90:ab:cd:ef",
+            private_key_pem=pem_key,
+            endpoint=endpoint,
+        )
+        derived_dyn = derive_signing_from_config(dyn_cfg)
+        assert derived_dyn is not None
+        assert derived_dyn.provider == "oci"
+        assert derived_dyn.oci_dynamic_par is True
+
+        sync_store = SyncObjectStore(dyn_cfg)
+        get_url = sync_store.presign_get("reports/q4.parquet", expires_in_secs=900, timestamp=ts)
+        assert get_url == f"{endpoint}/p/dyn-py-tok/n/myns/b/lakehouse/o/reports/q4.parquet"
+
+        sync_par = sync_store.create_oci_par(
+            "reports/q4.parquet",
+            access_type="ObjectReadWrite",
+            expires_in_secs=1200,
+            timestamp=ts,
+            name="custom-py-par",
+        )
+        assert isinstance(sync_par, OciParResult)
+        assert sync_par.id == "par-py-001"
+        assert sync_par.name == "custom-py-par"
+        assert sync_par.access_type == "ObjectReadWrite"
+        assert sync_par.time_created == "2023-11-14T22:13:20Z"
+        assert sync_par.time_expires == "2023-11-14T22:33:20Z"
+
+        async_store = AsyncObjectStore(dyn_cfg)
+        put_url = await async_store.presign_put("uploads/new.parquet", expires_in_secs=600, timestamp=ts)
+        assert put_url == f"{endpoint}/p/dyn-py-tok/n/myns/b/lakehouse/o/uploads/new.parquet"
+        async_par = await async_store.create_oci_par(
+            "uploads/new.parquet",
+            access_type="ObjectWrite",
+            expires_in_secs=600,
+            timestamp=ts,
+        )
+        assert isinstance(async_par, OciParResult)
+        assert async_par.access_type == "ObjectWrite"
+
+        with pytest.raises(ValueError, match="unsupported HTTP method"):
+            sync_store.sign("reports/q4.parquet", method="DELETE", timestamp=ts)
+
+        both_cfg = OCIConfig(
+            bucket="lakehouse",
+            namespace="myns",
+            region="us-ashburn-1",
+            tenancy_ocid="ocid1.tenancy.oc1..aaaa",
+            user_ocid="ocid1.user.oc1..bbbb",
+            fingerprint="12:34:56:78:90:ab:cd:ef",
+            private_key_pem=pem_key,
+            par_token="static-tok-1",
+            endpoint=endpoint,
+        )
+        both_store = SyncObjectStore(both_cfg)
+        static_url = both_store.presign_get("reports/q4.parquet", expires_in_secs=600, timestamp=ts)
+        assert static_url == f"{endpoint}/p/static-tok-1/n/myns/b/lakehouse/o/reports%2Fq4.parquet"
+        dynamic_explicit = both_store.create_oci_par("reports/q4.parquet", expires_in_secs=600, timestamp=ts)
+        assert dynamic_explicit.url == f"{endpoint}/p/dyn-py-tok/n/myns/b/lakehouse/o/reports/q4.parquet"
+
+        assert len(seen_requests) == 5
+        for path, auth_hdr, body in seen_requests:
+            assert path == "/n/myns/b/lakehouse/p/"
+            assert auth_hdr.startswith('Signature version="1",')
+            assert "objectName" in body
+            assert "accessType" in body
+            assert "timeExpires" in body
+
+        disabled_dyn_signing = SigningConfig(
+            provider="oci",
+            bucket="lakehouse",
+            namespace="myns",
+            region="us-ashburn-1",
+            endpoint=endpoint,
+            oci_dynamic_par=False,
+        )
+        disabled_sync = SyncObjectStore(dyn_cfg, signing=disabled_dyn_signing)
+        disabled_async = AsyncObjectStore(dyn_cfg, signing=disabled_dyn_signing)
+        with pytest.raises(ValueError, match="PAR token"):
+            disabled_sync.presign_get("reports/q4.parquet", expires_in_secs=600, timestamp=ts)
+        with pytest.raises(ValueError, match="PAR token"):
+            await disabled_async.presign_get("reports/q4.parquet", expires_in_secs=600, timestamp=ts)
+        assert len(seen_requests) == 5
+
+        mem_sync = SyncObjectStore(MemoryConfig())
+        mem_async = AsyncObjectStore(MemoryConfig())
+        with pytest.raises(ValueError, match="OCI"):
+            mem_sync.create_oci_par("a.bin", expires_in_secs=600, timestamp=ts)
+        with pytest.raises(ValueError, match="OCI"):
+            await mem_async.create_oci_par("a.bin", expires_in_secs=600, timestamp=ts)
+
+        unauth_oci_cfg = OCIConfig(bucket="lakehouse", namespace="myns", region="us-ashburn-1", endpoint=endpoint)
+        unauth_sync = SyncObjectStore(unauth_oci_cfg)
+        unauth_async = AsyncObjectStore(unauth_oci_cfg)
+        with pytest.raises(ValueError, match="Cavage"):
+            unauth_sync.create_oci_par("a.bin", expires_in_secs=600, timestamp=ts)
+        with pytest.raises(ValueError, match="Cavage"):
+            await unauth_async.create_oci_par("a.bin", expires_in_secs=600, timestamp=ts)
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)

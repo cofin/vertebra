@@ -55,9 +55,11 @@ Import configs from `vertebra.storage`; `from_config` accepts the same config ty
 
 See [authentication and signing](storage-auth-and-signing.md) for provider credentials, and [RLS, CDC & Arrow Analytics](analytics-and-cdc.md) for rotating GCS bearer tokens in DuckDB httpfs queries.
 
-Backend addressing options:
+Backend addressing and enterprise signing options:
 
-- **S3**: Set `virtual_hosted_style=True` to put the bucket in the host subdomain for data requests and presigned URLs. Use `endpoint` for S3-compatible services, and add `allow_http=True` for local HTTP endpoints.
+- **S3**: Set `virtual_hosted_style=True` to put the bucket in the host subdomain for data requests and presigned URLs. Pass `session_token` for AWS STS / IRSA temporary credentials so SigV4 presigned URLs include `X-Amz-Security-Token`. Use `endpoint` for S3-compatible services, and add `allow_http=True` for local HTTP endpoints.
+- **Azure**: Pass `access_key` for Shared Key SAS, or pass Entra ID service principal credentials (`tenant_id`, `client_id`, `client_secret`, and optional `token_endpoint`) for cached `sv=2022-11-02` User Delegation SAS presigning.
+- **OCI**: Pass static `par_token` / `par_url_prefix` for zero-I/O PAR URLs, or pass Cavage signing credentials (`tenancy_ocid`, `user_ocid`, `fingerprint`, `private_key_pem` / `private_key_path`) to mint dynamic object-scoped, time-bounded PARs via `presign_get`, `presign_put`, or `create_oci_par` (returning `OciParResult`).
 - **R2**: `custom_domain` records your public hostname, while presigned URLs always target the R2 S3 API host because Cloudflare rejects presigned URLs on custom domains.
 - **HTTP/WebDAV**: Pass static `headers` on `HTTPConfig` to send them on every request.
 

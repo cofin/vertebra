@@ -5,7 +5,7 @@ chapter_id: ch06-storage-enterprise-signing
 title: "Add Azure Entra ID User Delegation Key cache and User Delegation SAS"
 description: "Implement pure-Rust Azure Entra ID User Delegation Key fetch (POST /?restype=service&comp=userdelegationkey), expiry-aware caching, sv=2022-11-02 User Delegation SAS signing and verification, and Python AzureConfig/SigningConfig/ObjectStoreSigner wiring."
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: behavior_tdd
 worksheet_format: full
@@ -39,7 +39,7 @@ plan_revision: 2
 plan_commit: "9e85026a8"
 claimed_by: null
 claimed_at: null
-commit: null
+commit: "d979a1354"
 sources:
   - id: ch06-spec
     resource: repo:.agents/bundles/specs/vdp-stacked-prs/chapters/ch06-storage-enterprise-signing/spec.md
