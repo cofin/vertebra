@@ -43,6 +43,29 @@ pub fn format_numeric(num: Numeric) -> String {
 pub struct MssqlColumnMeta {
     pub name: String,
     pub column_type: ColumnType,
+    pub precision: Option<u8>,
+    pub scale: Option<u8>,
+}
+
+impl MssqlColumnMeta {
+    /// Construct column metadata without declared decimal precision or scale.
+    #[must_use]
+    pub fn new(name: impl Into<String>, column_type: ColumnType) -> Self {
+        Self {
+            name: name.into(),
+            column_type,
+            precision: None,
+            scale: None,
+        }
+    }
+
+    /// Attach declared SQL Server decimal precision and scale metadata.
+    #[must_use]
+    pub const fn with_decimal_meta(mut self, precision: u8, scale: u8) -> Self {
+        self.precision = Some(precision);
+        self.scale = Some(scale);
+        self
+    }
 }
 
 /// Owned decoded TDS column value independent of the wire stream lifetime.
@@ -86,10 +109,7 @@ impl MssqlQueryResult {
     /// Extract column metadata from a slice of [`tiberius::Column`].
     pub fn extract_columns(cols: &[tiberius::Column]) -> Vec<MssqlColumnMeta> {
         cols.iter()
-            .map(|c| MssqlColumnMeta {
-                name: c.name().to_string(),
-                column_type: c.column_type(),
-            })
+            .map(|c| MssqlColumnMeta::new(c.name(), c.column_type()))
             .collect()
     }
 }

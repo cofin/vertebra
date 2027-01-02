@@ -5,6 +5,7 @@ import socket
 import struct
 import threading
 import time
+import uuid
 from typing import Any
 
 __all__ = (
@@ -219,6 +220,53 @@ class TdsWireBuilder:
             + second_meta
             + second_rows
             + cls.doneinproc_token(0x0010, 0xC1, 1)
+            + cls.doneproc_token(0, 0, 0)
+        )
+        return cls.build_packet(0x04, 0x01, tokens)
+
+    @classmethod
+    def select_typed_arrow_response(cls) -> bytes:
+        """Build a 3-column (`Decimaln`, `Timen(7)`, `Guid`) TDS 7.4 result set with negatives and NULLs."""
+        colmeta = (
+            bytes([0x81])
+            + struct.pack("<H", 3)
+            + struct.pack("<IHBBBB", 0, 0x09, 0x6A, 17, 18, 4)
+            + cls._utf16_b_varchar("amount")
+            + struct.pack("<IHBB", 0, 0x09, 0x29, 7)
+            + cls._utf16_b_varchar("event_time")
+            + struct.pack("<IHBB", 0, 0x09, 0x24, 16)
+            + cls._utf16_b_varchar("item_id")
+        )
+        u1 = uuid.UUID("01020304-0506-0708-090a-0b0c0d0e0f10")
+        u2 = uuid.UUID("f1e2d3c4-b5a6-9788-7766-554433221100")
+
+        rows_spec: list[tuple[tuple[int, int] | None, int | None, uuid.UUID | None]] = [
+            ((1, 123_456_789), 452_961_234_567, u1),
+            ((0, 98_765_432), 863_999_999_999, u2),
+            (None, None, None),
+        ]
+        row_tokens = bytearray()
+        for dec_val, ticks_100ns, uid in rows_spec:
+            row_tokens.append(0xD1)
+            if dec_val is None:
+                row_tokens.append(0)
+            else:
+                sign, mag = dec_val
+                row_tokens.extend(struct.pack("<BBI", 5, sign, mag))
+            if ticks_100ns is None:
+                row_tokens.append(0)
+            else:
+                row_tokens.extend(struct.pack("<BIB", 5, ticks_100ns & 0xFFFF_FFFF, ticks_100ns >> 32))
+            if uid is None:
+                row_tokens.append(0)
+            else:
+                row_tokens.append(16)
+                row_tokens.extend(uid.bytes_le)
+
+        tokens = (
+            colmeta
+            + bytes(row_tokens)
+            + cls.doneinproc_token(0x0010, 0xC1, len(rows_spec))
             + cls.doneproc_token(0, 0, 0)
         )
         return cls.build_packet(0x04, 0x01, tokens)
@@ -479,6 +527,8 @@ class LoopbackTdsServer:
                     err = TdsWireBuilder.error_token(208, 1, 16, "Invalid object name 'missing_tbl'")
                     done = TdsWireBuilder.done_token(0x0002, 0xC1, 0)
                     conn.sendall(TdsWireBuilder.build_packet(0x04, 0x01, err + done))
+                elif "SELECT_TYPED_ARROW" in utf16_text:
+                    conn.sendall(TdsWireBuilder.select_typed_arrow_response())
                 elif "SELECT_EMPTY" in utf16_text:
                     conn.sendall(TdsWireBuilder.select_items_response([]))
                 elif "SELECT_ITEMS" in utf16_text:

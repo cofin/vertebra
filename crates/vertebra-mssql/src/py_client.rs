@@ -1325,18 +1325,9 @@ mod wire_encode_tests {
     fn encodes_mssql_rows_json_msgpack_and_non_finite() {
         let result = MssqlQueryResult {
             columns: vec![
-                MssqlColumnMeta {
-                    name: "id".to_owned(),
-                    column_type: ColumnType::Int8,
-                },
-                MssqlColumnMeta {
-                    name: "label".to_owned(),
-                    column_type: ColumnType::NVarchar,
-                },
-                MssqlColumnMeta {
-                    name: "flag".to_owned(),
-                    column_type: ColumnType::Bit,
-                },
+                MssqlColumnMeta::new("id", ColumnType::Int8),
+                MssqlColumnMeta::new("label", ColumnType::NVarchar),
+                MssqlColumnMeta::new("flag", ColumnType::Bit),
             ],
             rows: vec![vec![
                 MssqlCellValue::Int64(1),
@@ -1357,10 +1348,7 @@ mod wire_encode_tests {
         assert!(!mp.payload.unwrap().unwrap().is_empty());
 
         let nan_res = MssqlQueryResult {
-            columns: vec![MssqlColumnMeta {
-                name: "x".to_owned(),
-                column_type: ColumnType::Float8,
-            }],
+            columns: vec![MssqlColumnMeta::new("x", ColumnType::Float8)],
             rows: vec![vec![MssqlCellValue::Float64(f64::INFINITY)]],
             rows_affected: 1,
             extra_sets: Vec::new(),

@@ -20,7 +20,7 @@ use _mssql::transport::MssqlSession;
 #[cfg(feature = "pyo3")]
 use pyo3::prelude::*;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpListener;
 use vertebra_db::arrow_shm::ArrowIpcDelivery;
 
 const PKT_SQL_BATCH: u8 = 0x01;
@@ -45,7 +45,10 @@ fn wrap_tds_packet(pkt_type: u8, payload: &[u8]) -> Vec<u8> {
     out
 }
 
-async fn read_tds_message(stream: &mut TcpStream) -> std::io::Result<(u8, Vec<u8>)> {
+async fn read_tds_message<S>(stream: &mut S) -> std::io::Result<(u8, Vec<u8>)>
+where
+    S: AsyncReadExt + Unpin,
+{
     let mut full_payload = Vec::new();
     let mut msg_type;
     loop {
@@ -189,6 +192,233 @@ fn append_two_col_resultset(buf: &mut Vec<u8>, rows: &[(i32, &str)]) {
     }
 }
 
+fn uuid_to_tds_wire_bytes(u: uuid::Uuid) -> [u8; 16] {
+    let mut bytes = *u.as_bytes();
+    bytes.swap(0, 3);
+    bytes.swap(1, 2);
+    bytes.swap(4, 5);
+    bytes.swap(6, 7);
+    bytes
+}
+
+fn append_typed_arrow_resultset(buf: &mut Vec<u8>) {
+    // COLMETADATA (0x81) for 3 typed columns:
+    // Col 0: `amount` Decimaln (0x6A), max_len=17, precision=18, scale=4
+    // Col 1: `event_time` Timen (0x29), scale=7 (100ns ticks)
+    // Col 2: `item_id` Guid (0x24), max_len=16
+    buf.push(0x81);
+    buf.extend_from_slice(&3u16.to_le_bytes());
+
+    // Col 0: `amount`
+    buf.extend_from_slice(&0u32.to_le_bytes());
+    buf.extend_from_slice(&0x0009u16.to_le_bytes()); // Nullable | Updateable
+    buf.push(0x6A); // Decimaln
+    buf.push(17); // max_len
+    buf.push(18); // precision
+    buf.push(4); // scale
+    put_b_varchar(buf, "amount");
+
+    // Col 1: `event_time`
+    buf.extend_from_slice(&0u32.to_le_bytes());
+    buf.extend_from_slice(&0x0009u16.to_le_bytes());
+    buf.push(0x29); // Timen
+    buf.push(7); // scale = 7
+    put_b_varchar(buf, "event_time");
+
+    // Col 2: `item_id`
+    buf.extend_from_slice(&0u32.to_le_bytes());
+    buf.extend_from_slice(&0x0009u16.to_le_bytes());
+    buf.push(0x24); // Guid
+    buf.push(16); // max_len
+    put_b_varchar(buf, "item_id");
+
+    struct TypedWireRow {
+        dec: Option<(bool, u32)>,
+        time_100ns: Option<u64>,
+        guid: Option<uuid::Uuid>,
+    }
+
+    let u1 = uuid::Uuid::parse_str("01020304-0506-0708-090a-0b0c0d0e0f10").expect("u1");
+    let u2 = uuid::Uuid::parse_str("f1e2d3c4-b5a6-9788-7766-554433221100").expect("u2");
+
+    let rows = [
+        // Row 0: 12345.6789, 12:34:56.1234567, u1
+        TypedWireRow {
+            dec: Some((true, 123_456_789)),
+            time_100ns: Some(452_961_234_567),
+            guid: Some(u1),
+        },
+        // Row 1: -9876.5432, 23:59:59.9999999, u2
+        TypedWireRow {
+            dec: Some((false, 98_765_432)),
+            time_100ns: Some(863_999_999_999),
+            guid: Some(u2),
+        },
+        // Row 2: NULL, NULL, NULL
+        TypedWireRow {
+            dec: None,
+            time_100ns: None,
+            guid: None,
+        },
+    ];
+
+    for row in rows {
+        buf.push(0xD1); // ROW token
+        match row.dec {
+            Some((positive, mag)) => {
+                buf.push(5); // 1 sign + 4-byte u32 magnitude
+                buf.push(u8::from(positive));
+                buf.extend_from_slice(&mag.to_le_bytes());
+            }
+            None => buf.push(0),
+        }
+        match row.time_100ns {
+            Some(ticks_100ns) => {
+                buf.push(5); // 5-byte value for scale 7
+                buf.extend_from_slice(&(ticks_100ns as u32).to_le_bytes());
+                buf.push((ticks_100ns >> 32) as u8);
+            }
+            None => buf.push(0),
+        }
+        match row.guid {
+            Some(u) => {
+                buf.push(16);
+                buf.extend_from_slice(&uuid_to_tds_wire_bytes(u));
+            }
+            None => buf.push(0),
+        }
+    }
+}
+
+fn append_bulk_typed_target_colmeta(buf: &mut Vec<u8>) {
+    buf.push(0x81);
+    buf.extend_from_slice(&3u16.to_le_bytes());
+
+    // Col 0: `amount` Decimaln(18, 4)
+    buf.extend_from_slice(&0u32.to_le_bytes());
+    buf.extend_from_slice(&0x0009u16.to_le_bytes());
+    buf.push(0x6A);
+    buf.push(17);
+    buf.push(18);
+    buf.push(4);
+    put_b_varchar(buf, "amount");
+
+    // Col 1: `event_time` NVarchar(64) accepting formatted 100ns TIME(7)
+    buf.extend_from_slice(&0u32.to_le_bytes());
+    buf.extend_from_slice(&0x0009u16.to_le_bytes());
+    buf.push(0xE7);
+    buf.extend_from_slice(&128u16.to_le_bytes());
+    buf.extend_from_slice(&[0x09, 0x04, 0xD0, 0x00, 0x34]);
+    put_b_varchar(buf, "event_time");
+
+    // Col 2: `item_id` Guid (UNIQUEIDENTIFIER)
+    buf.extend_from_slice(&0u32.to_le_bytes());
+    buf.extend_from_slice(&0x0009u16.to_le_bytes());
+    buf.push(0x24);
+    buf.push(16);
+    put_b_varchar(buf, "item_id");
+}
+
+fn assert_typed_arrow_batch(batch: &arrow_array::RecordBatch) {
+    use arrow_array::Array;
+    use arrow_array::cast::AsArray;
+    use arrow_array::types::{Decimal128Type, Time64NanosecondType};
+    use arrow_schema::{DataType, TimeUnit};
+
+    let u1 = uuid::Uuid::parse_str("01020304-0506-0708-090a-0b0c0d0e0f10").expect("u1");
+    let u2 = uuid::Uuid::parse_str("f1e2d3c4-b5a6-9788-7766-554433221100").expect("u2");
+
+    assert_eq!(batch.num_rows(), 3);
+    let schema = batch.schema();
+    assert_eq!(schema.field(0).name(), "amount");
+    assert_eq!(schema.field(0).data_type(), &DataType::Decimal128(9, 4));
+    assert_eq!(schema.field(1).name(), "event_time");
+    assert_eq!(
+        schema.field(1).data_type(),
+        &DataType::Time64(TimeUnit::Nanosecond)
+    );
+    assert_eq!(schema.field(2).name(), "item_id");
+    assert_eq!(schema.field(2).data_type(), &DataType::FixedSizeBinary(16));
+    assert_eq!(
+        schema.field(2).metadata().get("ARROW:extension:name"),
+        Some(&"arrow.uuid".to_string())
+    );
+
+    let dec = batch.column(0).as_primitive::<Decimal128Type>();
+    assert_eq!(dec.value(0), 123_456_789);
+    assert_eq!(dec.value(1), -98_765_432);
+    assert!(dec.is_null(2));
+
+    let tm = batch.column(1).as_primitive::<Time64NanosecondType>();
+    assert_eq!(tm.value(0), 45_296_123_456_700);
+    assert_eq!(tm.value(1), 86_399_999_999_900);
+    assert!(tm.is_null(2));
+
+    let guid = batch.column(2).as_fixed_size_binary();
+    assert_eq!(guid.value(0), u1.as_bytes());
+    assert_eq!(guid.value(1), u2.as_bytes());
+    assert!(guid.is_null(2));
+}
+
+fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+fn assert_typed_bulk_load_wire_payloads(payloads: &[Vec<u8>]) {
+    assert_eq!(
+        payloads.len(),
+        1,
+        "expected exactly one PKT_BULK_LOAD packet"
+    );
+    let wire = &payloads[0];
+
+    let u1 = uuid::Uuid::parse_str("01020304-0506-0708-090a-0b0c0d0e0f10").expect("u1");
+    let u2 = uuid::Uuid::parse_str("f1e2d3c4-b5a6-9788-7766-554433221100").expect("u2");
+
+    let mut guid1_wire = vec![16u8];
+    guid1_wire.extend_from_slice(&uuid_to_tds_wire_bytes(u1));
+    let mut guid2_wire = vec![16u8];
+    guid2_wire.extend_from_slice(&uuid_to_tds_wire_bytes(u2));
+    assert!(
+        contains_subslice(wire, &guid1_wire),
+        "0x07 bulk payload must carry mixed-endian TDS GUID bytes for u1"
+    );
+    assert!(
+        contains_subslice(wire, &guid2_wire),
+        "0x07 bulk payload must carry mixed-endian TDS GUID bytes for u2"
+    );
+
+    let t1_utf16: Vec<u8> = "12:34:56.1234567"
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let t2_utf16: Vec<u8> = "23:59:59.9999999"
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    assert!(
+        contains_subslice(wire, &t1_utf16),
+        "0x07 bulk payload must carry UTF-16LE bytes for 12:34:56.1234567"
+    );
+    assert!(
+        contains_subslice(wire, &t2_utf16),
+        "0x07 bulk payload must carry UTF-16LE bytes for 23:59:59.9999999"
+    );
+
+    let mut dec_pos = vec![1u8];
+    dec_pos.extend_from_slice(&123_456_789u32.to_le_bytes());
+    let mut dec_neg = vec![0u8];
+    dec_neg.extend_from_slice(&98_765_432u32.to_le_bytes());
+    assert!(
+        contains_subslice(wire, &dec_pos),
+        "0x07 bulk payload must carry Decimaln sign=1 and magnitude 123_456_789"
+    );
+    assert!(
+        contains_subslice(wire, &dec_neg),
+        "0x07 bulk payload must carry Decimaln sign=0 and magnitude 98_765_432"
+    );
+}
+
 fn decode_utf16le_ascii_lossy(payload: &[u8]) -> String {
     let mut out = String::new();
     for &pair in payload.as_chunks::<2>().0 {
@@ -200,206 +430,250 @@ fn decode_utf16le_ascii_lossy(payload: &[u8]) -> String {
     out
 }
 
+async fn serve_mock_tds_connection<S>(
+    mut stream: S,
+    redirect_to: Option<(String, u16)>,
+    attention_counter: Arc<AtomicUsize>,
+    bulk_load_counter: Arc<AtomicUsize>,
+    bulk_load_payloads: Arc<tokio::sync::Mutex<Vec<Vec<u8>>>>,
+) where
+    S: AsyncReadExt + AsyncWriteExt + Unpin,
+{
+    let mut bulk_expected_rows: u64 = 2;
+    // 1. PRELOGIN
+    let Ok((pkt_ty, _)) = read_tds_message(&mut stream).await else {
+        return;
+    };
+    assert_eq!(pkt_ty, PKT_PRELOGIN);
+    let _ = stream
+        .write_all(&build_prelogin_response_not_supported())
+        .await;
+
+    // 2. LOGIN7
+    let Ok((pkt_ty, _)) = read_tds_message(&mut stream).await else {
+        return;
+    };
+    assert_eq!(pkt_ty, PKT_LOGIN7);
+
+    let mut login_resp = Vec::new();
+    if let Some((r_host, r_port)) = redirect_to {
+        append_routing_envchange(&mut login_resp, &r_host, r_port);
+        append_loginack_token(&mut login_resp);
+        append_done_token(&mut login_resp, 0xFD, 0, 0, 0);
+        let _ = stream
+            .write_all(&wrap_tds_packet(PKT_TABULAR_RESULT, &login_resp))
+            .await;
+        return;
+    }
+
+    append_loginack_token(&mut login_resp);
+    append_done_token(&mut login_resp, 0xFD, 0, 0, 0);
+    if stream
+        .write_all(&wrap_tds_packet(PKT_TABULAR_RESULT, &login_resp))
+        .await
+        .is_err()
+    {
+        return;
+    }
+
+    // 3. Command loop
+    while let Ok((cmd_ty, payload)) = read_tds_message(&mut stream).await {
+        match cmd_ty {
+            PKT_SQL_BATCH => {
+                let ascii_text = decode_utf16le_ascii_lossy(&payload);
+                let mut resp = Vec::new();
+                if ascii_text.contains("SELECT TOP 0") && ascii_text.contains("bulk_typed_target") {
+                    bulk_expected_rows = 3;
+                    append_bulk_typed_target_colmeta(&mut resp);
+                } else if ascii_text.contains("SELECT TOP 0") {
+                    bulk_expected_rows = 2;
+                    // Emit COLMETADATA for bulk insert target: `id` BIGINT (Int8 0x7F) + `name` NVARCHAR(256)
+                    resp.push(0x81);
+                    resp.extend_from_slice(&2u16.to_le_bytes());
+
+                    // Col 0: `id` BIGINT (`FixedLenType::Int8 = 0x7F`, Updateable)
+                    resp.extend_from_slice(&0u32.to_le_bytes());
+                    resp.extend_from_slice(&0x0008u16.to_le_bytes());
+                    resp.push(0x7F);
+                    put_b_varchar(&mut resp, "id");
+
+                    // Col 1: `name` NVARCHAR(256) (`0xE7`, Nullable | Updateable)
+                    resp.extend_from_slice(&0u32.to_le_bytes());
+                    resp.extend_from_slice(&0x0009u16.to_le_bytes());
+                    resp.push(0xE7);
+                    resp.extend_from_slice(&256u16.to_le_bytes());
+                    resp.extend_from_slice(&[0x09, 0x04, 0xD0, 0x00, 0x34]);
+                    put_b_varchar(&mut resp, "name");
+                }
+                append_done_token(&mut resp, 0xFD, 0, 0, 0);
+                let _ = stream
+                    .write_all(&wrap_tds_packet(PKT_TABULAR_RESULT, &resp))
+                    .await;
+            }
+            PKT_BULK_LOAD => {
+                bulk_load_counter.fetch_add(1, Ordering::SeqCst);
+                bulk_load_payloads.lock().await.push(payload);
+                let mut resp = Vec::new();
+                append_done_token(&mut resp, 0xFD, 0x0010, 0xF0, bulk_expected_rows);
+                let _ = stream
+                    .write_all(&wrap_tds_packet(PKT_TABULAR_RESULT, &resp))
+                    .await;
+            }
+            PKT_TRANS_MGR => {
+                // ALL_HEADERS is 22 bytes, followed by u16 LE request_type
+                let req_type = if payload.len() >= 24 {
+                    u16::from_le_bytes([payload[22], payload[23]])
+                } else {
+                    0
+                };
+                let mut resp = Vec::new();
+                match req_type {
+                    5 => {
+                        // TM_BEGIN_XACT -> ENVCHANGE BeginTransaction (8)
+                        resp.push(0xE3);
+                        resp.extend_from_slice(&11u16.to_le_bytes());
+                        resp.push(8);
+                        resp.push(8);
+                        resp.extend_from_slice(&0x1122_3344_5566_7788u64.to_le_bytes());
+                        resp.push(0);
+                    }
+                    7 => {
+                        // TM_COMMIT_XACT -> ENVCHANGE CommitTransaction (9)
+                        resp.push(0xE3);
+                        resp.extend_from_slice(&11u16.to_le_bytes());
+                        resp.push(9);
+                        resp.push(0);
+                        resp.push(8);
+                        resp.extend_from_slice(&0x1122_3344_5566_7788u64.to_le_bytes());
+                    }
+                    8 => {
+                        // TM_ROLLBACK_XACT -> ENVCHANGE RollbackTransaction (10)
+                        resp.push(0xE3);
+                        resp.extend_from_slice(&11u16.to_le_bytes());
+                        resp.push(10);
+                        resp.push(0);
+                        resp.push(8);
+                        resp.extend_from_slice(&0x1122_3344_5566_7788u64.to_le_bytes());
+                    }
+                    _ => {
+                        // TM_SAVE_XACT (9)
+                    }
+                }
+                append_done_token(&mut resp, 0xFD, 0, 0, 0);
+                let _ = stream
+                    .write_all(&wrap_tds_packet(PKT_TABULAR_RESULT, &resp))
+                    .await;
+            }
+            PKT_RPC => {
+                let ascii_text = decode_utf16le_ascii_lossy(&payload);
+                if ascii_text.contains("WAITFOR DELAY") {
+                    // Wait for PKT_ATTENTION (0x06) from client
+                    if let Ok((attn_ty, _)) = read_tds_message(&mut stream).await
+                        && attn_ty == PKT_ATTENTION
+                    {
+                        attention_counter.fetch_add(1, Ordering::SeqCst);
+                        let mut resp = Vec::new();
+                        // DONE with DONE_ATTN (0x0020)
+                        append_done_token(&mut resp, 0xFD, 0x0020, 0, 0);
+                        let _ = stream
+                            .write_all(&wrap_tds_packet(PKT_TABULAR_RESULT, &resp))
+                            .await;
+                    }
+                } else if let Some(idx) = ascii_text.find("RAISE_ERROR_") {
+                    let digits: String = ascii_text[idx + "RAISE_ERROR_".len()..]
+                        .chars()
+                        .take_while(char::is_ascii_digit)
+                        .collect();
+                    let code: u32 = digits.parse().unwrap_or(50000);
+                    let mut resp = Vec::new();
+                    append_error_token(
+                        &mut resp,
+                        code,
+                        1,
+                        16,
+                        &format!("Synthetic SQL Server error {code}"),
+                    );
+                    append_done_token(&mut resp, 0xFD, 0x0002, 0, 0);
+                    let _ = stream
+                        .write_all(&wrap_tds_packet(PKT_TABULAR_RESULT, &resp))
+                        .await;
+                } else if ascii_text.contains("ZERO_ROWS") {
+                    let mut resp = Vec::new();
+                    append_two_col_resultset(&mut resp, &[]);
+                    append_done_token(&mut resp, 0xFF, 0x0010, 0xC1, 0);
+                    append_done_token(&mut resp, 0xFE, 0, 0, 0);
+                    let _ = stream
+                        .write_all(&wrap_tds_packet(PKT_TABULAR_RESULT, &resp))
+                        .await;
+                } else if ascii_text.contains("SELECT_TYPED_ARROW") {
+                    let mut resp = Vec::new();
+                    append_typed_arrow_resultset(&mut resp);
+                    append_done_token(&mut resp, 0xFF, 0x0010, 0xC1, 3);
+                    append_done_token(&mut resp, 0xFE, 0, 0, 0);
+                    let _ = stream
+                        .write_all(&wrap_tds_packet(PKT_TABULAR_RESULT, &resp))
+                        .await;
+                } else if ascii_text.contains("SELECT") {
+                    let mut resp = Vec::new();
+                    append_two_col_resultset(&mut resp, &[(42, "Ada"), (99, "Grace")]);
+                    append_done_token(&mut resp, 0xFF, 0x0010, 0xC1, 2);
+                    append_done_token(&mut resp, 0xFE, 0, 0, 0);
+                    let _ = stream
+                        .write_all(&wrap_tds_packet(PKT_TABULAR_RESULT, &resp))
+                        .await;
+                } else {
+                    let mut resp = Vec::new();
+                    append_done_token(&mut resp, 0xFF, 0x0010, 0xC3, 1);
+                    append_done_token(&mut resp, 0xFE, 0, 0, 0);
+                    let _ = stream
+                        .write_all(&wrap_tds_packet(PKT_TABULAR_RESULT, &resp))
+                        .await;
+                }
+            }
+            PKT_ATTENTION => {
+                attention_counter.fetch_add(1, Ordering::SeqCst);
+                let mut resp = Vec::new();
+                append_done_token(&mut resp, 0xFD, 0x0020, 0, 0);
+                let _ = stream
+                    .write_all(&wrap_tds_packet(PKT_TABULAR_RESULT, &resp))
+                    .await;
+            }
+            _ => break,
+        }
+    }
+}
+
 async fn spawn_mock_tds_server(
     redirect_to: Option<(String, u16)>,
     attention_counter: Arc<AtomicUsize>,
+) -> std::net::SocketAddr {
+    spawn_mock_tds_server_with_counters(
+        redirect_to,
+        attention_counter,
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(tokio::sync::Mutex::new(Vec::new())),
+    )
+    .await
+}
+
+async fn spawn_mock_tds_server_with_counters(
+    redirect_to: Option<(String, u16)>,
+    attention_counter: Arc<AtomicUsize>,
+    bulk_load_counter: Arc<AtomicUsize>,
+    bulk_load_payloads: Arc<tokio::sync::Mutex<Vec<Vec<u8>>>>,
 ) -> std::net::SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("local_addr");
 
     tokio::spawn(async move {
-        while let Ok((mut stream, _)) = listener.accept().await {
-            let redirect_clone = redirect_to.clone();
-            let attn_clone = Arc::clone(&attention_counter);
-            tokio::spawn(async move {
-                // 1. PRELOGIN
-                let Ok((pkt_ty, _)) = read_tds_message(&mut stream).await else {
-                    return;
-                };
-                assert_eq!(pkt_ty, PKT_PRELOGIN);
-                let _ = stream
-                    .write_all(&build_prelogin_response_not_supported())
-                    .await;
-
-                // 2. LOGIN7
-                let Ok((pkt_ty, _)) = read_tds_message(&mut stream).await else {
-                    return;
-                };
-                assert_eq!(pkt_ty, PKT_LOGIN7);
-
-                let mut login_resp = Vec::new();
-                if let Some((r_host, r_port)) = redirect_clone {
-                    append_routing_envchange(&mut login_resp, &r_host, r_port);
-                    append_loginack_token(&mut login_resp);
-                    append_done_token(&mut login_resp, 0xFD, 0, 0, 0);
-                    let _ = stream
-                        .write_all(&wrap_tds_packet(PKT_TABULAR_RESULT, &login_resp))
-                        .await;
-                    return;
-                }
-
-                append_loginack_token(&mut login_resp);
-                append_done_token(&mut login_resp, 0xFD, 0, 0, 0);
-                if stream
-                    .write_all(&wrap_tds_packet(PKT_TABULAR_RESULT, &login_resp))
-                    .await
-                    .is_err()
-                {
-                    return;
-                }
-
-                // 3. Command loop
-                while let Ok((cmd_ty, payload)) = read_tds_message(&mut stream).await {
-                    match cmd_ty {
-                        PKT_SQL_BATCH => {
-                            let ascii_text = decode_utf16le_ascii_lossy(&payload);
-                            let mut resp = Vec::new();
-                            if ascii_text.contains("SELECT TOP 0") {
-                                // Emit COLMETADATA for bulk insert target: `id` BIGINT (Int8 0x7F) + `name` NVARCHAR(256)
-                                resp.push(0x81);
-                                resp.extend_from_slice(&2u16.to_le_bytes());
-
-                                // Col 0: `id` BIGINT (`FixedLenType::Int8 = 0x7F`, Updateable)
-                                resp.extend_from_slice(&0u32.to_le_bytes());
-                                resp.extend_from_slice(&0x0008u16.to_le_bytes());
-                                resp.push(0x7F);
-                                put_b_varchar(&mut resp, "id");
-
-                                // Col 1: `name` NVARCHAR(256) (`0xE7`, Nullable | Updateable)
-                                resp.extend_from_slice(&0u32.to_le_bytes());
-                                resp.extend_from_slice(&0x0009u16.to_le_bytes());
-                                resp.push(0xE7);
-                                resp.extend_from_slice(&256u16.to_le_bytes());
-                                resp.extend_from_slice(&[0x09, 0x04, 0xD0, 0x00, 0x34]);
-                                put_b_varchar(&mut resp, "name");
-                            }
-                            append_done_token(&mut resp, 0xFD, 0, 0, 0);
-                            let _ = stream
-                                .write_all(&wrap_tds_packet(PKT_TABULAR_RESULT, &resp))
-                                .await;
-                        }
-                        PKT_BULK_LOAD => {
-                            let mut resp = Vec::new();
-                            append_done_token(&mut resp, 0xFD, 0x0010, 0xF0, 2);
-                            let _ = stream
-                                .write_all(&wrap_tds_packet(PKT_TABULAR_RESULT, &resp))
-                                .await;
-                        }
-                        PKT_TRANS_MGR => {
-                            // ALL_HEADERS is 22 bytes, followed by u16 LE request_type
-                            let req_type = if payload.len() >= 24 {
-                                u16::from_le_bytes([payload[22], payload[23]])
-                            } else {
-                                0
-                            };
-                            let mut resp = Vec::new();
-                            match req_type {
-                                5 => {
-                                    // TM_BEGIN_XACT -> ENVCHANGE BeginTransaction (8)
-                                    resp.push(0xE3);
-                                    resp.extend_from_slice(&11u16.to_le_bytes());
-                                    resp.push(8);
-                                    resp.push(8);
-                                    resp.extend_from_slice(&0x1122_3344_5566_7788u64.to_le_bytes());
-                                    resp.push(0);
-                                }
-                                7 => {
-                                    // TM_COMMIT_XACT -> ENVCHANGE CommitTransaction (9)
-                                    resp.push(0xE3);
-                                    resp.extend_from_slice(&11u16.to_le_bytes());
-                                    resp.push(9);
-                                    resp.push(0);
-                                    resp.push(8);
-                                    resp.extend_from_slice(&0x1122_3344_5566_7788u64.to_le_bytes());
-                                }
-                                8 => {
-                                    // TM_ROLLBACK_XACT -> ENVCHANGE RollbackTransaction (10)
-                                    resp.push(0xE3);
-                                    resp.extend_from_slice(&11u16.to_le_bytes());
-                                    resp.push(10);
-                                    resp.push(0);
-                                    resp.push(8);
-                                    resp.extend_from_slice(&0x1122_3344_5566_7788u64.to_le_bytes());
-                                }
-                                _ => {
-                                    // TM_SAVE_XACT (9)
-                                }
-                            }
-                            append_done_token(&mut resp, 0xFD, 0, 0, 0);
-                            let _ = stream
-                                .write_all(&wrap_tds_packet(PKT_TABULAR_RESULT, &resp))
-                                .await;
-                        }
-                        PKT_RPC => {
-                            let ascii_text = decode_utf16le_ascii_lossy(&payload);
-                            if ascii_text.contains("WAITFOR DELAY") {
-                                // Wait for PKT_ATTENTION (0x06) from client
-                                if let Ok((attn_ty, _)) = read_tds_message(&mut stream).await
-                                    && attn_ty == PKT_ATTENTION
-                                {
-                                    attn_clone.fetch_add(1, Ordering::SeqCst);
-                                    let mut resp = Vec::new();
-                                    // DONE with DONE_ATTN (0x0020)
-                                    append_done_token(&mut resp, 0xFD, 0x0020, 0, 0);
-                                    let _ = stream
-                                        .write_all(&wrap_tds_packet(PKT_TABULAR_RESULT, &resp))
-                                        .await;
-                                }
-                            } else if let Some(idx) = ascii_text.find("RAISE_ERROR_") {
-                                let digits: String = ascii_text[idx + "RAISE_ERROR_".len()..]
-                                    .chars()
-                                    .take_while(char::is_ascii_digit)
-                                    .collect();
-                                let code: u32 = digits.parse().unwrap_or(50000);
-                                let mut resp = Vec::new();
-                                append_error_token(
-                                    &mut resp,
-                                    code,
-                                    1,
-                                    16,
-                                    &format!("Synthetic SQL Server error {code}"),
-                                );
-                                append_done_token(&mut resp, 0xFD, 0x0002, 0, 0);
-                                let _ = stream
-                                    .write_all(&wrap_tds_packet(PKT_TABULAR_RESULT, &resp))
-                                    .await;
-                            } else if ascii_text.contains("ZERO_ROWS") {
-                                let mut resp = Vec::new();
-                                append_two_col_resultset(&mut resp, &[]);
-                                append_done_token(&mut resp, 0xFF, 0x0010, 0xC1, 0);
-                                append_done_token(&mut resp, 0xFE, 0, 0, 0);
-                                let _ = stream
-                                    .write_all(&wrap_tds_packet(PKT_TABULAR_RESULT, &resp))
-                                    .await;
-                            } else if ascii_text.contains("SELECT") {
-                                let mut resp = Vec::new();
-                                append_two_col_resultset(&mut resp, &[(42, "Ada"), (99, "Grace")]);
-                                append_done_token(&mut resp, 0xFF, 0x0010, 0xC1, 2);
-                                append_done_token(&mut resp, 0xFE, 0, 0, 0);
-                                let _ = stream
-                                    .write_all(&wrap_tds_packet(PKT_TABULAR_RESULT, &resp))
-                                    .await;
-                            } else {
-                                let mut resp = Vec::new();
-                                append_done_token(&mut resp, 0xFF, 0x0010, 0xC3, 1);
-                                append_done_token(&mut resp, 0xFE, 0, 0, 0);
-                                let _ = stream
-                                    .write_all(&wrap_tds_packet(PKT_TABULAR_RESULT, &resp))
-                                    .await;
-                            }
-                        }
-                        PKT_ATTENTION => {
-                            attn_clone.fetch_add(1, Ordering::SeqCst);
-                            let mut resp = Vec::new();
-                            append_done_token(&mut resp, 0xFD, 0x0020, 0, 0);
-                            let _ = stream
-                                .write_all(&wrap_tds_packet(PKT_TABULAR_RESULT, &resp))
-                                .await;
-                        }
-                        _ => break,
-                    }
-                }
-            });
+        while let Ok((stream, _)) = listener.accept().await {
+            tokio::spawn(serve_mock_tds_connection(
+                stream,
+                redirect_to.clone(),
+                Arc::clone(&attention_counter),
+                Arc::clone(&bulk_load_counter),
+                Arc::clone(&bulk_load_payloads),
+            ));
         }
     });
 
@@ -630,6 +904,155 @@ async fn tds_vtbarrow_shm_export_and_bulk_load_roundtrip() {
     assert_eq!(chunks.len(), 2);
     assert_eq!(chunks[0].2, 1);
     assert_eq!(chunks[1].2, 1);
+}
+
+#[tokio::test]
+async fn tds_typed_arrow_export_and_bulk_load_roundtrip() {
+    use _mssql::bulk_load::{decode_arrow_ipc_batches, decode_shm_arrow_batches};
+
+    let attn_counter = Arc::new(AtomicUsize::new(0));
+    let bulk_counter = Arc::new(AtomicUsize::new(0));
+    let bulk_payloads = Arc::new(tokio::sync::Mutex::new(Vec::<Vec<u8>>::new()));
+    let addr = spawn_mock_tds_server_with_counters(
+        None,
+        Arc::clone(&attn_counter),
+        Arc::clone(&bulk_counter),
+        Arc::clone(&bulk_payloads),
+    )
+    .await;
+    let client = MssqlClient::new(loopback_config(addr)).expect("client");
+
+    // 1. Inline delivery
+    let inline = client
+        .select_to_arrow("SELECT_TYPED_ARROW".to_string(), vec![], 10)
+        .await
+        .expect("inline typed arrow");
+    let ArrowIpcDelivery::Inline {
+        ipc_bytes,
+        row_count,
+        columns,
+    } = inline
+    else {
+        panic!("3 rows with threshold_rows=10 must stay inline");
+    };
+    assert_eq!(row_count, 3);
+    assert_eq!(columns, ["amount", "event_time", "item_id"]);
+    let inline_batches = decode_arrow_ipc_batches(&ipc_bytes).expect("decode inline batches");
+    assert_eq!(inline_batches.len(), 1);
+    assert_typed_arrow_batch(&inline_batches[0]);
+
+    // 2. SHM delivery + BulkLoad round-trip over TDS 0x07
+    let shm = client
+        .select_to_arrow("SELECT_TYPED_ARROW".to_string(), vec![], 0)
+        .await
+        .expect("shm typed arrow");
+    let ArrowIpcDelivery::Shm {
+        shm_name,
+        row_count,
+        region,
+        ..
+    } = shm
+    else {
+        panic!("threshold_rows=0 must use shared memory");
+    };
+    assert_eq!(row_count, 3);
+    let shm_batches = decode_shm_arrow_batches(&shm_name).expect("decode shm batches");
+    assert_eq!(shm_batches.len(), 1);
+    assert_typed_arrow_batch(&shm_batches[0]);
+
+    let loaded = client
+        .load_from_arrow_shm("bulk_typed_target".to_string(), shm_name, None)
+        .await
+        .expect("bulk load typed arrow batch");
+    assert_eq!(loaded, 3);
+    assert_eq!(bulk_counter.load(Ordering::SeqCst), 1);
+    assert_typed_bulk_load_wire_payloads(&bulk_payloads.lock().await);
+    drop(region);
+}
+
+#[tokio::test]
+async fn tds_typed_arrow_wire_encoding_roundtrips_over_duplex() {
+    use _mssql::arrow_export::query_result_to_arrow;
+    use _mssql::bulk_load::{MssqlBatchReader, decode_arrow_ipc_batches};
+    use _mssql::codecs::MssqlQueryResult;
+    use futures_util::TryStreamExt;
+    use tokio_util::compat::TokioAsyncWriteCompatExt;
+
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let bulk_counter = Arc::new(AtomicUsize::new(0));
+    let bulk_payloads = Arc::new(tokio::sync::Mutex::new(Vec::<Vec<u8>>::new()));
+
+    let server_task = tokio::spawn(serve_mock_tds_connection(
+        server_io,
+        None,
+        Arc::new(AtomicUsize::new(0)),
+        Arc::clone(&bulk_counter),
+        Arc::clone(&bulk_payloads),
+    ));
+
+    let mut tib_cfg = tiberius::Config::new();
+    tib_cfg.host("127.0.0.1");
+    tib_cfg.port(1433);
+    tib_cfg.authentication(tiberius::AuthMethod::sql_server("sa", "Secret123!"));
+    tib_cfg.encryption(tiberius::EncryptionLevel::NotSupported);
+
+    let mut tib_client = tiberius::Client::connect(tib_cfg, client_io.compat_write())
+        .await
+        .expect("tiberius duplex connect");
+
+    let mut stream = tib_client
+        .query("SELECT_TYPED_ARROW", &[])
+        .await
+        .expect("query SELECT_TYPED_ARROW");
+    let mut query_result = MssqlQueryResult::default();
+    while let Some(item) = stream.try_next().await.expect("next query item") {
+        match item {
+            tiberius::QueryItem::Metadata(meta) => {
+                query_result.columns = MssqlQueryResult::extract_columns(meta.columns());
+            }
+            tiberius::QueryItem::Row(row) => {
+                if query_result.columns.is_empty() {
+                    query_result.columns = MssqlQueryResult::extract_columns(row.columns());
+                }
+                query_result
+                    .rows
+                    .push(MssqlQueryResult::decode_row(&row).expect("decode row"));
+            }
+        }
+    }
+    drop(stream);
+
+    let ArrowIpcDelivery::Inline {
+        ipc_bytes,
+        row_count,
+        ..
+    } = query_result_to_arrow(&query_result, 10).expect("inline typed arrow")
+    else {
+        panic!("3 rows with threshold_rows=10 must stay inline");
+    };
+    assert_eq!(row_count, 3);
+
+    let batches = decode_arrow_ipc_batches(&ipc_bytes).expect("decode ipc");
+    assert_eq!(batches.len(), 1);
+    let batch = &batches[0];
+    assert_typed_arrow_batch(batch);
+
+    let reader = MssqlBatchReader::bind(batch, None).expect("bind bulk reader");
+    let mut bulk_req = tib_client
+        .bulk_insert("bulk_typed_target")
+        .await
+        .expect("bulk_insert");
+    for row_idx in 0..reader.num_rows() {
+        let token_row = reader.build_row(row_idx).expect("build token row");
+        bulk_req.send(token_row).await.expect("send bulk row");
+    }
+    let bulk_res = bulk_req.finalize().await.expect("finalize bulk load");
+    assert_eq!(bulk_res.total(), 3);
+    assert_eq!(bulk_counter.load(Ordering::SeqCst), 1);
+    assert_typed_bulk_load_wire_payloads(&bulk_payloads.lock().await);
+
+    drop(tib_client);
+    server_task.await.expect("server task clean exit");
 }
 
 #[tokio::test]

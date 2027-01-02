@@ -1,17 +1,20 @@
 //! Zero-copy `VTBARROW` POSIX shared-memory Arrow IPC materialization and `ShmCapsule` handoff
 //! for `vertebra-mssql`.
 
+use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
+use arrow_array::builder::FixedSizeBinaryBuilder;
 use arrow_array::{
-    ArrayRef, BinaryArray, BooleanArray, Date32Array, Float64Array, Int64Array, RecordBatch,
-    StringArray, TimestampMicrosecondArray,
+    ArrayRef, BinaryArray, BooleanArray, Date32Array, Decimal128Array, Float64Array, Int64Array,
+    RecordBatch, StringArray, Time64NanosecondArray, TimestampMicrosecondArray,
 };
 use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
-use chrono::Datelike;
+use chrono::{Datelike, NaiveTime, Timelike};
 use tiberius::ColumnType;
+use tiberius::numeric::Numeric;
 use tokio::sync::mpsc;
 use vertebra_core::shm::ShmRegion;
 use vertebra_db::arrow_shm::next_shm_name;
@@ -33,6 +36,167 @@ const UNIX_EPOCH_CE_DAYS: i32 = 719_163;
 const MSSQL_SHM_PREFIX: &str = "/vtb-ms";
 const MSSQL_SHM_SEP: char = '-';
 const MSSQL_ARROW_SHM_CAPACITY: usize = 64 * 1024;
+const MAX_DECIMAL_PRECISION: u8 = 38;
+const MAX_DECIMAL_MAGNITUDE_EXCLUSIVE: u128 = 100_000_000_000_000_000_000_000_000_000_000_000_000;
+const NANOS_PER_SECOND: i64 = 1_000_000_000;
+const MAX_SUBSECOND_NANOS: u32 = 999_999_999;
+pub(crate) const ARROW_EXTENSION_NAME_KEY: &str = "ARROW:extension:name";
+pub(crate) const ARROW_UUID_EXTENSION_NAME: &str = "arrow.uuid";
+
+#[inline]
+fn digit_count_u128(mut value: u128) -> u8 {
+    if value == 0 {
+        return 1;
+    }
+    let mut digits = 0u8;
+    while value > 0 {
+        value /= 10;
+        digits = digits.saturating_add(1);
+    }
+    digits
+}
+
+#[inline]
+fn decimal_magnitude_fits_precision(magnitude: u128, precision: u8) -> bool {
+    if precision == 0 || precision > MAX_DECIMAL_PRECISION {
+        return false;
+    }
+    if precision == MAX_DECIMAL_PRECISION {
+        magnitude < MAX_DECIMAL_MAGNITUDE_EXCLUSIVE
+    } else {
+        magnitude < 10_u128.pow(u32::from(precision))
+    }
+}
+
+fn infer_decimal_precision_scale(rows: &[Vec<MssqlCellValue>], col_idx: usize) -> (u8, i8) {
+    let mut found_any = false;
+    let mut max_scale = 0u8;
+    for row in rows {
+        if let Some(MssqlCellValue::Decimal(num)) = row.get(col_idx) {
+            found_any = true;
+            max_scale = max_scale.max(num.scale());
+        }
+    }
+    if !found_any {
+        return (MAX_DECIMAL_PRECISION, 0);
+    }
+
+    let target_scale = max_scale.min(MAX_DECIMAL_PRECISION);
+    let mut max_digits = 1u8;
+    for row in rows {
+        if let Some(MssqlCellValue::Decimal(num)) = row.get(col_idx) {
+            let mag = num.value().unsigned_abs();
+            let digits = if mag == 0 {
+                1
+            } else {
+                let delta = target_scale.saturating_sub(num.scale());
+                digit_count_u128(mag).saturating_add(delta)
+            };
+            max_digits = max_digits.max(digits);
+        }
+    }
+
+    let precision = max_digits.max(target_scale).clamp(1, MAX_DECIMAL_PRECISION);
+    (precision, target_scale as i8)
+}
+
+fn resolve_decimal_precision_scale(
+    col: &MssqlColumnMeta,
+    rows: &[Vec<MssqlCellValue>],
+    col_idx: usize,
+) -> (u8, i8) {
+    if let (Some(p), Some(s)) = (col.precision, col.scale)
+        && (1..=MAX_DECIMAL_PRECISION).contains(&p)
+        && s <= p
+    {
+        return (p, s as i8);
+    }
+    infer_decimal_precision_scale(rows, col_idx)
+}
+
+fn rescale_numeric_to_i128(
+    num: Numeric,
+    target_precision: u8,
+    target_scale: i8,
+) -> Result<i128, MssqlError> {
+    if !(1..=MAX_DECIMAL_PRECISION).contains(&target_precision)
+        || target_scale < 0
+        || (target_scale as u8) > target_precision
+    {
+        return Err(MssqlError::data(format!(
+            "invalid Arrow Decimal128({target_precision}, {target_scale}) target specification"
+        )));
+    }
+
+    let target_s = target_scale as u8;
+    let row_scale = num.scale();
+    let raw_val = num.value();
+    let negative = raw_val < 0;
+    let mag = raw_val.unsigned_abs();
+
+    let scaled_mag = if target_s > row_scale {
+        let delta = u32::from(target_s - row_scale);
+        let factor = if delta == u32::from(MAX_DECIMAL_PRECISION) {
+            MAX_DECIMAL_MAGNITUDE_EXCLUSIVE
+        } else {
+            10_u128.pow(delta)
+        };
+        mag.checked_mul(factor).ok_or_else(|| {
+            MssqlError::data(format!(
+                "TDS decimal {} overflows Decimal128({target_precision}, {target_s})",
+                format_numeric(num)
+            ))
+        })?
+    } else if target_s < row_scale {
+        let delta = u32::from(row_scale - target_s);
+        let factor = if delta == u32::from(MAX_DECIMAL_PRECISION) {
+            MAX_DECIMAL_MAGNITUDE_EXCLUSIVE
+        } else {
+            10_u128.pow(delta)
+        };
+        if !mag.is_multiple_of(factor) {
+            return Err(MssqlError::data(format!(
+                "TDS decimal {} cannot be rescaled from scale {row_scale} to {target_s} without precision loss",
+                format_numeric(num)
+            )));
+        }
+        mag / factor
+    } else {
+        mag
+    };
+
+    if !decimal_magnitude_fits_precision(scaled_mag, target_precision) {
+        return Err(MssqlError::data(format!(
+            "TDS decimal {} exceeds Decimal128({target_precision}, {target_s}) precision",
+            format_numeric(num)
+        )));
+    }
+
+    if scaled_mag == 0 {
+        return Ok(0);
+    }
+    let signed = scaled_mag as i128;
+    Ok(if negative { -signed } else { signed })
+}
+
+#[inline]
+fn naive_time_to_nanos(t: NaiveTime) -> i64 {
+    let subsec = t.nanosecond().min(MAX_SUBSECOND_NANOS);
+    i64::from(t.num_seconds_from_midnight()) * NANOS_PER_SECOND + i64::from(subsec)
+}
+
+fn first_non_null_is_uuid(rows: &[Vec<MssqlCellValue>], col_idx: usize) -> bool {
+    for row in rows {
+        if let Some(cell) = row.get(col_idx) {
+            match cell {
+                MssqlCellValue::Null => continue,
+                MssqlCellValue::Uuid(_) => return true,
+                _ => return false,
+            }
+        }
+    }
+    false
+}
 
 /// Map a [`ColumnType`] and sample column values onto an Arrow [`DataType`].
 pub fn column_to_arrow_data_type(
@@ -52,7 +216,12 @@ pub fn column_to_arrow_data_type(
         | ColumnType::Floatn
         | ColumnType::Money
         | ColumnType::Money4 => DataType::Float64,
+        ColumnType::Decimaln | ColumnType::Numericn => {
+            let (p, s) = infer_decimal_precision_scale(rows, col_idx);
+            DataType::Decimal128(p, s)
+        }
         ColumnType::Daten => DataType::Date32,
+        ColumnType::Timen => DataType::Time64(TimeUnit::Nanosecond),
         ColumnType::Datetime
         | ColumnType::Datetime4
         | ColumnType::Datetimen
@@ -60,12 +229,9 @@ pub fn column_to_arrow_data_type(
         ColumnType::DatetimeOffsetn => {
             DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()))
         }
+        ColumnType::Guid => DataType::FixedSizeBinary(16),
         ColumnType::BigVarBin | ColumnType::BigBinary | ColumnType::Image => DataType::Binary,
-        ColumnType::Decimaln
-        | ColumnType::Numericn
-        | ColumnType::Guid
-        | ColumnType::Timen
-        | ColumnType::Xml
+        ColumnType::Xml
         | ColumnType::BigVarChar
         | ColumnType::BigChar
         | ColumnType::NVarchar
@@ -80,6 +246,12 @@ pub fn column_to_arrow_data_type(
                         MssqlCellValue::Bool(_) => return DataType::Boolean,
                         MssqlCellValue::Int64(_) => return DataType::Int64,
                         MssqlCellValue::Float64(_) => return DataType::Float64,
+                        MssqlCellValue::Decimal(_) => {
+                            let (p, s) = infer_decimal_precision_scale(rows, col_idx);
+                            return DataType::Decimal128(p, s);
+                        }
+                        MssqlCellValue::Uuid(_) => return DataType::FixedSizeBinary(16),
+                        MssqlCellValue::Time(_) => return DataType::Time64(TimeUnit::Nanosecond),
                         MssqlCellValue::Bytes(_) => return DataType::Binary,
                         MssqlCellValue::Date(_) => return DataType::Date32,
                         MssqlCellValue::DateTime(_) => {
@@ -88,16 +260,45 @@ pub fn column_to_arrow_data_type(
                         MssqlCellValue::DateTimeOffset(_) => {
                             return DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()));
                         }
-                        MssqlCellValue::String(_)
-                        | MssqlCellValue::Decimal(_)
-                        | MssqlCellValue::Uuid(_)
-                        | MssqlCellValue::Time(_)
-                        | MssqlCellValue::Xml(_) => return DataType::Utf8,
+                        MssqlCellValue::String(_) | MssqlCellValue::Xml(_) => {
+                            return DataType::Utf8;
+                        }
                     }
                 }
             }
             DataType::Utf8
         }
+    }
+}
+
+/// Build an Arrow [`Field`] for a single [`MssqlColumnMeta`], attaching canonical extension
+/// metadata (such as `arrow.uuid` on `Guid` columns) and declared decimal precision/scale.
+pub fn column_to_arrow_field(
+    col: &MssqlColumnMeta,
+    rows: &[Vec<MssqlCellValue>],
+    col_idx: usize,
+) -> Field {
+    let dt = match col.column_type {
+        ColumnType::Decimaln | ColumnType::Numericn => {
+            let (p, s) = resolve_decimal_precision_scale(col, rows, col_idx);
+            DataType::Decimal128(p, s)
+        }
+        other => column_to_arrow_data_type(other, rows, col_idx),
+    };
+    let is_uuid = col.column_type == ColumnType::Guid
+        || (matches!(
+            col.column_type,
+            ColumnType::Null | ColumnType::Udt | ColumnType::SSVariant
+        ) && first_non_null_is_uuid(rows, col_idx));
+    if is_uuid {
+        let mut metadata = HashMap::with_capacity(1);
+        metadata.insert(
+            ARROW_EXTENSION_NAME_KEY.to_string(),
+            ARROW_UUID_EXTENSION_NAME.to_string(),
+        );
+        Field::new(&col.name, dt, true).with_metadata(metadata)
+    } else {
+        Field::new(&col.name, dt, true)
     }
 }
 
@@ -109,10 +310,7 @@ pub fn build_arrow_schema(
     let fields: Vec<Field> = columns
         .iter()
         .enumerate()
-        .map(|(idx, col)| {
-            let dt = column_to_arrow_data_type(col.column_type, rows, idx);
-            Field::new(&col.name, dt, true)
-        })
+        .map(|(idx, col)| column_to_arrow_field(col, rows, idx))
         .collect();
     Arc::new(Schema::new(fields))
 }
@@ -164,6 +362,32 @@ pub fn rows_to_record_batch(
                 }
                 Arc::new(Float64Array::from(vals))
             }
+            DataType::Decimal128(precision, scale) => {
+                let mut vals = Vec::with_capacity(num_rows);
+                for (row_idx, row) in rows.iter().enumerate() {
+                    match row.get(col_idx) {
+                        None | Some(MssqlCellValue::Null) => vals.push(None),
+                        Some(MssqlCellValue::Decimal(num)) => {
+                            vals.push(Some(rescale_numeric_to_i128(*num, *precision, *scale)?));
+                        }
+                        Some(other) => {
+                            return Err(MssqlError::data(format!(
+                                "column `{}` row {row_idx}: expected Decimal for Decimal128({precision}, {scale}), got {other:?}",
+                                field.name()
+                            )));
+                        }
+                    }
+                }
+                let arr = Decimal128Array::from(vals)
+                    .with_precision_and_scale(*precision, *scale)
+                    .map_err(|e| {
+                        MssqlError::data(format!(
+                            "column `{}`: invalid Arrow Decimal128({precision}, {scale}): {e}",
+                            field.name()
+                        ))
+                    })?;
+                Arc::new(arr)
+            }
             DataType::Date32 => {
                 let mut vals = Vec::with_capacity(num_rows);
                 for row in rows {
@@ -175,6 +399,22 @@ pub fn rows_to_record_batch(
                     }
                 }
                 Arc::new(Date32Array::from(vals))
+            }
+            DataType::Time64(TimeUnit::Nanosecond) => {
+                let mut vals = Vec::with_capacity(num_rows);
+                for (row_idx, row) in rows.iter().enumerate() {
+                    match row.get(col_idx) {
+                        None | Some(MssqlCellValue::Null) => vals.push(None),
+                        Some(MssqlCellValue::Time(t)) => vals.push(Some(naive_time_to_nanos(*t))),
+                        Some(other) => {
+                            return Err(MssqlError::data(format!(
+                                "column `{}` row {row_idx}: expected Time for Time64(Nanosecond), got {other:?}",
+                                field.name()
+                            )));
+                        }
+                    }
+                }
+                Arc::new(Time64NanosecondArray::from(vals))
             }
             DataType::Timestamp(TimeUnit::Microsecond, tz_opt) => {
                 let mut vals = Vec::with_capacity(num_rows);
@@ -191,6 +431,44 @@ pub fn rows_to_record_batch(
                 }
                 let arr = TimestampMicrosecondArray::from(vals).with_timezone_opt(tz_opt.clone());
                 Arc::new(arr)
+            }
+            DataType::FixedSizeBinary(16) => {
+                let mut builder = FixedSizeBinaryBuilder::with_capacity(num_rows, 16);
+                for (row_idx, row) in rows.iter().enumerate() {
+                    match row.get(col_idx) {
+                        None | Some(MssqlCellValue::Null) => builder.append_null(),
+                        Some(MssqlCellValue::Uuid(u)) => {
+                            builder.append_value(u.as_bytes()).map_err(|e| {
+                                MssqlError::data(format!(
+                                    "column `{}` row {row_idx}: failed to append UUID bytes: {e}",
+                                    field.name()
+                                ))
+                            })?;
+                        }
+                        Some(MssqlCellValue::Bytes(b)) if b.len() == 16 => {
+                            builder.append_value(b.as_slice()).map_err(|e| {
+                                MssqlError::data(format!(
+                                    "column `{}` row {row_idx}: failed to append 16-byte binary value: {e}",
+                                    field.name()
+                                ))
+                            })?;
+                        }
+                        Some(MssqlCellValue::Bytes(b)) => {
+                            return Err(MssqlError::data(format!(
+                                "column `{}` row {row_idx}: expected 16 bytes for FixedSizeBinary(16), got {} bytes",
+                                field.name(),
+                                b.len()
+                            )));
+                        }
+                        Some(other) => {
+                            return Err(MssqlError::data(format!(
+                                "column `{}` row {row_idx}: expected Uuid or 16-byte Bytes for FixedSizeBinary(16), got {other:?}",
+                                field.name()
+                            )));
+                        }
+                    }
+                }
+                Arc::new(builder.finish())
             }
             DataType::Binary => {
                 let mut vals: Vec<Option<&[u8]>> = Vec::with_capacity(num_rows);
@@ -492,18 +770,9 @@ mod tests {
     fn two_row_result() -> MssqlQueryResult {
         MssqlQueryResult {
             columns: vec![
-                MssqlColumnMeta {
-                    name: "id".to_string(),
-                    column_type: ColumnType::Int8,
-                },
-                MssqlColumnMeta {
-                    name: "amount".to_string(),
-                    column_type: ColumnType::Decimaln,
-                },
-                MssqlColumnMeta {
-                    name: "active".to_string(),
-                    column_type: ColumnType::Bit,
-                },
+                MssqlColumnMeta::new("id", ColumnType::Int8),
+                MssqlColumnMeta::new("amount", ColumnType::Decimaln),
+                MssqlColumnMeta::new("active", ColumnType::Bit),
             ],
             rows: vec![
                 vec![
@@ -595,7 +864,7 @@ mod tests {
         assert_eq!(schema.field(0).name(), "id");
         assert_eq!(schema.field(0).data_type(), &DataType::Int64);
         assert_eq!(schema.field(1).name(), "amount");
-        assert_eq!(schema.field(1).data_type(), &DataType::Utf8);
+        assert_eq!(schema.field(1).data_type(), &DataType::Decimal128(4, 2));
         assert_eq!(schema.field(2).name(), "active");
         assert_eq!(schema.field(2).data_type(), &DataType::Boolean);
 
@@ -606,11 +875,15 @@ mod tests {
         assert!(stream.next_batch().await.is_none());
         assert!(stream.next_batch().await.is_none());
 
-        // Zero-row query preserves schema.
+        // Zero-row query preserves schema (metadata-less decimal falls back to Decimal128(38, 0)).
         let mut empty = MssqlArrowStream::from_rows(&res.columns, Vec::new(), 4, None);
-        assert_eq!(empty.schema(), schema);
+        let empty_schema = empty.schema();
+        assert_eq!(
+            empty_schema.field(1).data_type(),
+            &DataType::Decimal128(38, 0)
+        );
         assert!(empty.next_batch().await.is_none());
-        assert_eq!(empty.schema(), schema);
+        assert_eq!(empty.schema(), empty_schema);
 
         // Native MssqlCancelState / MssqlCancelHandle interrupts streaming cleanly.
         let state = Arc::new(MssqlCancelState::new());
@@ -712,5 +985,400 @@ mod tests {
             mssql_error_to_transport(MssqlError::config("bad host")),
             TransportError::InvalidConfig(_)
         ));
+    }
+
+    #[test]
+    fn decimal_export_preserves_precision_scale_negatives_nulls_and_rescales() {
+        use arrow_array::{Array, cast::AsArray, types::Decimal128Type};
+
+        let cols = vec![
+            MssqlColumnMeta::new("inferred", ColumnType::Decimaln),
+            MssqlColumnMeta::new("declared", ColumnType::Numericn).with_decimal_meta(18, 4),
+        ];
+        let rows = vec![
+            vec![
+                MssqlCellValue::Decimal(Numeric::new_with_scale(1234, 2)),
+                MssqlCellValue::Decimal(Numeric::new_with_scale(1234, 2)),
+            ],
+            vec![
+                MssqlCellValue::Decimal(Numeric::new_with_scale(-5, 4)),
+                MssqlCellValue::Decimal(Numeric::new_with_scale(-500, 6)),
+            ],
+            vec![MssqlCellValue::Null, MssqlCellValue::Null],
+            vec![
+                MssqlCellValue::Decimal(Numeric::new_with_scale(0, 0)),
+                MssqlCellValue::Decimal(Numeric::new_with_scale(0, 2)),
+            ],
+        ];
+
+        let schema = build_arrow_schema(&cols, &rows);
+        assert_eq!(schema.field(0).data_type(), &DataType::Decimal128(6, 4));
+        assert_eq!(schema.field(1).data_type(), &DataType::Decimal128(18, 4));
+
+        let batch = rows_to_record_batch(schema, &rows).expect("build decimal batch");
+        let inferred = batch.column(0).as_primitive::<Decimal128Type>();
+        assert_eq!(inferred.value(0), 123_400);
+        assert_eq!(inferred.value(1), -5);
+        assert!(inferred.is_null(2));
+        assert_eq!(inferred.value(3), 0);
+
+        let declared = batch.column(1).as_primitive::<Decimal128Type>();
+        assert_eq!(declared.value(0), 123_400);
+        assert_eq!(declared.value(1), -5);
+        assert!(declared.is_null(2));
+        assert_eq!(declared.value(3), 0);
+    }
+
+    #[test]
+    fn decimal_export_max_38_precision_and_scale_38() {
+        use arrow_array::{cast::AsArray, types::Decimal128Type};
+
+        let max_38_nines: i128 = 99_999_999_999_999_999_999_999_999_999_999_999_999;
+        let cols = vec![
+            MssqlColumnMeta::new("max_int", ColumnType::Decimaln).with_decimal_meta(38, 0),
+            MssqlColumnMeta::new("max_frac", ColumnType::Numericn).with_decimal_meta(38, 38),
+            MssqlColumnMeta::new("inferred_frac", ColumnType::Decimaln),
+        ];
+        let rows = vec![
+            vec![
+                MssqlCellValue::Decimal(Numeric::new_with_scale(max_38_nines, 0)),
+                MssqlCellValue::Decimal(Numeric::new_with_scale(max_38_nines, 38)),
+                MssqlCellValue::Decimal(Numeric::new_with_scale(-max_38_nines, 38)),
+            ],
+            vec![
+                MssqlCellValue::Decimal(Numeric::new_with_scale(-max_38_nines, 0)),
+                MssqlCellValue::Decimal(Numeric::new_with_scale(-1, 38)),
+                MssqlCellValue::Decimal(Numeric::new_with_scale(0, 0)),
+            ],
+        ];
+
+        let schema = build_arrow_schema(&cols, &rows);
+        assert_eq!(schema.field(0).data_type(), &DataType::Decimal128(38, 0));
+        assert_eq!(schema.field(1).data_type(), &DataType::Decimal128(38, 38));
+        assert_eq!(schema.field(2).data_type(), &DataType::Decimal128(38, 38));
+
+        let batch = rows_to_record_batch(schema, &rows).expect("build max-38 batch");
+        let c0 = batch.column(0).as_primitive::<Decimal128Type>();
+        assert_eq!(c0.value(0), max_38_nines);
+        assert_eq!(c0.value(1), -max_38_nines);
+
+        let c1 = batch.column(1).as_primitive::<Decimal128Type>();
+        assert_eq!(c1.value(0), max_38_nines);
+        assert_eq!(c1.value(1), -1);
+
+        let c2 = batch.column(2).as_primitive::<Decimal128Type>();
+        assert_eq!(c2.value(0), -max_38_nines);
+        assert_eq!(c2.value(1), 0);
+    }
+
+    #[test]
+    fn decimal_export_empty_and_all_null_fallback() {
+        use arrow_array::Array;
+
+        let cols = vec![
+            MssqlColumnMeta::new("declared", ColumnType::Decimaln).with_decimal_meta(10, 2),
+            MssqlColumnMeta::new("metadata_less", ColumnType::Numericn),
+        ];
+
+        let empty_schema = build_arrow_schema(&cols, &[]);
+        assert_eq!(
+            empty_schema.field(0).data_type(),
+            &DataType::Decimal128(10, 2)
+        );
+        assert_eq!(
+            empty_schema.field(1).data_type(),
+            &DataType::Decimal128(38, 0)
+        );
+        let empty_batch = rows_to_record_batch(empty_schema, &[]).expect("empty decimal batch");
+        assert_eq!(empty_batch.num_rows(), 0);
+
+        let null_rows = vec![
+            vec![MssqlCellValue::Null, MssqlCellValue::Null],
+            vec![MssqlCellValue::Null, MssqlCellValue::Null],
+        ];
+        let null_schema = build_arrow_schema(&cols, &null_rows);
+        assert_eq!(
+            null_schema.field(0).data_type(),
+            &DataType::Decimal128(10, 2)
+        );
+        assert_eq!(
+            null_schema.field(1).data_type(),
+            &DataType::Decimal128(38, 0)
+        );
+        let null_batch = rows_to_record_batch(null_schema, &null_rows).expect("all-null batch");
+        assert_eq!(null_batch.num_rows(), 2);
+        assert_eq!(null_batch.column(0).null_count(), 2);
+        assert_eq!(null_batch.column(1).null_count(), 2);
+    }
+
+    #[test]
+    fn decimal_export_rejects_overflow_and_lossy_downscale() {
+        let cols_overflow =
+            vec![MssqlColumnMeta::new("small", ColumnType::Decimaln).with_decimal_meta(3, 0)];
+        let overflow_rows = vec![vec![MssqlCellValue::Decimal(Numeric::new_with_scale(
+            1000, 0,
+        ))]];
+        let overflow_schema = build_arrow_schema(&cols_overflow, &overflow_rows);
+        let err = rows_to_record_batch(overflow_schema, &overflow_rows)
+            .expect_err("precision overflow must return Data error");
+        assert_eq!(err.kind, MssqlErrorKind::Data);
+
+        let cols_lossy =
+            vec![MssqlColumnMeta::new("two_dp", ColumnType::Decimaln).with_decimal_meta(10, 2)];
+        let lossy_rows = vec![vec![MssqlCellValue::Decimal(Numeric::new_with_scale(
+            12345, 3,
+        ))]];
+        let lossy_schema = build_arrow_schema(&cols_lossy, &lossy_rows);
+        let err = rows_to_record_batch(lossy_schema, &lossy_rows)
+            .expect_err("lossy fractional truncation must return Data error");
+        assert_eq!(err.kind, MssqlErrorKind::Data);
+
+        let cols_scale_overflow =
+            vec![MssqlColumnMeta::new("scale38", ColumnType::Decimaln).with_decimal_meta(38, 38)];
+        let scale_overflow_rows =
+            vec![vec![MssqlCellValue::Decimal(Numeric::new_with_scale(1, 0))]];
+        let scale_overflow_schema = build_arrow_schema(&cols_scale_overflow, &scale_overflow_rows);
+        let err = rows_to_record_batch(scale_overflow_schema, &scale_overflow_rows)
+            .expect_err("1.0 rescaled to Decimal128(38, 38) must return Data error");
+        assert_eq!(err.kind, MssqlErrorKind::Data);
+
+        let mul_overflow_rows = vec![vec![MssqlCellValue::Decimal(Numeric::new_with_scale(4, 0))]];
+        let mul_overflow_schema = build_arrow_schema(&cols_scale_overflow, &mul_overflow_rows);
+        let err = rows_to_record_batch(mul_overflow_schema, &mul_overflow_rows)
+            .expect_err("4 rescaled to Decimal128(38, 38) must hit checked_mul overflow");
+        assert_eq!(err.kind, MssqlErrorKind::Data);
+
+        let cols_i128_min =
+            vec![MssqlColumnMeta::new("i128_min", ColumnType::Decimaln).with_decimal_meta(38, 0)];
+        let i128_min_rows = vec![vec![MssqlCellValue::Decimal(Numeric::new_with_scale(
+            i128::MIN,
+            0,
+        ))]];
+        let i128_min_schema = build_arrow_schema(&cols_i128_min, &i128_min_rows);
+        let err = rows_to_record_batch(i128_min_schema, &i128_min_rows)
+            .expect_err("i128::MIN exceeds Decimal128(38, 0) precision and must return Data error");
+        assert_eq!(err.kind, MssqlErrorKind::Data);
+    }
+
+    #[test]
+    fn decimal_export_invalid_declared_meta_falls_back_and_negative_schema_scale_rejected() {
+        let cols = vec![
+            MssqlColumnMeta::new("zero_prec", ColumnType::Decimaln).with_decimal_meta(0, 0),
+            MssqlColumnMeta::new("scale_gt_prec", ColumnType::Numericn).with_decimal_meta(5, 6),
+        ];
+        let rows = vec![vec![
+            MssqlCellValue::Decimal(Numeric::new_with_scale(1234, 2)),
+            MssqlCellValue::Decimal(Numeric::new_with_scale(-75, 1)),
+        ]];
+        let schema = build_arrow_schema(&cols, &rows);
+        assert_eq!(schema.field(0).data_type(), &DataType::Decimal128(4, 2));
+        assert_eq!(schema.field(1).data_type(), &DataType::Decimal128(2, 1));
+
+        let empty_schema = build_arrow_schema(&cols, &[]);
+        assert_eq!(
+            empty_schema.field(0).data_type(),
+            &DataType::Decimal128(38, 0)
+        );
+        assert_eq!(
+            empty_schema.field(1).data_type(),
+            &DataType::Decimal128(38, 0)
+        );
+
+        let neg_scale_schema = Arc::new(Schema::new(vec![Field::new(
+            "neg_scale",
+            DataType::Decimal128(10, -1),
+            true,
+        )]));
+        let err = rows_to_record_batch(
+            neg_scale_schema,
+            &[vec![MssqlCellValue::Decimal(Numeric::new_with_scale(
+                10, 0,
+            ))]],
+        )
+        .expect_err("Decimal128(10, -1) must be rejected as Data error");
+        assert_eq!(err.kind, MssqlErrorKind::Data);
+    }
+
+    #[test]
+    fn time64_nanosecond_export_preserves_subsecond_and_nulls() {
+        use arrow_array::{Array, cast::AsArray, types::Time64NanosecondType};
+
+        let cols = vec![MssqlColumnMeta::new("event_time", ColumnType::Timen)];
+        let t_midnight = NaiveTime::from_hms_nano_opt(0, 0, 0, 0).expect("midnight");
+        let t_midday = NaiveTime::from_hms_nano_opt(12, 34, 56, 123_456_700).expect("midday");
+        let t_max = NaiveTime::from_hms_nano_opt(23, 59, 59, 999_999_900).expect("max time7");
+        let t_leap = NaiveTime::from_hms_nano_opt(23, 59, 59, 1_500_000_000).expect("leap");
+
+        let rows = vec![
+            vec![MssqlCellValue::Time(t_midnight)],
+            vec![MssqlCellValue::Time(t_midday)],
+            vec![MssqlCellValue::Time(t_max)],
+            vec![MssqlCellValue::Null],
+            vec![MssqlCellValue::Time(t_leap)],
+        ];
+
+        let schema = build_arrow_schema(&cols, &rows);
+        assert_eq!(
+            schema.field(0).data_type(),
+            &DataType::Time64(TimeUnit::Nanosecond)
+        );
+        let batch = rows_to_record_batch(schema, &rows).expect("time batch");
+        let arr = batch.column(0).as_primitive::<Time64NanosecondType>();
+        assert_eq!(arr.value(0), 0);
+        assert_eq!(arr.value(1), 45_296_123_456_700);
+        assert_eq!(arr.value(2), 86_399_999_999_900);
+        assert!(arr.is_null(3));
+        assert_eq!(arr.value(4), 86_399_999_999_999);
+    }
+
+    #[test]
+    fn guid_export_emits_fixed_size_binary_16_with_arrow_uuid_metadata() {
+        use arrow_array::{Array, cast::AsArray};
+        use uuid::Uuid;
+
+        let u1 = Uuid::parse_str("01020304-0506-0708-090a-0b0c0d0e0f10").expect("u1");
+        let u2 = Uuid::parse_str("f1e2d3c4-b5a6-9788-7766-554433221100").expect("u2");
+        let cols = vec![MssqlColumnMeta::new("item_id", ColumnType::Guid)];
+        let rows = vec![
+            vec![MssqlCellValue::Uuid(u1)],
+            vec![MssqlCellValue::Null],
+            vec![MssqlCellValue::Uuid(u2)],
+        ];
+
+        let schema = build_arrow_schema(&cols, &rows);
+        let field = schema.field(0);
+        assert_eq!(field.data_type(), &DataType::FixedSizeBinary(16));
+        assert_eq!(
+            field.metadata().get(ARROW_EXTENSION_NAME_KEY),
+            Some(&ARROW_UUID_EXTENSION_NAME.to_string())
+        );
+
+        let batch = rows_to_record_batch(schema, &rows).expect("guid batch");
+        let arr = batch.column(0).as_fixed_size_binary();
+        assert_eq!(arr.value(0), u1.as_bytes());
+        assert!(arr.is_null(1));
+        assert_eq!(arr.value(2), u2.as_bytes());
+
+        let empty_schema = build_arrow_schema(&cols, &[]);
+        assert_eq!(
+            empty_schema.field(0).data_type(),
+            &DataType::FixedSizeBinary(16)
+        );
+        assert_eq!(
+            empty_schema
+                .field(0)
+                .metadata()
+                .get(ARROW_EXTENSION_NAME_KEY),
+            Some(&ARROW_UUID_EXTENSION_NAME.to_string())
+        );
+        let empty_batch = rows_to_record_batch(empty_schema, &[]).expect("empty guid batch");
+        assert_eq!(empty_batch.num_rows(), 0);
+    }
+
+    #[test]
+    fn variant_sample_inference_exports_typed_decimal_time_uuid() {
+        use arrow_array::{cast::AsArray, types::Decimal128Type, types::Time64NanosecondType};
+        use uuid::Uuid;
+
+        let u = Uuid::parse_str("11223344-5566-7788-99aa-bbccddeeff00").expect("uuid");
+        let t = NaiveTime::from_hms_nano_opt(8, 15, 30, 500_000_100).expect("time");
+        let cols = vec![
+            MssqlColumnMeta::new("v_dec", ColumnType::SSVariant),
+            MssqlColumnMeta::new("v_time", ColumnType::Null),
+            MssqlColumnMeta::new("v_uuid", ColumnType::Udt),
+        ];
+        let rows = vec![
+            vec![
+                MssqlCellValue::Null,
+                MssqlCellValue::Null,
+                MssqlCellValue::Null,
+            ],
+            vec![
+                MssqlCellValue::Decimal(Numeric::new_with_scale(-4275, 2)),
+                MssqlCellValue::Time(t),
+                MssqlCellValue::Uuid(u),
+            ],
+        ];
+
+        let schema = build_arrow_schema(&cols, &rows);
+        assert_eq!(schema.field(0).data_type(), &DataType::Decimal128(4, 2));
+        assert_eq!(
+            schema.field(1).data_type(),
+            &DataType::Time64(TimeUnit::Nanosecond)
+        );
+        assert_eq!(schema.field(2).data_type(), &DataType::FixedSizeBinary(16));
+        assert_eq!(
+            schema.field(2).metadata().get(ARROW_EXTENSION_NAME_KEY),
+            Some(&ARROW_UUID_EXTENSION_NAME.to_string())
+        );
+
+        let batch = rows_to_record_batch(schema, &rows).expect("variant batch");
+        assert_eq!(
+            batch.column(0).as_primitive::<Decimal128Type>().value(1),
+            -4275
+        );
+        assert_eq!(
+            batch
+                .column(1)
+                .as_primitive::<Time64NanosecondType>()
+                .value(1),
+            29_730_500_000_100
+        );
+        assert_eq!(
+            batch.column(2).as_fixed_size_binary().value(1),
+            u.as_bytes()
+        );
+    }
+
+    #[test]
+    fn typed_columns_reject_mismatched_variants_and_non_16_byte_uuid_bytes() {
+        let dec_schema = build_arrow_schema(
+            &[MssqlColumnMeta::new("d", ColumnType::Decimaln).with_decimal_meta(10, 2)],
+            &[],
+        );
+        let err = rows_to_record_batch(dec_schema, &[vec![MssqlCellValue::String("12.34".into())]])
+            .expect_err("String in Decimal128 column must error");
+        assert_eq!(err.kind, MssqlErrorKind::Data);
+
+        let time_schema = build_arrow_schema(&[MssqlColumnMeta::new("t", ColumnType::Timen)], &[]);
+        let err = rows_to_record_batch(time_schema, &[vec![MssqlCellValue::Int64(123)]])
+            .expect_err("Int64 in Time64(Nanosecond) column must error");
+        assert_eq!(err.kind, MssqlErrorKind::Data);
+
+        let guid_schema = build_arrow_schema(&[MssqlColumnMeta::new("g", ColumnType::Guid)], &[]);
+        let valid_raw = vec![0xABu8; 16];
+        let valid_batch = rows_to_record_batch(
+            Arc::clone(&guid_schema),
+            &[vec![MssqlCellValue::Bytes(valid_raw.clone())]],
+        )
+        .expect("16-byte Bytes in FixedSizeBinary(16) must be accepted");
+        assert_eq!(
+            arrow_array::cast::AsArray::as_fixed_size_binary(valid_batch.column(0).as_ref())
+                .value(0),
+            valid_raw.as_slice()
+        );
+
+        let err_short = rows_to_record_batch(
+            Arc::clone(&guid_schema),
+            &[vec![MssqlCellValue::Bytes(vec![1, 2, 3])]],
+        )
+        .expect_err("3-byte Bytes in FixedSizeBinary(16) must error");
+        assert_eq!(err_short.kind, MssqlErrorKind::Data);
+
+        let err_long = rows_to_record_batch(
+            Arc::clone(&guid_schema),
+            &[vec![MssqlCellValue::Bytes(vec![0; 17])]],
+        )
+        .expect_err("17-byte Bytes in FixedSizeBinary(16) must error");
+        assert_eq!(err_long.kind, MssqlErrorKind::Data);
+
+        let err_variant = rows_to_record_batch(
+            guid_schema,
+            &[vec![MssqlCellValue::String(
+                "01020304-0506-0708-090a-0b0c0d0e0f10".into(),
+            )]],
+        )
+        .expect_err("String in FixedSizeBinary(16) must error");
+        assert_eq!(err_variant.kind, MssqlErrorKind::Data);
     }
 }
