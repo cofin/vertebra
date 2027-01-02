@@ -5,7 +5,7 @@ chapter_id: ch06-storage-enterprise-signing
 title: "Add S3 STS session_token to SigV4 presigning and verification"
 description: "Add optional session_token (X-Amz-Security-Token) to Rust S3SignConfig::sign_v4_url and verify_v4_url, PyO3 bindings, Python SigningConfig, derive_signing_from_config, _SIGNING_BACKFILL_RULES, and _native.pyi."
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: behavior_tdd
 worksheet_format: compact
@@ -33,7 +33,7 @@ plan_revision: 2
 plan_commit: "9e85026a8"
 claimed_by: null
 claimed_at: null
-commit: null
+commit: "d979a1354"
 sources:
   - id: ch06-spec
     resource: repo:.agents/bundles/specs/vdp-stacked-prs/chapters/ch06-storage-enterprise-signing/spec.md

@@ -5,7 +5,7 @@ chapter_id: ch06-storage-enterprise-signing
 title: "Retain OciObjectStore, add dynamic create_oci_par, and sync docs"
 description: "Retain Option<Arc<OciObjectStore>> on ObjectStoreEngine, implement create_oci_par over Cavage RSA-SHA256 signing in Rust and Python vertebra.storage, verify with mock HTTP tests, and update OKF and usage docs."
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: integration_acceptance
 worksheet_format: full
@@ -47,7 +47,7 @@ plan_revision: 2
 plan_commit: "9e85026a8"
 claimed_by: null
 claimed_at: null
-commit: null
+commit: "d979a1354"
 sources:
   - id: ch06-spec
     resource: repo:.agents/bundles/specs/vdp-stacked-prs/chapters/ch06-storage-enterprise-signing/spec.md

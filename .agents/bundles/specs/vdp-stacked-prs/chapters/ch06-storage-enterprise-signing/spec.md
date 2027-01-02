@@ -6,7 +6,7 @@ chapter_id: ch06-storage-enterprise-signing
 title: "Enterprise Cloud Storage Presigning (S3 STS, Azure UDK SAS, OCI PAR)"
 description: "Add S3 STS session-token SigV4 presigning, Azure Entra ID User Delegation Key fetch/caching and User Delegation SAS signing, and dynamic object-scoped OCI PAR creation in pure Rust and Python."
 status: stable
-state: planned
+state: completed
 planning_quality: standard
 planning_degraded_reason: null
 planning_status: complete
@@ -15,13 +15,16 @@ depends_on_chapters:
 replan_trigger: null
 plan_revision: 2
 plan_commit: "9e85026a8"
-current_task: "ch06:t01"
-last_verified_checkpoint: null
-last_reviewed_commit: null
+current_task: null
+last_verified_checkpoint: "d979a1354"
+last_reviewed_commit: d979a1354
 generated:
   by: "flow/0.30.1"
   at: "2027-01-01T22:30:00Z"
 verified:
+  - by: "agent:code-reviewer"
+    at: "2027-01-02T03:48:00Z"
+    commit: "d979a1354"
   - by: "agent:spec-reviewer"
     at: "2027-01-01T23:21:01Z"
     commit: "9e85026a8"
@@ -160,7 +163,7 @@ This chapter implements all three enterprise presigning flows in pure Rust (`--n
 
 ## 3. Documentation & OKF Knowledge Plan
 
-Status: `[0/3 files documented]`
+Status: `[3/3 files documented]`
 
 | Target File | Kind | Task | Update Summary |
 | --- | --- | --- | --- |
@@ -178,9 +181,9 @@ Status: `[0/3 files documented]`
 
 ## 5. Implementation Plan
 
-- [ ] `ch06:t01` — Add S3 STS `session_token` (`X-Amz-Security-Token`) presigning and verification across Rust and Python (`tasks/t01-s3-sts-session-token.md`)
-- [ ] `ch06:t02` — Add Azure Entra ID User Delegation Key fetch/cache and User Delegation SAS signing across Rust and Python (`tasks/t02-azure-user-delegation-sas.md`)
-- [ ] `ch06:t03` — Retain `OciObjectStore` on `ObjectStoreEngine`, add dynamic `create_oci_par`, and sync OKF/usage docs (`tasks/t03-oci-dynamic-par-and-docs.md`)
+- [x] [d979a13] `ch06:t01` — Add S3 STS `session_token` (`X-Amz-Security-Token`) presigning and verification across Rust and Python (`tasks/t01-s3-sts-session-token.md`)
+- [x] [d979a13] `ch06:t02` — Add Azure Entra ID User Delegation Key fetch/cache and User Delegation SAS signing across Rust and Python (`tasks/t02-azure-user-delegation-sas.md`)
+- [x] [d979a13] `ch06:t03` — Retain `OciObjectStore` on `ObjectStoreEngine`, add dynamic `create_oci_par`, and sync OKF/usage docs (`tasks/t03-oci-dynamic-par-and-docs.md`)
 
 ### Build Pre-Step (After Rust Changes)
 
@@ -196,9 +199,8 @@ cargo fmt --all -- --check && cargo clippy -p vertebra-storage --no-default-feat
 
 ## 6. Current State & Remaining Plan Snapshot
 
-- **State**: `planned` (`status: stable`, `plan_revision: 2`, `plan_commit: "9e85026a8"`).
-- **Progress**: `0/3` tasks completed (`ch06:t01`..`ch06:t03` pending).
-- **Next Task**: `ch06:t01` (`tasks/t01-s3-sts-session-token.md`).
+- **State**: `completed` (`status: stable`, `plan_revision: 2`, `plan_commit: "9e85026a8"`, `last_verified_checkpoint: "d979a1354"`, `last_reviewed_commit: "d979a1354"`).
+- **Progress**: `3/3` tasks completed (`d979a1354`); independently audited (2/2 `APPROVE`), `vertebra-storage` wheel rebuilt + `stubtest` passing, 65/65 Rust integration tests and 65/65 Python signing unit tests passing.
 
 [^root-spec]: `.agents/bundles/specs/vdp-stacked-prs/spec.md` — Master stacked-PR roadmap specification for `vdp-stacked-prs`.
 [^storage-cargo]: `crates/vertebra-storage/Cargo.toml` — `vertebra-storage` manifest and dependencies.
