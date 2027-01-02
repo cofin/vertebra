@@ -34,13 +34,16 @@ depends_on_chapters: []
 replan_trigger: null
 plan_revision: 2
 plan_commit: "9e85026a8"
-last_verified_checkpoint: "dd33aaeda"
-last_reviewed_chapter: ch11-mssql-typed-arrow-export
-last_reviewed_commit: "dd33aaeda"
+last_verified_checkpoint: "48de80298"
+last_reviewed_chapter: ch04-ipc-cross-uid-slab-dbrpc
+last_reviewed_commit: "48de80298"
 generated:
   by: "flow/0.30.1"
   at: "2027-01-01T22:28:00Z"
 verified:
+  - by: "agent:code-reviewer"
+    at: "2027-01-02T03:32:00Z"
+    commit: "48de80298"
   - by: "agent:code-reviewer"
     at: "2027-01-02T03:26:00Z"
     commit: "dd33aaeda"
@@ -312,7 +315,7 @@ Wave 4:  ├── ch08 (#737 vertebra-wire Arrow Flight + Flight SQL)        [a
 
 ## 3. Documentation & OKF Knowledge Plan
 
-Status: `[11/39 files documented]` (each owning chapter updates its corresponding user docs, skills, and OKF chapters in present tense before chapter review):
+Status: `[13/39 files documented]` (each owning chapter updates its corresponding user docs, skills, and OKF chapters in present tense before chapter review):
 
 | Target File | Kind | Owning Chapter | Summary of Update |
 | --- | --- | --- | --- |
@@ -382,7 +385,7 @@ Status: `[11/39 files documented]` (each owning chapter updates its correspondin
 - [x] [b28f0f1] `ch01-optional-pyo3-and-upgrades` — Upgrade dependencies and make `pyo3` optional across all driver and storage crates (`chapters/ch01-optional-pyo3-and-upgrades/spec.md`)
 - [x] [4ad1d21] `ch02-arrow-stream-and-c-abi` — Add `ArrowStreamSource`, Arrow C Data Interface, and OLAP broker capsule parity (`chapters/ch02-arrow-stream-and-c-abi/spec.md`)
 - [ ] `ch03-streaming-arrow-wire-vre2` — Lift streaming `ArrowWireTranscoder`, zero-copy `ArrowCursor`, and >64 MiB `VRE2` streaming (`chapters/ch03-streaming-arrow-wire-vre2/spec.md`)
-- [ ] `ch04-ipc-cross-uid-slab-dbrpc` — Add cross-UID broker attach, `ArrowSlabRing` with spill fallback, and cross-process DBRPC (`chapters/ch04-ipc-cross-uid-slab-dbrpc/spec.md`)
+- [x] [48de802] `ch04-ipc-cross-uid-slab-dbrpc` — Add cross-UID broker attach, `ArrowSlabRing` with spill fallback, and cross-process DBRPC (`chapters/ch04-ipc-cross-uid-slab-dbrpc/spec.md`)
 - [x] [f5b9ec4] `ch05-http-lame-duck-h2-otlp` — Add HTTP lame-duck drain, streaming HTTP/2 gRPC pass-through, ALPN config, and Rust OTLP (`chapters/ch05-http-lame-duck-h2-otlp/spec.md`)
 - [ ] `ch06-storage-enterprise-signing` — Add S3 STS tokens, Azure User Delegation SAS, and dynamic OCI PAR creation (`chapters/ch06-storage-enterprise-signing/spec.md`)
 - [ ] `ch07-wire-pgwire-and-delta-sharing` — Lift PG codecs to `vertebra-db` and add `vertebra-wire` (`pgwire` + `delta-sharing`) (`chapters/ch07-wire-pgwire-and-delta-sharing/spec.md`)
@@ -408,9 +411,9 @@ Reserve slow release gates (full workspace tests, wheel isolation verification, 
 
 ## 6. Current State & Remaining Plan Snapshot
 
-- **State**: `active` (`status: stable`, `plan_revision: 2`, `plan_commit: "9e85026a8"`, `last_verified_checkpoint: "dd33aaeda"`, `last_reviewed_chapter: ch11-mssql-typed-arrow-export`, `last_reviewed_commit: "dd33aaeda"`).
-- **Progress**: `4/16` chapters completed (`ch01-optional-pyo3-and-upgrades` `#718` at `b28f0f11b`, `ch02-arrow-stream-and-c-abi` `#733`/`#736` at `4ad1d2188`, `ch05-http-lame-duck-h2-otlp` `#726` at `f5b9ec4d9`, `ch11-mssql-typed-arrow-export` `#735` at `dd33aaeda`).
-- **Active Chapter**: `ch09-oracle-ecid-describe-wallet` (next stacked chapter in integration queue).
+- **State**: `active` (`status: stable`, `plan_revision: 2`, `plan_commit: "9e85026a8"`, `last_verified_checkpoint: "48de80298"`, `last_reviewed_chapter: ch04-ipc-cross-uid-slab-dbrpc`, `last_reviewed_commit: "48de80298"`).
+- **Progress**: `5/16` chapters completed (`ch01-optional-pyo3-and-upgrades` `#718` at `b28f0f11b`, `ch02-arrow-stream-and-c-abi` `#733`/`#736` at `4ad1d2188`, `ch05-http-lame-duck-h2-otlp` `#726` at `f5b9ec4d9`, `ch11-mssql-typed-arrow-export` `#735` at `dd33aaeda`, `ch04-ipc-cross-uid-slab-dbrpc` `#725` at `48de80298`).
+- **Active Chapter**: `ch09-oracle-ecid-describe-wallet` (next stacked chapter in integration queue; `ch03` unblocked for parallel worktree implementation).
 
 [^root-pyproject]: `pyproject.toml` — Root `vertebra-core` manifest, extras, and tool configuration.
 [^server-pyproject]: `crates/vertebra-http/pyproject.toml` — `vertebra-server` package manifest and wheel include/exclude boundaries.

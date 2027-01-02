@@ -5,7 +5,7 @@ chapter_id: ch04-ipc-cross-uid-slab-dbrpc
 title: "Add opt-in Unix PeerAuthPolicy to broker_attach and shm"
 description: "Introduce PeerAuthPolicy (SameUid, AllowGid, AllowUids) across Unix broker_attach and shm with SO_PEERCRED/getpeereid enforcement and negative tests."
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: behavior_tdd
 worksheet_format: full
@@ -34,9 +34,12 @@ tests:
 estimated_loc: 380
 plan_revision: 2
 plan_commit: "9e85026a8"
-claimed_by: null
-claimed_at: null
-commit: null
+claimed_by: "agent:executor"
+claimed_at: "2027-01-02T02:44:00Z"
+commit: "48de80298"
+last_verified_commit: "48de80298"
+last_verified_at: "2027-01-02T03:31:40Z"
+verification_evidence: "cargo test -p vertebra-core --lib broker_attach (6/6), --lib shm (52/52), --test it shm (31/31)"
 sources:
   - id: core-lib
     resource: repo:crates/vertebra-core/src/lib.rs
