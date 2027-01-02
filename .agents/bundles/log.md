@@ -1,5 +1,10 @@
 # Bundle Activity Log
 
+## 2027-01-01
+
+- 2027-01-01 `plan`: Planned and approved `vdp-stacked-prs` (`Vertebra Data Platform Stacked PRs (#718-#737)`) at revision 2 (16 stacked-PR chapters, 52 tasks across 4 waves resolving all 20 open issues `#718`–`#737`, `planning_quality: standard`) atop `9e85026a8` on branch `feat/vdp-plan` after two independent strong-model review rounds (Round 1: 15 Critical, 23 Important, 6 Minor adopted; Round 2: 0 Critical, 5 Important adopted); stamped `status: stable` and `plan_commit: "9e85026a8"`.
+- 2027-01-01 `setup`: Aligned Flow OKF v0.3 bundle, skills, and harness agent pointers on `feat/vdp-plan` (`34d532ea0`): updated `product/product.md`, `product/tech-stack.md`, and `knowledge/workflow.md` to match `0.14.0` manifests, `RSGI 2.0`, Click CLI subcommands, `.vertebra`/`.vertebra_async` SQLAlchemy dialects, `pack` (`vacpack>=0.3.0`), `3`-stage `py-test`, Clippy lints, `strip = "symbols"`, and per-package PyPI release environments; repaired stale skill reference paths (`framework/app/core.py`, removed `_onefile_extract.py`); refreshed 8 stale `.claude/agents/` and `.codex/agents/` pointers via `flow agents sync`.
+
 ## 2026-12-31
 
 - 2026-12-31 `learn`: Added ADR-013 for the flat repository layout (`crates/`, `python/`, `tests/`, `js/`), updated `repo:` citations and links across the bundle, and documented per-package PyPI environments in `packaging-and-pgo.md`.
