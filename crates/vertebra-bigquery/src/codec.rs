@@ -1,6 +1,7 @@
 //! BigQuery GoogleSQL parameter encoding, REST v2 response decoding, and SQL classification helpers.
 
 use std::collections::HashMap;
+use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD as BASE64_STD, STANDARD_NO_PAD as BASE64_NO_PAD};
@@ -837,6 +838,129 @@ pub struct BigQueryRowError {
     pub index: i64,
     pub code: i32,
     pub message: String,
+}
+
+/// Retry and backoff policy for resuming a BigQuery Storage Read stream on transient gRPC errors.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BigQueryReadResumePolicy {
+    pub max_retries_per_stream: usize,
+    pub initial_backoff: Duration,
+    pub max_backoff: Duration,
+}
+
+impl Default for BigQueryReadResumePolicy {
+    fn default() -> Self {
+        Self {
+            max_retries_per_stream: 3,
+            initial_backoff: Duration::from_millis(100),
+            max_backoff: Duration::from_secs(2),
+        }
+    }
+}
+
+/// Options for streaming a BigQuery table over Storage Read API v1 via
+/// [`crate::client::BigQueryClient::read_table_stream`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BigQueryReadStreamOptions {
+    pub selected_fields: Vec<String>,
+    pub row_restriction: Option<String>,
+    pub max_streams: i32,
+    pub compression: BigQueryArrowCompression,
+    pub snapshot_time_unix_micros: Option<i64>,
+    pub channel_capacity: usize,
+    pub resume_policy: BigQueryReadResumePolicy,
+}
+
+impl Default for BigQueryReadStreamOptions {
+    fn default() -> Self {
+        Self {
+            selected_fields: Vec::new(),
+            row_restriction: None,
+            max_streams: 4,
+            compression: BigQueryArrowCompression::Lz4Frame,
+            snapshot_time_unix_micros: None,
+            channel_capacity: 8,
+            resume_policy: BigQueryReadResumePolicy::default(),
+        }
+    }
+}
+
+/// Reference to the destination table produced by a completed BigQuery query job.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DestinationTableRef {
+    pub project_id: String,
+    pub dataset_id: String,
+    pub table_id: String,
+    pub job_id: Option<String>,
+    pub location: Option<String>,
+}
+
+impl DestinationTableRef {
+    /// Return the canonical Storage Read/Write resource path for this destination table.
+    pub fn table_resource(&self) -> String {
+        format!(
+            "projects/{}/datasets/{}/tables/{}",
+            self.project_id, self.dataset_id, self.table_id
+        )
+    }
+}
+
+/// Result returned by BigQuery REST v2 `jobs.cancel`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BigQueryCancelJobResult {
+    pub project_id: String,
+    pub job_id: String,
+    pub location: Option<String>,
+    pub state: String,
+}
+
+/// Extract a [`DestinationTableRef`] from a BigQuery REST v2 `Job` JSON payload
+/// (`configuration.query.destinationTable` and `jobReference`).
+pub fn extract_destination_table_ref(resp: &Value) -> Result<DestinationTableRef, BigQueryError> {
+    let dest = resp
+        .get("configuration")
+        .and_then(|c| c.get("query"))
+        .and_then(|q| q.get("destinationTable"))
+        .ok_or_else(|| {
+            BigQueryError::InvalidArgument(
+                "BigQuery job response is missing configuration.query.destinationTable".to_string(),
+            )
+        })?;
+    let required_field = |key: &str| -> Result<String, BigQueryError> {
+        dest.get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .ok_or_else(|| {
+                BigQueryError::InvalidArgument(format!(
+                    "BigQuery destinationTable is missing non-empty '{key}'"
+                ))
+            })
+    };
+    let project_id = required_field("projectId")?;
+    let dataset_id = required_field("datasetId")?;
+    let table_id = required_field("tableId")?;
+    let job_ref = resp.get("jobReference");
+    let job_id = job_ref
+        .and_then(|jr| jr.get("jobId"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let location = job_ref
+        .and_then(|jr| jr.get("location"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    Ok(DestinationTableRef {
+        project_id,
+        dataset_id,
+        table_id,
+        job_id,
+        location,
+    })
 }
 
 /// Per-query execution options for [`crate::client::BigQueryClient::query_with_options`].
@@ -1689,5 +1813,106 @@ mod tests {
                 Err(BigQueryError::InvalidArgument(_))
             ));
         }
+    }
+
+    #[test]
+    fn extract_destination_table_ref_handles_explicit_anonymous_and_missing_fields() {
+        let anon = json!({
+            "jobReference": {
+                "projectId": "analytics-proj",
+                "jobId": "job-anon-1",
+                "location": "US"
+            },
+            "configuration": {
+                "query": {
+                    "destinationTable": {
+                        "projectId": "analytics-proj",
+                        "datasetId": "_a1b2c3d4",
+                        "tableId": "anon_999"
+                    }
+                }
+            },
+            "status": { "state": "DONE" }
+        });
+        let dest = extract_destination_table_ref(&anon).expect("anonymous destination table");
+        assert_eq!(dest.project_id, "analytics-proj");
+        assert_eq!(dest.dataset_id, "_a1b2c3d4");
+        assert_eq!(dest.table_id, "anon_999");
+        assert_eq!(dest.job_id.as_deref(), Some("job-anon-1"));
+        assert_eq!(dest.location.as_deref(), Some("US"));
+        assert_eq!(
+            dest.table_resource(),
+            "projects/analytics-proj/datasets/_a1b2c3d4/tables/anon_999"
+        );
+
+        let explicit = json!({
+            "configuration": {
+                "query": {
+                    "destinationTable": {
+                        "projectId": "p1",
+                        "datasetId": "d1",
+                        "tableId": "t1"
+                    }
+                }
+            }
+        });
+        let explicit_dest = extract_destination_table_ref(&explicit).expect("explicit table");
+        assert_eq!(explicit_dest.job_id, None);
+        assert_eq!(explicit_dest.location, None);
+        assert_eq!(
+            explicit_dest.table_resource(),
+            "projects/p1/datasets/d1/tables/t1"
+        );
+
+        for invalid in [
+            json!({}),
+            json!({ "configuration": { "query": {} } }),
+            json!({
+                "configuration": {
+                    "query": {
+                        "destinationTable": { "projectId": "", "datasetId": "d1", "tableId": "t1" }
+                    }
+                }
+            }),
+            json!({
+                "configuration": {
+                    "query": {
+                        "destinationTable": { "projectId": "p1", "tableId": "t1" }
+                    }
+                }
+            }),
+            json!({
+                "configuration": {
+                    "query": {
+                        "destinationTable": { "projectId": "p1", "datasetId": "d1", "tableId": "   " }
+                    }
+                }
+            }),
+        ] {
+            assert!(
+                matches!(
+                    extract_destination_table_ref(&invalid),
+                    Err(BigQueryError::InvalidArgument(_))
+                ),
+                "expected InvalidArgument for {invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn read_stream_options_and_resume_policy_defaults() {
+        let opts = BigQueryReadStreamOptions::default();
+        assert!(opts.selected_fields.is_empty());
+        assert_eq!(opts.row_restriction, None);
+        assert_eq!(opts.max_streams, 4);
+        assert_eq!(opts.compression, BigQueryArrowCompression::Lz4Frame);
+        assert_eq!(opts.snapshot_time_unix_micros, None);
+        assert_eq!(opts.channel_capacity, 8);
+        assert_eq!(opts.resume_policy.max_retries_per_stream, 3);
+        assert_eq!(
+            opts.resume_policy.initial_backoff,
+            Duration::from_millis(100)
+        );
+        assert_eq!(opts.resume_policy.max_backoff, Duration::from_secs(2));
     }
 }

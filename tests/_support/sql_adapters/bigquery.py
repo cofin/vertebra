@@ -5,6 +5,7 @@ import threading
 from collections.abc import Mapping, Sequence
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from typing import Any
+from urllib.parse import parse_qs, unquote, urlsplit
 
 from vertebra._vertebra import ArrowCursor as RustArrowCursor
 
@@ -24,6 +25,14 @@ class MockBigQueryRestServer:
         self.requests: list[dict[str, Any]] = []
         self.inserted_rows: list[dict[str, Any]] = []
         self.session_counter: int = 0
+        self.job_poll_states: list[str] = []
+        self.job_destination_table: dict[str, str] = {
+            "projectId": "test-proj",
+            "datasetId": "_anon_ds",
+            "tableId": "anon_tbl_1",
+        }
+        self.job_error: tuple[int, dict[str, Any]] | None = None
+        self.cancel_requests: list[dict[str, Any]] = []
 
         parent = self
 
@@ -33,6 +42,34 @@ class MockBigQueryRestServer:
 
             def do_GET(self) -> None:
                 parent.requests.append({"method": "GET", "path": self.path, "body": {}})
+                split = urlsplit(self.path)
+                segments = [unquote(seg) for seg in split.path.strip("/").split("/") if seg]
+                if len(segments) == 6 and segments[0:3] == ["bigquery", "v2", "projects"] and segments[4] == "jobs":
+                    project_id = segments[3]
+                    job_id = segments[5]
+                    query_params = parse_qs(split.query)
+                    location = query_params.get("location", [None])[0]
+                    if parent.job_error is not None:
+                        status_code, err_payload = parent.job_error
+                        self._send_json(status_code, err_payload)
+                        return
+                    state = parent.job_poll_states.pop(0) if parent.job_poll_states else "DONE"
+                    job_ref: dict[str, Any] = {"projectId": project_id, "jobId": job_id}
+                    if location is not None:
+                        job_ref["location"] = location
+                    payload: dict[str, Any] = {
+                        "jobReference": job_ref,
+                        "status": {"state": state},
+                    }
+                    if state == "DONE":
+                        payload["configuration"] = {
+                            "query": {
+                                "destinationTable": dict(parent.job_destination_table),
+                            }
+                        }
+                    self._send_json(200, payload)
+                    return
+
                 self._send_json(
                     200,
                     {
@@ -50,8 +87,58 @@ class MockBigQueryRestServer:
                 raw_body = self.rfile.read(length).decode("utf-8") if length > 0 else "{}"
                 body = json.loads(raw_body) if raw_body else {}
                 parent.requests.append({"method": "POST", "path": self.path, "body": body})
+                split = urlsplit(self.path)
+                segments = [unquote(seg) for seg in split.path.strip("/").split("/") if seg]
 
-                if self.path.endswith("/jobs"):
+                if (
+                    len(segments) == 7
+                    and segments[0:3] == ["bigquery", "v2", "projects"]
+                    and segments[4] == "jobs"
+                    and segments[6] == "cancel"
+                ):
+                    project_id = segments[3]
+                    job_id = segments[5]
+                    query_params = parse_qs(split.query)
+                    location = query_params.get("location", [None])[0]
+                    parent.cancel_requests.append(
+                        {
+                            "path": self.path,
+                            "route": split.path,
+                            "query": query_params,
+                            "project_id": project_id,
+                            "job_id": job_id,
+                            "location": location,
+                        }
+                    )
+                    if job_id == "missing-job":
+                        self._send_json(
+                            404,
+                            {
+                                "error": {
+                                    "code": 404,
+                                    "message": f"Not found: Job {project_id}:{job_id}",
+                                    "status": "NOT_FOUND",
+                                }
+                            },
+                        )
+                        return
+                    job_ref: dict[str, Any] = {"projectId": project_id, "jobId": job_id}
+                    if location is not None:
+                        job_ref["location"] = location
+                    self._send_json(
+                        200,
+                        {
+                            "kind": "bigquery#jobCancelResponse",
+                            "jobComplete": True,
+                            "job": {
+                                "jobReference": job_ref,
+                                "status": {"state": "DONE"},
+                            },
+                        },
+                    )
+                    return
+
+                if split.path.endswith("/jobs"):
                     query_cfg = body.get("configuration", {}).get("query", {})
                     is_dry_run = bool(body.get("configuration", {}).get("dryRun", False))
                     if is_dry_run:
@@ -84,11 +171,39 @@ class MockBigQueryRestServer:
                         self._send_json(200, resp)
                         return
                     sql = str(query_cfg.get("query", ""))
+                    if "FAIL_HTTP_JOB" in sql.upper():
+                        self._send_json(
+                            400,
+                            {
+                                "error": {
+                                    "code": 400,
+                                    "message": "Simulated query job HTTP failure",
+                                    "status": "INVALID_ARGUMENT",
+                                    "errors": [{"reason": "invalidQuery"}],
+                                }
+                            },
+                        )
+                        return
+                    if parent.job_error is not None:
+                        status_code, err_payload = parent.job_error
+                        self._send_json(status_code, err_payload)
+                        return
                     resp = parent._build_query_response(sql, body)
+                    req_job_ref = body.get("jobReference")
+                    if isinstance(req_job_ref, dict) and req_job_ref.get("jobId"):
+                        resp["jobReference"] = {
+                            "projectId": str(req_job_ref.get("projectId") or "test-proj"),
+                            "jobId": str(req_job_ref["jobId"]),
+                            **(
+                                {"location": str(req_job_ref["location"])}
+                                if req_job_ref.get("location")
+                                else {"location": "US"}
+                            ),
+                        }
                     self._send_json(200, resp)
                     return
 
-                if self.path.endswith("/queries"):
+                if split.path.endswith("/queries"):
                     sql = str(body.get("query", ""))
                     resp = parent._build_query_response(sql, body)
                     self._send_json(200, resp)
@@ -291,10 +406,71 @@ class BigQueryToolClient:
         row_restriction: str | None = None,
         max_streams: int = 4,
         compression: str = "LZ4_FRAME",
+        snapshot_time_unix_micros: int | None = None,
     ) -> RustArrowCursor:
         """Unsupported stub satisfying SyncBigQueryClientProtocol."""
-        _ = (project_id, dataset_id, table_id, selected_fields, row_restriction, max_streams, compression)
+        _ = (
+            project_id,
+            dataset_id,
+            table_id,
+            selected_fields,
+            row_restriction,
+            max_streams,
+            compression,
+            snapshot_time_unix_micros,
+        )
         raise NotImplementedError
+
+    def submit_query_job_and_wait(
+        self,
+        sql: str,
+        params_json: str | None = None,
+        session_id: str | None = None,
+        create_session: bool = False,
+        destination_table: str | None = None,
+        write_disposition: str | None = None,
+        maximum_bytes_billed: int | None = None,
+        job_timeout_ms: int | None = None,
+        priority: str | None = None,
+        labels: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        """Record a query job submission and return a synthetic destination table reference."""
+        _ = (
+            params_json,
+            session_id,
+            create_session,
+            destination_table,
+            write_disposition,
+            job_timeout_ms,
+            priority,
+            labels,
+        )
+        self.billing_caps.append(maximum_bytes_billed)
+        self.requests.append(("submit_query_job_and_wait", sql, threading.get_ident()))
+        return {
+            "project_id": "analytics-proj",
+            "dataset_id": "_anon_ds",
+            "table_id": "anon_tbl_1",
+            "job_id": "job-submit-1",
+            "location": "US",
+            "table_resource": "projects/analytics-proj/datasets/_anon_ds/tables/anon_tbl_1",
+        }
+
+    def cancel_job(
+        self,
+        job_id: str,
+        *,
+        project_id: str | None = None,
+        location: str | None = None,
+    ) -> dict[str, Any]:
+        """Record a job cancellation request and return a synthetic cancel response."""
+        self.requests.append(("cancel_job", job_id, threading.get_ident()))
+        return {
+            "project_id": project_id or "analytics-proj",
+            "job_id": job_id,
+            "location": location,
+            "state": "DONE",
+        }
 
     def append_arrow(
         self,
@@ -535,11 +711,56 @@ class AsyncBigQueryToolClient:
         row_restriction: str | None = None,
         max_streams: int = 4,
         compression: str = "LZ4_FRAME",
+        snapshot_time_unix_micros: int | None = None,
     ) -> RustArrowCursor:
         """Unsupported stub satisfying AsyncBigQueryClientProtocol."""
         return self.client.read_table_arrow(
-            project_id, dataset_id, table_id, selected_fields, row_restriction, max_streams, compression
+            project_id,
+            dataset_id,
+            table_id,
+            selected_fields,
+            row_restriction,
+            max_streams,
+            compression,
+            snapshot_time_unix_micros,
         )
+
+    async def submit_query_job_and_wait(
+        self,
+        sql: str,
+        params_json: str | None = None,
+        session_id: str | None = None,
+        create_session: bool = False,
+        destination_table: str | None = None,
+        write_disposition: str | None = None,
+        maximum_bytes_billed: int | None = None,
+        job_timeout_ms: int | None = None,
+        priority: str | None = None,
+        labels: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        """Return async destination table reference from the wrapped tool double."""
+        return self.client.submit_query_job_and_wait(
+            sql,
+            params_json,
+            session_id,
+            create_session,
+            destination_table,
+            write_disposition,
+            maximum_bytes_billed,
+            job_timeout_ms,
+            priority,
+            labels,
+        )
+
+    async def cancel_job(
+        self,
+        job_id: str,
+        *,
+        project_id: str | None = None,
+        location: str | None = None,
+    ) -> dict[str, Any]:
+        """Return async job cancellation confirmation from the wrapped tool double."""
+        return self.client.cancel_job(job_id, project_id=project_id, location=location)
 
     async def append_arrow(
         self,

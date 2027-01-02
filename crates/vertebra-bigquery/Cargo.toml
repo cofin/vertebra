@@ -19,19 +19,22 @@ extension-module = ["pyo3", "pyo3/extension-module"]
 
 [dependencies]
 arrow-array = { workspace = true }
-arrow-ipc = { workspace = true }
+arrow-buffer = { workspace = true }
+arrow-ipc = { workspace = true, features = ["lz4", "zstd"] }
 arrow-schema = { workspace = true }
 base64 = { workspace = true }
 bytes = { workspace = true }
 chrono = { workspace = true }
 google-cloud-bigquery = { workspace = true }
 google-cloud-gax = { workspace = true }
+google-cloud-wkt = { workspace = true }
 pyo3 = { workspace = true, optional = true }
 reqwest = { workspace = true }
 rustls = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "net", "time", "sync", "io-util"] }
+tonic = { workspace = true }
 url = { workspace = true }
 vertebra-core = { path = "../vertebra-core", default-features = false, features = ["gcp-auth", "rustls-provider"] }
 vertebra-db = { path = "../vertebra-db", default-features = false, features = ["arrow-ffi", "arrow-shm", "broker", "gcp", "runtime"] }
@@ -41,7 +44,6 @@ pyo3-build-config = { workspace = true }
 
 [dev-dependencies]
 google-cloud-rpc = { workspace = true }
-google-cloud-wkt = { workspace = true }
 http = { workspace = true }
 http-body-util = { workspace = true }
 hyper = { workspace = true }

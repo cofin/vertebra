@@ -2,10 +2,14 @@
 //! (`BigQueryRead` -> `VTBARROW` `ShmRegion` & `BigQueryWrite.AppendRows`) client engine.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
+use arrow_array::RecordBatch;
+use arrow_schema::SchemaRef;
 use bytes::Bytes;
 use google_cloud_bigquery::client::{Read, Write};
 use google_cloud_bigquery::error::{AppendError, CommitError, WriterBuilderError};
@@ -15,12 +19,17 @@ use google_cloud_bigquery::write::stream_type::{BufferedStream, CommittedStream,
 use google_cloud_gax::retry_policy::RetryPolicyExt as _;
 use serde_json::{Map, Value, json};
 use thiserror::Error;
+use tokio::sync::{Notify, mpsc};
 use vertebra_core::TlsProfile;
 use vertebra_core::gcp_auth::{GcpTokenCache, SharedGcpTokenCacheHandle};
 use vertebra_core::id::uuid4_str;
 use vertebra_core::shm::ShmRegion;
 use vertebra_db::arrow_ffi::ArrowFfiInput;
-use vertebra_db::gcp::{install_rustls_provider, official_credentials};
+use vertebra_db::gcp::{gax_error_info, install_rustls_provider, official_credentials};
+use vertebra_db::{
+    ArrowStreamSource, BoxFuture, CancelHandle, CancelSignal, ChannelArrowStreamSource,
+    TransportError, poll_channel_with_cancel,
+};
 
 use crate::arrow_ipc::{build_arrow_record_batch, write_read_rows_batches_to_shm};
 use crate::codec::{
@@ -86,9 +95,9 @@ pub struct BigQueryClientConfig {
     pub auth_options: HashMap<String, String>,
     pub token_cache: Option<SharedGcpTokenCacheHandle>,
     pub pool_size: usize,
-    /// PEM roots added to the REST (`jobs.query`/`jobs.insert`) client. The Storage Read/Write gRPC clients use the system trust store plus bundled roots and ignore this value.
+    /// PEM roots added to the REST (`jobs.query`/`jobs.insert`) client and Storage Read gRPC client (`Read::builder().with_extension(ClientTlsConfig)`). Storage Write gRPC fails closed on HTTPS endpoints when set because upstream `google-cloud-bigquery 0.21.0` `Write::builder()` omits `with_extension`.
     pub ca_pem: Option<Vec<u8>>,
-    /// TLS profile applied to the REST (`jobs.query`/`jobs.insert`) client. The Storage Read/Write gRPC clients use the pinned `google-cloud-bigquery` builder and ignore this value.
+    /// TLS profile applied to the REST (`jobs.query`/`jobs.insert`) client. Storage Read/Write gRPC clients fail closed under `TlsProfile::Strict` because upstream `google-cloud-gax`/`tonic` omits custom `rustls::ClientConfig` hooks.
     pub tls_profile: TlsProfile,
 }
 
@@ -205,6 +214,145 @@ fn build_rest_http_client(
         .map_err(|e| BigQueryError::Http(e.to_string()))
 }
 
+/// Out-of-band cancellation handle for [`BigQueryReadStream`].
+#[derive(Debug)]
+pub struct BigQueryReadCancelHandle {
+    signal: Arc<CancelSignal>,
+    stopped: AtomicBool,
+    notify: Arc<Notify>,
+    abort_handles: Mutex<Vec<tokio::task::AbortHandle>>,
+}
+
+impl BigQueryReadCancelHandle {
+    fn new(signal: Arc<CancelSignal>) -> Self {
+        Self {
+            signal,
+            stopped: AtomicBool::new(false),
+            notify: Arc::new(Notify::new()),
+            abort_handles: Mutex::new(Vec::new()),
+        }
+    }
+
+    #[inline]
+    fn is_stopped(&self) -> bool {
+        self.signal.is_cancelled() || self.stopped.load(Ordering::Acquire)
+    }
+
+    fn register_abort(&self, handle: tokio::task::AbortHandle) {
+        if self.is_stopped() {
+            handle.abort();
+            return;
+        }
+        let mut guard = self
+            .abort_handles
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.is_stopped() {
+            handle.abort();
+        } else {
+            guard.push(handle);
+        }
+    }
+
+    fn abort_all(&self) {
+        self.signal.mark_cancelled();
+        let handles = {
+            let mut guard = self
+                .abort_handles
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.stopped.store(true, Ordering::Release);
+            std::mem::take(&mut *guard)
+        };
+        self.notify.notify_waiters();
+        for handle in handles {
+            handle.abort();
+        }
+    }
+
+    fn abort_siblings_only(&self) {
+        let handles = {
+            let mut guard = self
+                .abort_handles
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.stopped.store(true, Ordering::Release);
+            std::mem::take(&mut *guard)
+        };
+        self.notify.notify_waiters();
+        for handle in handles {
+            handle.abort();
+        }
+    }
+}
+
+impl CancelHandle for BigQueryReadCancelHandle {
+    fn cancel(&self) -> BoxFuture<'_, Result<(), TransportError>> {
+        self.abort_all();
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// Backpressured pure-Rust [`ArrowStreamSource`] streaming BigQuery Storage Read API v1
+/// `ReadRows` batches across parallel stream workers over a bounded `tokio::sync::mpsc` channel.
+///
+/// Dropping this stream or invoking [`ArrowStreamSource::cancel_handle`] aborts all spawned
+/// `ReadRows` workers immediately so gRPC streams close without leaking tasks.
+pub struct BigQueryReadStream {
+    schema: SchemaRef,
+    channel: ChannelArrowStreamSource,
+    cancel_signal: Arc<CancelSignal>,
+    cancel_handle: Arc<BigQueryReadCancelHandle>,
+    exhausted: bool,
+}
+
+const _: fn() = || {
+    fn assert_stream<T: ArrowStreamSource + Send + Unpin>() {}
+    assert_stream::<BigQueryReadStream>();
+};
+
+impl Drop for BigQueryReadStream {
+    fn drop(&mut self) {
+        self.cancel_handle.abort_all();
+    }
+}
+
+impl ArrowStreamSource for BigQueryReadStream {
+    fn schema(&self) -> SchemaRef {
+        Arc::clone(&self.schema)
+    }
+
+    fn poll_next_batch(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<RecordBatch, TransportError>>> {
+        let this = self.get_mut();
+        if this.exhausted {
+            return Poll::Ready(None);
+        }
+        poll_channel_with_cancel(
+            &mut this.channel,
+            &this.cancel_signal,
+            &mut this.exhausted,
+            cx,
+        )
+    }
+
+    fn cancel_handle(&self) -> Option<Arc<dyn CancelHandle>> {
+        Some(Arc::clone(&self.cancel_handle) as Arc<dyn CancelHandle>)
+    }
+}
+
+fn wkt_timestamp_from_micros(micros: i64) -> Result<google_cloud_wkt::Timestamp, BigQueryError> {
+    let secs = micros.div_euclid(1_000_000);
+    let nanos = (micros.rem_euclid(1_000_000) * 1_000) as i32;
+    google_cloud_wkt::Timestamp::new(secs, nanos).map_err(|e| {
+        BigQueryError::InvalidArgument(format!(
+            "invalid BigQuery snapshot_time_unix_micros {micros}: {e}"
+        ))
+    })
+}
+
 /// Pure-Rust Google Cloud BigQuery client over REST v2 and Storage Read/Write API v1.
 pub struct BigQueryClient {
     config: BigQueryClientConfig,
@@ -213,6 +361,7 @@ pub struct BigQueryClient {
     queries_url: String,
     jobs_url: String,
     queries_base_url: Option<url::Url>,
+    jobs_base_url: Option<url::Url>,
     project_parent: String,
     default_dataset_json: Option<Value>,
     config_labels_json: Option<Value>,
@@ -276,6 +425,16 @@ impl BigQueryClient {
             ]);
             Some(u)
         });
+        let jobs_base_url = url::Url::parse(&rest_endpoint).ok().and_then(|mut u| {
+            u.path_segments_mut().ok()?.extend([
+                "bigquery",
+                "v2",
+                "projects",
+                config.project_id.as_str(),
+                "jobs",
+            ]);
+            Some(u)
+        });
         let project_parent = format!("projects/{}", config.project_id);
         let default_dataset_json = config
             .dataset_id
@@ -323,6 +482,7 @@ impl BigQueryClient {
             queries_url,
             jobs_url,
             queries_base_url,
+            jobs_base_url,
             project_parent,
             default_dataset_json,
             config_labels_json,
@@ -375,6 +535,27 @@ impl BigQueryClient {
         Ok(())
     }
 
+    fn build_grpc_tls_extension(
+        &self,
+    ) -> Result<Option<tonic::transport::ClientTlsConfig>, BigQueryError> {
+        if self.config.tls_profile == TlsProfile::Strict {
+            return Err(BigQueryError::InvalidArgument(
+                "BigQuery Storage Read/Write gRPC clients do not yet support tls_profile='strict' because upstream google-cloud-gax/tonic omits custom rustls::ClientConfig; use tls_profile='compatible' for Storage API calls"
+                    .to_string(),
+            ));
+        }
+        if let Some(ref pem) = self.config.ca_pem
+            && !is_cleartext_http_url(&self.storage_endpoint)
+        {
+            return Ok(Some(
+                tonic::transport::ClientTlsConfig::new()
+                    .with_webpki_roots()
+                    .ca_certificate(tonic::transport::Certificate::from_pem(pem.clone())),
+            ));
+        }
+        Ok(None)
+    }
+
     async fn storage_read(&self) -> Result<Arc<Read>, BigQueryError> {
         self.ensure_open()?;
         if let Some(ref read) = self.injected_read {
@@ -388,17 +569,23 @@ impl BigQueryClient {
         if let Some(read) = guard.as_ref() {
             return Ok(Arc::clone(read));
         }
+        let tls_ext = self.build_grpc_tls_extension()?;
         install_rustls_provider();
-        let read = Arc::new(
-            Read::builder()
-                .with_endpoint(self.storage_endpoint.clone())
-                .with_credentials(official_credentials(self.token_cache.clone()))
-                .build()
-                .await
-                .map_err(|e| {
-                    BigQueryError::Http(format!("failed to build BigQuery Read client: {e}"))
-                })?,
-        );
+        let mut builder = Read::builder()
+            .with_endpoint(self.storage_endpoint.clone())
+            .with_credentials(official_credentials(self.token_cache.clone()));
+        if let Some(tls_cfg) = tls_ext {
+            builder = builder.with_extension(tls_cfg);
+        }
+        if let Some(ms) = self.config.job_timeout_ms {
+            builder = builder.with_retry_policy(
+                google_cloud_gax::retry_policy::Aip194Strict
+                    .with_time_limit(Duration::from_millis(ms.max(1))),
+            );
+        }
+        let read = Arc::new(builder.build().await.map_err(|e| {
+            BigQueryError::Http(format!("failed to build BigQuery Read client: {e}"))
+        })?);
         self.ensure_open()?;
         *guard = Some(Arc::clone(&read));
         Ok(read)
@@ -413,6 +600,13 @@ impl BigQueryClient {
         self.ensure_open()?;
         if let Some(write) = guard.as_ref() {
             return Ok(Arc::clone(write));
+        }
+        let tls_ext = self.build_grpc_tls_extension()?;
+        if tls_ext.is_some() {
+            return Err(BigQueryError::InvalidArgument(
+                "BigQuery Storage Write gRPC client does not yet support custom ca_pem because upstream google-cloud-bigquery 0.21.0 Write::builder() omits with_extension(ClientTlsConfig); use Storage Read or REST v2 for custom ca_pem"
+                    .to_string(),
+            ));
         }
         install_rustls_provider();
         let write = Arc::new(
@@ -557,32 +751,233 @@ impl BigQueryClient {
         })
     }
 
-    /// Read a BigQuery table via Storage Read API v1 (`CreateReadSession` + parallel `ReadRows` streams)
-    /// directly into a zero-copy `VTBARROW` shared-memory `ShmRegion`.
-    pub async fn read_table_to_shm_arrow(
+    /// Submit a BigQuery query job via `jobs.insert` and poll `jobs.get` until `status.state == "DONE"`
+    /// without draining REST JSON rows, returning the job's [`DestinationTableRef`].
+    pub async fn submit_query_job_and_wait(
         &self,
-        project_id: &str,
-        dataset_id: &str,
-        table_id: &str,
-        selected_fields: &[String],
-        row_restriction: Option<&str>,
-        max_streams: i32,
-    ) -> Result<(String, usize, usize, Arc<ShmRegion>), BigQueryError> {
-        self.read_table_to_shm_arrow_with_compression(
-            project_id,
-            dataset_id,
-            table_id,
-            selected_fields,
-            row_restriction,
-            max_streams,
-            BigQueryArrowCompression::Lz4Frame,
+        sql: &str,
+        params: &[BigQueryQueryParameter],
+        options: &BigQueryQueryOptions,
+    ) -> Result<DestinationTableRef, BigQueryError> {
+        self.submit_query_job_and_wait_with_policy(
+            sql,
+            params,
+            options,
+            DEFAULT_POLL_INITIAL_DELAY,
+            DEFAULT_POLL_MAX_DELAY,
+            DEFAULT_MAX_POLL_ITERATIONS,
         )
         .await
     }
 
-    /// Read a BigQuery table via Storage Read API v1 with an explicit Arrow compression codec.
-    pub async fn read_table_to_shm_arrow_with_compression(
+    async fn submit_query_job_and_wait_with_policy(
         &self,
+        sql: &str,
+        params: &[BigQueryQueryParameter],
+        options: &BigQueryQueryOptions,
+        initial_delay: Duration,
+        max_delay: Duration,
+        max_polls: usize,
+    ) -> Result<DestinationTableRef, BigQueryError> {
+        self.ensure_open()?;
+        if options.dry_run {
+            return Err(BigQueryError::InvalidArgument(
+                "submit_query_job_and_wait does not support dry_run=true; use dry_run() instead"
+                    .to_string(),
+            ));
+        }
+
+        let payload = self.build_jobs_insert_payload(sql, params, options);
+        let mut current = self
+            .send_rest_json(reqwest::Method::POST, &self.jobs_url, Some(&payload))
+            .await?;
+        check_rest_error(&current)?;
+
+        let job_project_id = current
+            .get("jobReference")
+            .and_then(|jr| jr.get("projectId"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(self.config.project_id.as_str())
+            .to_string();
+        let job_id = current
+            .get("jobReference")
+            .and_then(|jr| jr.get("jobId"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let mut location = current
+            .get("jobReference")
+            .and_then(|jr| jr.get("location"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| self.config.location.clone());
+
+        let timeout_ms = options.job_timeout_ms.or(self.config.job_timeout_ms);
+        let deadline = timeout_ms.map(|ms| tokio::time::Instant::now() + Duration::from_millis(ms));
+        let mut delay = initial_delay;
+        let mut polls = 0usize;
+
+        while !current
+            .get("status")
+            .and_then(|s| s.get("state"))
+            .and_then(Value::as_str)
+            .is_some_and(|st| st.eq_ignore_ascii_case("DONE"))
+        {
+            let jid = job_id.as_deref().ok_or_else(|| {
+                BigQueryError::InvalidArgument(
+                    "BigQuery jobs.insert response is not DONE and omits jobReference.jobId"
+                        .to_string(),
+                )
+            })?;
+            if polls >= max_polls {
+                return Err(BigQueryError::Api {
+                    status: 504,
+                    message: format!(
+                        "BigQuery job '{jid}' did not complete within {max_polls} poll attempts"
+                    ),
+                    reason: Some("timeout".to_string()),
+                    canonical_status: Some("DEADLINE_EXCEEDED".to_string()),
+                });
+            }
+            if let Some(dl) = deadline
+                && tokio::time::Instant::now() >= dl
+            {
+                return Err(BigQueryError::Api {
+                    status: 504,
+                    message: format!("BigQuery job '{jid}' polling exceeded deadline"),
+                    reason: Some("timeout".to_string()),
+                    canonical_status: Some("DEADLINE_EXCEEDED".to_string()),
+                });
+            }
+            let sleep_for = match deadline {
+                Some(dl) => delay.min(dl.saturating_duration_since(tokio::time::Instant::now())),
+                None => delay,
+            };
+            if !sleep_for.is_zero() {
+                tokio::time::sleep(sleep_for).await;
+            }
+            delay = delay.saturating_mul(2).min(max_delay);
+            polls += 1;
+
+            let poll_url = self.build_job_url(&job_project_id, jid, location.as_deref(), None)?;
+            current = self
+                .send_rest_json_for_project(
+                    reqwest::Method::GET,
+                    &poll_url,
+                    None,
+                    Some(&job_project_id),
+                )
+                .await?;
+            check_rest_error(&current)?;
+            if location.is_none() {
+                location = current
+                    .get("jobReference")
+                    .and_then(|jr| jr.get("location"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+            }
+        }
+
+        let mut dest = extract_destination_table_ref(&current)?;
+        if dest.job_id.is_none() {
+            dest.job_id = job_id;
+        }
+        if dest.location.is_none() {
+            dest.location = location;
+        }
+        Ok(dest)
+    }
+
+    /// Request cancellation of a running BigQuery job via `POST .../jobs/{jobId}/cancel`.
+    pub async fn cancel_job(
+        &self,
+        project_id: &str,
+        location: Option<&str>,
+        job_id: &str,
+    ) -> Result<BigQueryCancelJobResult, BigQueryError> {
+        self.ensure_open()?;
+        let trimmed_job_id = job_id.trim();
+        if trimmed_job_id.is_empty() {
+            return Err(BigQueryError::InvalidArgument(
+                "BigQuery cancel_job requires a non-empty job_id".to_string(),
+            ));
+        }
+        let eff_project = if project_id.trim().is_empty() {
+            self.config.project_id.trim()
+        } else {
+            project_id.trim()
+        };
+        if eff_project.is_empty() {
+            return Err(BigQueryError::InvalidArgument(
+                "BigQuery cancel_job requires a non-empty project_id".to_string(),
+            ));
+        }
+        let eff_location = location
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                self.config
+                    .location
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            });
+        let url = self.build_job_url(eff_project, trimmed_job_id, eff_location, Some("cancel"))?;
+        let resp = self
+            .send_rest_json_for_project(reqwest::Method::POST, &url, None, Some(eff_project))
+            .await?;
+        check_rest_error(&resp)?;
+
+        let job_obj = resp.get("job").unwrap_or(&resp);
+        let job_ref = job_obj.get("jobReference");
+        let resolved_project = job_ref
+            .and_then(|jr| jr.get("projectId"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(eff_project)
+            .to_string();
+        let resolved_job_id = job_ref
+            .and_then(|jr| jr.get("jobId"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(trimmed_job_id)
+            .to_string();
+        let resolved_location = job_ref
+            .and_then(|jr| jr.get("location"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| eff_location.map(str::to_string));
+        let state = job_obj
+            .get("status")
+            .and_then(|s| s.get("state"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("UNKNOWN")
+            .to_string();
+
+        Ok(BigQueryCancelJobResult {
+            project_id: resolved_project,
+            job_id: resolved_job_id,
+            location: resolved_location,
+            state,
+        })
+    }
+
+    async fn create_read_session(
+        &self,
+        read: &Read,
         project_id: &str,
         dataset_id: &str,
         table_id: &str,
@@ -590,9 +985,8 @@ impl BigQueryClient {
         row_restriction: Option<&str>,
         max_streams: i32,
         compression: BigQueryArrowCompression,
-    ) -> Result<(String, usize, usize, Arc<ShmRegion>), BigQueryError> {
-        self.ensure_open()?;
-        let read = self.storage_read().await?;
+        snapshot_time_unix_micros: Option<i64>,
+    ) -> Result<bq_model::ReadSession, BigQueryError> {
         let eff_project = if project_id.trim().is_empty() {
             &self.config.project_id
         } else {
@@ -638,6 +1032,12 @@ impl BigQueryClient {
         if has_read_opts {
             req_session = req_session.set_read_options(read_opts);
         }
+        if let Some(snapshot_micros) = snapshot_time_unix_micros {
+            let ts = wkt_timestamp_from_micros(snapshot_micros)?;
+            req_session = req_session.set_table_modifiers(
+                bq_model::read_session::TableModifiers::new().set_snapshot_time(ts),
+            );
+        }
 
         let session = read
             .create_read_session()
@@ -645,6 +1045,297 @@ impl BigQueryClient {
             .set_read_session(req_session)
             .set_max_stream_count(max_streams.max(1))
             .send()
+            .await?;
+        Ok(session)
+    }
+
+    /// Stream a BigQuery table via Storage Read API v1 (`CreateReadSession` + parallel `ReadRows`)
+    /// as a backpressured pure-Rust [`BigQueryReadStream`] implementing [`ArrowStreamSource`].
+    ///
+    /// Decodes each incoming Arrow IPC frame (including `LZ4_FRAME` and `ZSTD` `BodyCompression`)
+    /// once per batch over a bounded `tokio::sync::mpsc` channel, applies `TableModifiers.snapshot_time`
+    /// when configured, and resumes individual streams from `cumulative_rows_read` on transient
+    /// gRPC errors (`UNAVAILABLE`, `INTERNAL`, `RESOURCE_EXHAUSTED`).
+    pub async fn read_table_stream(
+        &self,
+        project_id: &str,
+        dataset_id: &str,
+        table_id: &str,
+        options: BigQueryReadStreamOptions,
+    ) -> Result<BigQueryReadStream, BigQueryError> {
+        self.ensure_open()?;
+        let read = self.storage_read().await?;
+        let session = self
+            .create_read_session(
+                &read,
+                project_id,
+                dataset_id,
+                table_id,
+                &options.selected_fields,
+                options.row_restriction.as_deref(),
+                options.max_streams,
+                options.compression,
+                options.snapshot_time_unix_micros,
+            )
+            .await?;
+
+        let schema_bytes = session
+            .arrow_schema()
+            .map(|s| s.serialized_schema.clone())
+            .filter(|b| !b.is_empty())
+            .ok_or_else(|| {
+                BigQueryError::InvalidArgument(
+                    "CreateReadSession returned no Arrow schema".to_string(),
+                )
+            })?;
+        let schema = decode_storage_read_schema(&schema_bytes)?;
+
+        let capacity = options.channel_capacity.max(1);
+        let (tx, rx) = mpsc::channel::<Result<RecordBatch, TransportError>>(capacity);
+        let cancel_signal = Arc::new(CancelSignal::new());
+        let cancel_handle = Arc::new(BigQueryReadCancelHandle::new(Arc::clone(&cancel_signal)));
+
+        let resume_policy = options.resume_policy;
+        for stream in session.streams {
+            let read_clone = Arc::clone(&read);
+            let schema_clone = Arc::clone(&schema);
+            let tx_clone = tx.clone();
+            let cancel_handle_clone = Arc::clone(&cancel_handle);
+            let policy = resume_policy.clone();
+            let stream_name = stream.name;
+            let join_handle = tokio::spawn(async move {
+                let mut cumulative_rows_read: i64 = 0;
+                let mut retries_used: usize = 0;
+                let mut backoff = policy.initial_backoff;
+
+                'reconnect: loop {
+                    if cancel_handle_clone.is_stopped() || tx_clone.is_closed() {
+                        return;
+                    }
+                    let open_result = read_clone
+                        .read_rows()
+                        .set_read_stream(stream_name.clone())
+                        .set_offset(cumulative_rows_read)
+                        .send()
+                        .await;
+                    let mut response_stream = match open_result {
+                        Ok(stream) => stream,
+                        Err(err) => {
+                            if cancel_handle_clone.is_stopped() {
+                                return;
+                            }
+                            let info = gax_error_info(&err);
+                            if matches!(info.code, 14 | 13 | 8)
+                                && retries_used < policy.max_retries_per_stream
+                            {
+                                retries_used += 1;
+                                if !backoff.is_zero() {
+                                    let notified = cancel_handle_clone.notify.notified();
+                                    tokio::pin!(notified);
+                                    notified.as_mut().enable();
+                                    if cancel_handle_clone.is_stopped() {
+                                        return;
+                                    }
+                                    tokio::select! {
+                                        () = tokio::time::sleep(backoff) => {}
+                                        () = &mut notified => return,
+                                    }
+                                }
+                                if cancel_handle_clone.is_stopped() {
+                                    return;
+                                }
+                                backoff = backoff.saturating_mul(2).min(policy.max_backoff);
+                                continue 'reconnect;
+                            }
+                            let transport_err =
+                                bigquery_error_to_transport(BigQueryError::Client(err));
+                            let _ = tx_clone.send(Err(transport_err)).await;
+                            cancel_handle_clone.abort_siblings_only();
+                            return;
+                        }
+                    };
+
+                    while let Some(item) = response_stream.next().await {
+                        if cancel_handle_clone.is_stopped() {
+                            return;
+                        }
+                        match item {
+                            Ok(resp) => {
+                                if resp.row_count < 0 {
+                                    let _ = tx_clone
+                                        .send(Err(TransportError::InvalidConfig(format!(
+                                            "BigQuery ReadRows returned negative row_count {}",
+                                            resp.row_count
+                                        ))))
+                                        .await;
+                                    cancel_handle_clone.abort_siblings_only();
+                                    return;
+                                }
+                                let next_offset = match cumulative_rows_read
+                                    .checked_add(resp.row_count)
+                                {
+                                    Some(v) => v,
+                                    None => {
+                                        let _ = tx_clone
+                                            .send(Err(TransportError::InvalidConfig(
+                                                "BigQuery ReadRows cumulative row offset overflowed i64"
+                                                    .to_string(),
+                                            )))
+                                            .await;
+                                        cancel_handle_clone.abort_siblings_only();
+                                        return;
+                                    }
+                                };
+                                if let Some(batch_pb) = resp.arrow_record_batch()
+                                    && !batch_pb.serialized_record_batch.is_empty()
+                                {
+                                    let decoded = match decode_storage_read_record_batch(
+                                        &schema_clone,
+                                        &batch_pb.serialized_record_batch,
+                                    ) {
+                                        Ok(batch) => batch,
+                                        Err(err) => {
+                                            let _ = tx_clone
+                                                .send(Err(bigquery_error_to_transport(err)))
+                                                .await;
+                                            cancel_handle_clone.abort_siblings_only();
+                                            return;
+                                        }
+                                    };
+                                    cumulative_rows_read = next_offset;
+                                    if tx_clone.send(Ok(decoded)).await.is_err() {
+                                        return;
+                                    }
+                                } else {
+                                    cumulative_rows_read = next_offset;
+                                }
+                            }
+                            Err(err) => {
+                                if cancel_handle_clone.is_stopped() {
+                                    return;
+                                }
+                                let info = gax_error_info(&err);
+                                if matches!(info.code, 14 | 13 | 8)
+                                    && retries_used < policy.max_retries_per_stream
+                                {
+                                    retries_used += 1;
+                                    if !backoff.is_zero() {
+                                        let notified = cancel_handle_clone.notify.notified();
+                                        tokio::pin!(notified);
+                                        notified.as_mut().enable();
+                                        if cancel_handle_clone.is_stopped() {
+                                            return;
+                                        }
+                                        tokio::select! {
+                                            () = tokio::time::sleep(backoff) => {}
+                                            () = &mut notified => return,
+                                        }
+                                    }
+                                    if cancel_handle_clone.is_stopped() {
+                                        return;
+                                    }
+                                    backoff = backoff.saturating_mul(2).min(policy.max_backoff);
+                                    continue 'reconnect;
+                                }
+                                let transport_err =
+                                    bigquery_error_to_transport(BigQueryError::Client(err));
+                                let _ = tx_clone.send(Err(transport_err)).await;
+                                cancel_handle_clone.abort_siblings_only();
+                                return;
+                            }
+                        }
+                    }
+                    break 'reconnect;
+                }
+            });
+            cancel_handle.register_abort(join_handle.abort_handle());
+        }
+        drop(tx);
+
+        Ok(BigQueryReadStream {
+            schema: Arc::clone(&schema),
+            channel: ChannelArrowStreamSource::new(schema, rx, None),
+            cancel_signal,
+            cancel_handle,
+            exhausted: false,
+        })
+    }
+
+    /// Read a BigQuery table via Storage Read API v1 (`CreateReadSession` + parallel `ReadRows` streams)
+    /// directly into a zero-copy `VTBARROW` shared-memory `ShmRegion`.
+    pub async fn read_table_to_shm_arrow(
+        &self,
+        project_id: &str,
+        dataset_id: &str,
+        table_id: &str,
+        selected_fields: &[String],
+        row_restriction: Option<&str>,
+        max_streams: i32,
+    ) -> Result<(String, usize, usize, Arc<ShmRegion>), BigQueryError> {
+        self.read_table_to_shm_arrow_with_options(
+            project_id,
+            dataset_id,
+            table_id,
+            selected_fields,
+            row_restriction,
+            max_streams,
+            BigQueryArrowCompression::Lz4Frame,
+            None,
+        )
+        .await
+    }
+
+    /// Read a BigQuery table via Storage Read API v1 with an explicit Arrow compression codec.
+    pub async fn read_table_to_shm_arrow_with_compression(
+        &self,
+        project_id: &str,
+        dataset_id: &str,
+        table_id: &str,
+        selected_fields: &[String],
+        row_restriction: Option<&str>,
+        max_streams: i32,
+        compression: BigQueryArrowCompression,
+    ) -> Result<(String, usize, usize, Arc<ShmRegion>), BigQueryError> {
+        self.read_table_to_shm_arrow_with_options(
+            project_id,
+            dataset_id,
+            table_id,
+            selected_fields,
+            row_restriction,
+            max_streams,
+            compression,
+            None,
+        )
+        .await
+    }
+
+    /// Read a BigQuery table via Storage Read API v1 with explicit Arrow compression codec and
+    /// optional `TableModifiers.snapshot_time` (Unix epoch microseconds).
+    pub async fn read_table_to_shm_arrow_with_options(
+        &self,
+        project_id: &str,
+        dataset_id: &str,
+        table_id: &str,
+        selected_fields: &[String],
+        row_restriction: Option<&str>,
+        max_streams: i32,
+        compression: BigQueryArrowCompression,
+        snapshot_time_unix_micros: Option<i64>,
+    ) -> Result<(String, usize, usize, Arc<ShmRegion>), BigQueryError> {
+        self.ensure_open()?;
+        let read = self.storage_read().await?;
+        let session = self
+            .create_read_session(
+                &read,
+                project_id,
+                dataset_id,
+                table_id,
+                selected_fields,
+                row_restriction,
+                max_streams,
+                compression,
+                snapshot_time_unix_micros,
+            )
             .await?;
 
         let schema_bytes = session
@@ -1147,6 +1838,50 @@ impl BigQueryClient {
         Ok(result)
     }
 
+    fn build_job_url(
+        &self,
+        project_id: &str,
+        job_id: &str,
+        location: Option<&str>,
+        suffix: Option<&str>,
+    ) -> Result<String, BigQueryError> {
+        for (name, seg) in [("project_id", project_id), ("job_id", job_id)] {
+            if seg.is_empty() || matches!(seg, "." | "..") {
+                return Err(BigQueryError::InvalidArgument(format!(
+                    "BigQuery {name} must not be empty or a dot path segment: {seg:?}"
+                )));
+            }
+        }
+        let mut url = if project_id == self.config.project_id
+            && let Some(ref base) = self.jobs_base_url
+        {
+            base.clone()
+        } else {
+            let mut u = url::Url::parse(&self.rest_endpoint).map_err(|e| {
+                BigQueryError::InvalidArgument(format!("invalid BigQuery REST endpoint: {e}"))
+            })?;
+            u.path_segments_mut()
+                .map_err(|()| {
+                    BigQueryError::InvalidArgument("REST endpoint cannot be a base URL".to_string())
+                })?
+                .extend(["bigquery", "v2", "projects", project_id, "jobs"]);
+            u
+        };
+        {
+            let mut segs = url.path_segments_mut().map_err(|()| {
+                BigQueryError::InvalidArgument("REST endpoint cannot be a base URL".to_string())
+            })?;
+            segs.push(job_id);
+            if let Some(extra) = suffix {
+                segs.push(extra);
+            }
+        }
+        if let Some(loc) = location.filter(|s| !s.is_empty()) {
+            url.query_pairs_mut().append_pair("location", loc);
+        }
+        Ok(url.into())
+    }
+
     fn build_get_query_results_url(
         &self,
         job_id: &str,
@@ -1418,13 +2153,30 @@ impl BigQueryClient {
         url: &str,
         body: Option<&Value>,
     ) -> Result<Value, BigQueryError> {
+        self.send_rest_json_for_project(method, url, body, None)
+            .await
+    }
+
+    async fn send_rest_json_for_project(
+        &self,
+        method: reqwest::Method,
+        url: &str,
+        body: Option<&Value>,
+        project_id_override: Option<&str>,
+    ) -> Result<Value, BigQueryError> {
         let mut snapshot = None;
         if let Some(ref cache) = self.token_cache {
             snapshot = Some(cache.get_or_refresh().await.map_err(BigQueryError::Auth)?);
         }
 
         let mut resp = self
-            .dispatch_http_once(method.clone(), url, body, snapshot.as_deref())
+            .dispatch_http_once(
+                method.clone(),
+                url,
+                body,
+                snapshot.as_deref(),
+                project_id_override,
+            )
             .await?;
 
         if resp.status() == reqwest::StatusCode::UNAUTHORIZED
@@ -1433,7 +2185,7 @@ impl BigQueryClient {
             cache.invalidate(snap.generation);
             let refreshed = cache.get_or_refresh().await.map_err(BigQueryError::Auth)?;
             resp = self
-                .dispatch_http_once(method, url, body, Some(&refreshed))
+                .dispatch_http_once(method, url, body, Some(&refreshed), project_id_override)
                 .await?;
         }
 
@@ -1474,9 +2226,17 @@ impl BigQueryClient {
         url: &str,
         body: Option<&Value>,
         snapshot: Option<&vertebra_core::gcp_auth::GcpTokenSnapshot>,
+        project_id_override: Option<&str>,
     ) -> Result<reqwest::Response, BigQueryError> {
         let mut req = self.http_client.request(method, url);
-        if let Some(ref routing_hdr) = self.routing_header {
+        let override_routing = project_id_override
+            .map(str::trim)
+            .filter(|p| !p.is_empty() && *p != self.config.project_id.trim())
+            .and_then(|p| {
+                let encoded: String = url::form_urlencoded::byte_serialize(p.as_bytes()).collect();
+                reqwest::header::HeaderValue::from_str(&format!("project_id={encoded}")).ok()
+            });
+        if let Some(routing_hdr) = override_routing.as_ref().or(self.routing_header.as_ref()) {
             req = req.header("x-goog-request-params", routing_hdr.clone());
         }
         if let Some(snap) = snapshot {
@@ -1594,6 +2354,53 @@ mod tests {
             .unwrap_err();
         assert!(
             matches!(append_err, BigQueryError::InvalidArgument(ref msg) if msg == "BigQuery client is closed")
+        );
+
+        let submit_err = client
+            .submit_query_job_and_wait("SELECT 1", &[], &BigQueryQueryOptions::default())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(submit_err, BigQueryError::InvalidArgument(ref msg) if msg == "BigQuery client is closed")
+        );
+
+        let cancel_err = client
+            .cancel_job("test-proj", None, "job-1")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(cancel_err, BigQueryError::InvalidArgument(ref msg) if msg == "BigQuery client is closed")
+        );
+    }
+
+    #[test]
+    fn build_job_url_rejects_empty_and_dot_segments() {
+        let mut config = BigQueryClientConfig::new("test-proj");
+        config.rest_endpoint = "http://127.0.0.1:9".to_string();
+        let client = BigQueryClient::new(config).expect("client");
+
+        for bad in ["", ".", ".."] {
+            assert!(matches!(
+                client.build_job_url(bad, "job-1", None, None),
+                Err(BigQueryError::InvalidArgument(_))
+            ));
+            assert!(matches!(
+                client.build_job_url("test-proj", bad, None, Some("cancel")),
+                Err(BigQueryError::InvalidArgument(_))
+            ));
+        }
+
+        let encoded = client
+            .build_job_url(
+                "other-proj",
+                "job/42",
+                Some("asia northeast1"),
+                Some("cancel"),
+            )
+            .expect("valid job url");
+        assert_eq!(
+            encoded,
+            "http://127.0.0.1:9/bigquery/v2/projects/other-proj/jobs/job%2F42/cancel?location=asia+northeast1"
         );
     }
 

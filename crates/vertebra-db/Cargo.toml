@@ -17,7 +17,7 @@ vertebra-core = { path = "../vertebra-core", default-features = false }
 arrow-array = { workspace = true, features = ["ffi"], optional = true }
 arrow-buffer = { workspace = true, optional = true }
 arrow-data = { workspace = true, optional = true }
-arrow-ipc = { workspace = true, optional = true }
+arrow-ipc = { workspace = true, features = ["lz4", "zstd"], optional = true }
 arrow-schema = { workspace = true, features = ["ffi"], optional = true }
 base64 = { workspace = true }
 bytes = { workspace = true, optional = true }
@@ -52,7 +52,7 @@ webpki-root-certs = { workspace = true, optional = true }
 pyo3-build-config = { workspace = true }
 
 [dev-dependencies]
-arrow-ipc = { workspace = true }
+arrow-ipc = { workspace = true, features = ["lz4", "zstd"] }
 proptest = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "net", "time", "sync", "macros", "io-util"] }

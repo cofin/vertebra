@@ -277,14 +277,30 @@ class BigQueryCore:
         *,
         selected_fields: Sequence[str] | None = None,
         row_restriction: str | None = None,
+        snapshot_time_unix_micros: int | None = None,
     ) -> str:
         """Wrap a table identifier in a `SELECT` statement or return a SQL query unchanged."""
         stripped = sql_or_table.strip()
         upper = stripped.upper()
+        if snapshot_time_unix_micros is not None and type(snapshot_time_unix_micros) is not int:
+            msg = "snapshot_time_unix_micros must be an integer Unix epoch timestamp in microseconds"
+            raise ValueError(msg)
         if upper.startswith(("SELECT ", "WITH ", "(SELECT ")):
+            if snapshot_time_unix_micros is not None:
+                msg = (
+                    "snapshot_time_unix_micros is only supported for BigQuery table references, "
+                    "not arbitrary SQL queries"
+                )
+                raise ValueError(msg)
             return stripped
         cols = ", ".join(selected_fields) if selected_fields else "*"
         where_clause = f" WHERE {row_restriction}" if row_restriction else ""
+        if snapshot_time_unix_micros is not None:
+            quoted_table = BigQueryTableIdentifier.validate_and_quote(stripped)
+            return (
+                f"SELECT {cols} FROM {quoted_table} "
+                f"FOR SYSTEM_TIME AS OF TIMESTAMP_MICROS({snapshot_time_unix_micros}){where_clause}"
+            )
         return f"SELECT {cols} FROM {stripped}{where_clause}"
 
     @staticmethod

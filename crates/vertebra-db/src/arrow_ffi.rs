@@ -169,17 +169,29 @@ fn ipc_range_within_body(offset: i64, length: i64, body_len: usize) -> bool {
     }
 }
 
-/// Validate an Arrow IPC `RecordBatch` header against `body_len`, rejecting compressed bodies,
-/// negative lengths, out-of-range buffer slices, and invalid field node counts.
+/// Validate an Arrow IPC `RecordBatch` header against `body_len`, permitting validated
+/// `BodyCompressionMethod::BUFFER` compression (`LZ4_FRAME` and `ZSTD`) while rejecting
+/// unsupported compression methods/codecs, negative lengths, out-of-range buffer slices,
+/// and invalid field node counts.
 pub fn validate_ipc_record_batch(
     batch: &arrow_ipc::RecordBatch<'_>,
     body_len: usize,
 ) -> Result<(), String> {
-    if batch.compression().is_some() {
-        return Err(
-            "invalid Arrow IPC stream: compressed BodyCompression frames are not supported"
-                .to_string(),
-        );
+    if let Some(comp) = batch.compression() {
+        if comp.method() != arrow_ipc::BodyCompressionMethod::BUFFER {
+            return Err(format!(
+                "invalid Arrow IPC stream: unsupported BodyCompression method {:?}",
+                comp.method()
+            ));
+        }
+        match comp.codec() {
+            arrow_ipc::CompressionType::LZ4_FRAME | arrow_ipc::CompressionType::ZSTD => {}
+            other => {
+                return Err(format!(
+                    "invalid Arrow IPC stream: unsupported BodyCompression codec {other:?}"
+                ));
+            }
+        }
     }
     if usize::try_from(batch.length()).is_err() {
         return Err(format!(
@@ -219,11 +231,107 @@ pub fn validate_ipc_record_batch(
     Ok(())
 }
 
-/// Validate frame bounds, FlatBuffer headers, buffer ranges, and reject compressed IPC bodies
-/// across an Arrow IPC stream before passing it to `arrow-ipc`.
+/// Validate compressed buffer headers and declared uncompressed byte bounds for an Arrow IPC
+/// `RecordBatch` or `DictionaryBatch` before `arrow-ipc` decompresses any payload buffers.
+///
+/// When `batch.compression().is_some()`, every non-empty buffer slice in `body_slice` must hold at
+/// least the 8-byte little-endian uncompressed length prefix (`>= -1`, where `-1` denotes an
+/// uncompressed buffer payload of `buf.len() - 8` bytes and `0` denotes an empty buffer). When
+/// `max_batch_bytes` is `Some(limit)`, total declared uncompressed bytes across all buffers must
+/// not exceed `limit + buffers.len() * 64` (allowing up to 64-byte Arrow IPC buffer alignment
+/// padding per buffer while preserving exact post-decompression logical memory checks).
+pub fn validate_ipc_compressed_body_bounds(
+    batch: &arrow_ipc::RecordBatch<'_>,
+    body_slice: &[u8],
+    max_batch_bytes: Option<usize>,
+) -> Result<(), String> {
+    if batch.compression().is_none() {
+        return Ok(());
+    }
+    let Some(buffers) = batch.buffers() else {
+        return Ok(());
+    };
+    let mut declared_uncompressed = 0usize;
+    for (index, buffer) in buffers.iter().enumerate() {
+        let off = usize::try_from(buffer.offset()).map_err(|_| {
+            format!(
+                "corrupt Arrow IPC stream: buffer {index} has negative offset {}",
+                buffer.offset()
+            )
+        })?;
+        let len = usize::try_from(buffer.length()).map_err(|_| {
+            format!(
+                "corrupt Arrow IPC stream: buffer {index} has negative length {}",
+                buffer.length()
+            )
+        })?;
+        if len == 0 {
+            continue;
+        }
+        let end = off
+            .checked_add(len)
+            .filter(|&e| e <= body_slice.len())
+            .ok_or_else(|| {
+                format!(
+                    "corrupt Arrow IPC stream: buffer {index} (offset {off}, length {len}) exceeds message body length {}",
+                    body_slice.len()
+                )
+            })?;
+        let buf = &body_slice[off..end];
+        if buf.len() < 8 {
+            return Err(format!(
+                "corrupt Arrow IPC stream: compressed buffer {index} length {} is shorter than 8-byte uncompressed length header",
+                buf.len()
+            ));
+        }
+        let uncompressed_len = i64::from_le_bytes([
+            buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7],
+        ]);
+        if uncompressed_len < -1 {
+            return Err(format!(
+                "corrupt Arrow IPC stream: compressed buffer {index} declares invalid uncompressed length {uncompressed_len}"
+            ));
+        }
+        let effective = if uncompressed_len == 0 {
+            0usize
+        } else if uncompressed_len == -1 {
+            buf.len() - 8
+        } else {
+            usize::try_from(uncompressed_len).map_err(|_| {
+                format!(
+                    "corrupt Arrow IPC stream: compressed buffer {index} uncompressed length {uncompressed_len} overflows usize"
+                )
+            })?
+        };
+        declared_uncompressed = declared_uncompressed.checked_add(effective).ok_or_else(|| {
+            "corrupt Arrow IPC stream: compressed batch declared uncompressed size overflows usize"
+                .to_string()
+        })?;
+    }
+    if let Some(limit) = max_batch_bytes {
+        let max_declared = limit.saturating_add(buffers.len().saturating_mul(64));
+        if declared_uncompressed > max_declared {
+            return Err(format!(
+                "Arrow IPC compressed batch declared uncompressed size {declared_uncompressed} bytes exceeds limit ({limit})"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Validate frame bounds, FlatBuffer headers, buffer ranges, and `BodyCompression` codecs
+/// (`LZ4_FRAME` and `ZSTD` under `BodyCompressionMethod::BUFFER`) across an Arrow IPC stream
+/// before passing it to `arrow-ipc`.
 ///
 /// Returns the byte offset consumed up through the end-of-stream marker (or end of buffer).
 pub fn scan_arrow_ipc_stream(bytes: &[u8]) -> Result<usize, String> {
+    scan_arrow_ipc_stream_with_limit(bytes, None)
+}
+
+fn scan_arrow_ipc_stream_with_limit(
+    bytes: &[u8],
+    max_batch_bytes: Option<usize>,
+) -> Result<usize, String> {
     if bytes.is_empty() {
         return Err("invalid Arrow IPC stream: empty stream".to_string());
     }
@@ -247,6 +355,7 @@ pub fn scan_arrow_ipc_stream(bytes: &[u8]) -> Result<usize, String> {
         if bytes.len() - meta_end < body_len {
             return Err("corrupt Arrow IPC stream: truncated message body".to_string());
         }
+        let body_slice = &bytes[meta_end..meta_end + body_len];
         match message.header_type() {
             arrow_ipc::MessageHeader::Schema => {
                 if saw_schema {
@@ -268,6 +377,7 @@ pub fn scan_arrow_ipc_stream(bytes: &[u8]) -> Result<usize, String> {
                     "invalid Arrow IPC stream: missing record batch header".to_string()
                 })?;
                 validate_ipc_record_batch(&batch, body_len)?;
+                validate_ipc_compressed_body_bounds(&batch, body_slice, max_batch_bytes)?;
             }
             arrow_ipc::MessageHeader::DictionaryBatch => {
                 if !saw_schema {
@@ -281,6 +391,7 @@ pub fn scan_arrow_ipc_stream(bytes: &[u8]) -> Result<usize, String> {
                 })?;
                 if let Some(batch) = dict.data() {
                     validate_ipc_record_batch(&batch, body_len)?;
+                    validate_ipc_compressed_body_bounds(&batch, body_slice, max_batch_bytes)?;
                 }
             }
             other => {
@@ -296,7 +407,8 @@ pub fn scan_arrow_ipc_stream(bytes: &[u8]) -> Result<usize, String> {
 }
 
 /// Validate an Arrow IPC file (`ARROW1`) footer and every referenced record-batch and dictionary
-/// block before passing it to `FileReader`, rejecting out-of-bounds blocks and compressed bodies.
+/// block before passing it to `FileReader`, validating `BodyCompression` headers and rejecting
+/// out-of-bounds blocks or unsupported codecs.
 pub fn validate_arrow_ipc_file(bytes: &[u8]) -> Result<(), String> {
     if bytes.len() < 18 || !bytes.starts_with(b"ARROW1") || !bytes.ends_with(b"ARROW1") {
         return Err("invalid Arrow IPC file: malformed header or trailer".to_string());
@@ -343,7 +455,7 @@ pub fn validate_arrow_ipc_file(bytes: &[u8]) -> Result<(), String> {
             .checked_add(body_len)
             .filter(|&end| end <= footer_start)
             .ok_or_else(|| "invalid Arrow IPC file: block exceeds file bounds".to_string())?;
-        let _ = block_end;
+        let body_slice = &bytes[meta_end..block_end];
         let meta_slice = &bytes[offset..meta_end];
         let (fb_start, fb_len) = read_ipc_meta_header(meta_slice, 0)?;
         if fb_len == 0 {
@@ -368,6 +480,7 @@ pub fn validate_arrow_ipc_file(bytes: &[u8]) -> Result<(), String> {
                     "invalid Arrow IPC file: missing record batch header".to_string()
                 })?;
                 validate_ipc_record_batch(&batch, body_len)?;
+                validate_ipc_compressed_body_bounds(&batch, body_slice, None)?;
             }
             arrow_ipc::MessageHeader::DictionaryBatch => {
                 let dict = message.header_as_dictionary_batch().ok_or_else(|| {
@@ -375,6 +488,7 @@ pub fn validate_arrow_ipc_file(bytes: &[u8]) -> Result<(), String> {
                 })?;
                 if let Some(batch) = dict.data() {
                     validate_ipc_record_batch(&batch, body_len)?;
+                    validate_ipc_compressed_body_bounds(&batch, body_slice, None)?;
                 }
             }
             other => {
@@ -395,15 +509,16 @@ pub fn validate_arrow_ipc_file(bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-/// Validate and decode an Arrow IPC stream with frame-bound checks, `BodyCompression` rejection,
-/// optional per-batch logical memory limits, and a `catch_unwind` guard around `arrow-ipc`.
+/// Validate and decode an Arrow IPC stream with frame-bound checks, validated `LZ4_FRAME`/`ZSTD`
+/// `BodyCompression` support, optional per-batch post-decompression logical memory limits, and a
+/// `catch_unwind` guard around `arrow-ipc`.
 ///
 /// Returns `(schema, batches, consumed_bytes)`.
 pub fn decode_arrow_ipc_stream_guarded(
     bytes: &[u8],
     max_batch_bytes: Option<usize>,
 ) -> Result<(SchemaRef, Vec<RecordBatch>, usize), String> {
-    let scanned_end = scan_arrow_ipc_stream(bytes)?;
+    let scanned_end = scan_arrow_ipc_stream_with_limit(bytes, max_batch_bytes)?;
     match catch_unwind(AssertUnwindSafe(|| {
         let mut cursor = Cursor::new(bytes);
         let mut reader = StreamReader::try_new(&mut cursor, None)
@@ -993,4 +1108,400 @@ pub fn try_extract_arrow_payload(
         return Ok(Some(ArrowInputPayload::Ipc(bytes)));
     }
     Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use arrow_array::{Int32Array, Int64Array, RecordBatch, StringArray};
+    use arrow_ipc::CompressionType;
+    use arrow_ipc::writer::{FileWriter, IpcWriteOptions, StreamWriter};
+    use arrow_schema::{DataType, Field, Schema};
+
+    use super::*;
+
+    fn sample_batch() -> RecordBatch {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("label", DataType::Utf8, true),
+        ]));
+        RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int64Array::from(vec![10, 20, 30, 40])),
+                Arc::new(StringArray::from(vec![
+                    Some("alpha-repeated-alpha-repeated"),
+                    None,
+                    Some("beta-repeated-beta-repeated"),
+                    Some("gamma-repeated-gamma-repeated"),
+                ])),
+            ],
+        )
+        .expect("sample batch")
+    }
+
+    fn encode_compressed_stream(batch: &RecordBatch, codec: CompressionType) -> Vec<u8> {
+        let options = IpcWriteOptions::default()
+            .try_with_compression(Some(codec))
+            .expect("compression options");
+        let mut out = Vec::new();
+        let mut writer = StreamWriter::try_new_with_options(&mut out, batch.schema_ref(), options)
+            .expect("stream writer");
+        writer.write(batch).expect("write batch");
+        writer.finish().expect("finish stream");
+        out
+    }
+
+    fn encode_compressed_file(batch: &RecordBatch, codec: CompressionType) -> Vec<u8> {
+        let options = IpcWriteOptions::default()
+            .try_with_compression(Some(codec))
+            .expect("compression options");
+        let mut out = Vec::new();
+        let mut writer = FileWriter::try_new_with_options(&mut out, batch.schema_ref(), options)
+            .expect("file writer");
+        writer.write(batch).expect("write batch");
+        writer.finish().expect("finish file");
+        out
+    }
+
+    #[test]
+    fn compressed_ipc_streams_round_trip_lz4_and_zstd() {
+        let expected = sample_batch();
+        for codec in [CompressionType::LZ4_FRAME, CompressionType::ZSTD] {
+            let bytes = encode_compressed_stream(&expected, codec);
+            let consumed = scan_arrow_ipc_stream(&bytes).expect("scan compressed stream");
+            assert_eq!(consumed, bytes.len());
+
+            let (schema, batches, decoded_consumed) =
+                decode_arrow_ipc_stream_guarded(&bytes, None).expect("decode compressed stream");
+            assert_eq!(decoded_consumed, bytes.len());
+            assert_eq!(schema, expected.schema());
+            assert_eq!(batches.len(), 1);
+            assert_eq!(batches[0], expected);
+        }
+    }
+
+    #[test]
+    fn compressed_ipc_files_round_trip_lz4_and_zstd() {
+        let expected = sample_batch();
+        for codec in [CompressionType::LZ4_FRAME, CompressionType::ZSTD] {
+            let bytes = encode_compressed_file(&expected, codec);
+            validate_arrow_ipc_file(&bytes).expect("validate compressed file");
+
+            let decoded: Vec<RecordBatch> = decode_arrow_ipc(&bytes)
+                .expect("decode compressed file")
+                .collect::<Result<Vec<_>, _>>()
+                .expect("batches");
+            assert_eq!(decoded.len(), 1);
+            assert_eq!(decoded[0], expected);
+        }
+    }
+
+    #[test]
+    fn guarded_stream_decoder_enforces_max_batch_bytes_after_zstd_decompression() {
+        let schema = Arc::new(Schema::new(vec![Field::new("blob", DataType::Utf8, false)]));
+        let payload = "A".repeat(4096);
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![Arc::new(StringArray::from(vec![payload.as_str(); 16]))],
+        )
+        .expect("compressible batch");
+        let bytes = encode_compressed_stream(&batch, CompressionType::ZSTD);
+        assert!(
+            bytes.len() < 1024,
+            "expected ZSTD stream to compress well, got {} bytes",
+            bytes.len()
+        );
+        let err = decode_arrow_ipc_stream_guarded(&bytes, Some(1024))
+            .expect_err("post-decompression logical size must exceed 1024-byte limit");
+        assert!(err.contains("exceeds limit"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn validate_ipc_record_batch_rejects_unknown_codec_method_and_oob_buffers() {
+        let batch = sample_batch();
+        let zstd_stream = encode_compressed_stream(&batch, CompressionType::ZSTD);
+
+        // Locate the RecordBatch FlatBuffer message inside the encoded ZSTD stream.
+        let (schema_start, schema_len) = read_ipc_meta_header(&zstd_stream, 0).expect("schema hdr");
+        let schema_msg =
+            arrow_ipc::root_as_message(&zstd_stream[schema_start..schema_start + schema_len])
+                .expect("schema msg");
+        let rb_pos = schema_start + schema_len + usize::try_from(schema_msg.bodyLength()).unwrap();
+        let (rb_start, rb_len) = read_ipc_meta_header(&zstd_stream, rb_pos).expect("rb hdr");
+        let rb_meta = zstd_stream[rb_start..rb_start + rb_len].to_vec();
+        let rb_msg = arrow_ipc::root_as_message(&rb_meta).expect("rb msg");
+        let body_len = usize::try_from(rb_msg.bodyLength()).unwrap();
+        let rb = rb_msg.header_as_record_batch().expect("rb");
+        validate_ipc_record_batch(&rb, body_len).expect("valid ZSTD RecordBatch must pass");
+
+        // Locate the BodyCompression table inside `rb_meta` to test invalid codec and method IDs.
+        let comp = rb.compression().expect("compression present");
+        let comp_loc = comp._tab.loc();
+        let vtable_rel = i32::from_le_bytes(rb_meta[comp_loc..comp_loc + 4].try_into().unwrap());
+        let vtable_loc = (comp_loc as isize - vtable_rel as isize) as usize;
+        let vtable_len =
+            u16::from_le_bytes(rb_meta[vtable_loc..vtable_loc + 2].try_into().unwrap()) as usize;
+        let table_len =
+            u16::from_le_bytes(rb_meta[vtable_loc + 2..vtable_loc + 4].try_into().unwrap());
+        let codec_field_off =
+            u16::from_le_bytes(rb_meta[vtable_loc + 4..vtable_loc + 6].try_into().unwrap())
+                as usize;
+        assert!(
+            codec_field_off > 0,
+            "ZSTD codec field must be serialized in BodyCompression"
+        );
+
+        let mut bad_codec = rb_meta.clone();
+        bad_codec[comp_loc + codec_field_off] = 99;
+        let bad_codec_msg = arrow_ipc::root_as_message(&bad_codec).expect("bad codec msg");
+        let err = validate_ipc_record_batch(
+            &bad_codec_msg.header_as_record_batch().expect("rb"),
+            body_len,
+        )
+        .expect_err("unknown codec must fail");
+        assert!(
+            err.contains("unsupported BodyCompression codec"),
+            "unexpected error: {err}"
+        );
+
+        // Append an 8-byte vtable pointing VT_METHOD (slot 6) at the non-zero ZSTD codec byte (1)
+        // so BodyCompression::method() returns BodyCompressionMethod(1) != BUFFER.
+        let mut bad_method = rb_meta.clone();
+        if vtable_len >= 8 {
+            let method_field_off = u16::from_le_bytes(
+                bad_method[vtable_loc + 6..vtable_loc + 8]
+                    .try_into()
+                    .unwrap(),
+            ) as usize;
+            if method_field_off > 0 {
+                bad_method[comp_loc + method_field_off] = 7;
+            } else {
+                bad_method[vtable_loc + 6..vtable_loc + 8]
+                    .copy_from_slice(&(codec_field_off as u16).to_le_bytes());
+            }
+        } else {
+            let pad = (2 - (bad_method.len() % 2)) % 2;
+            bad_method.resize(bad_method.len() + pad, 0);
+            let new_vtable_loc = bad_method.len();
+            bad_method.extend_from_slice(&8u16.to_le_bytes());
+            bad_method.extend_from_slice(&table_len.to_le_bytes());
+            bad_method.extend_from_slice(&(codec_field_off as u16).to_le_bytes());
+            bad_method.extend_from_slice(&(codec_field_off as u16).to_le_bytes());
+            let new_rel = (comp_loc as isize - new_vtable_loc as isize) as i32;
+            bad_method[comp_loc..comp_loc + 4].copy_from_slice(&new_rel.to_le_bytes());
+        }
+        let bad_method_msg = arrow_ipc::root_as_message(&bad_method).expect("bad method msg");
+        let err = validate_ipc_record_batch(
+            &bad_method_msg.header_as_record_batch().expect("rb"),
+            body_len,
+        )
+        .expect_err("non-BUFFER method must fail");
+        assert!(
+            err.contains("unsupported BodyCompression method"),
+            "unexpected error: {err}"
+        );
+
+        // Truncated body_len forces an out-of-bounds buffer slice check.
+        let oob_err =
+            validate_ipc_record_batch(&rb, 1).expect_err("out-of-bounds buffer slice must fail");
+        assert!(
+            oob_err.contains("exceeds message body length"),
+            "unexpected error: {oob_err}"
+        );
+    }
+
+    fn locate_first_message_of_type(
+        stream: &[u8],
+        target: arrow_ipc::MessageHeader,
+    ) -> (usize, usize, usize, usize) {
+        let mut pos = 0usize;
+        while pos < stream.len() {
+            let (meta_start, meta_len) = read_ipc_meta_header(stream, pos).expect("meta header");
+            if meta_len == 0 {
+                break;
+            }
+            let meta_end = meta_start + meta_len;
+            let msg = arrow_ipc::root_as_message(&stream[meta_start..meta_end]).expect("message");
+            let body_len = usize::try_from(msg.bodyLength()).expect("body len");
+            if msg.header_type() == target {
+                return (meta_start, meta_len, meta_end, body_len);
+            }
+            pos = meta_end + body_len;
+        }
+        panic!("message header {target:?} not found in stream");
+    }
+
+    #[test]
+    fn compressed_record_batch_bomb_is_rejected_before_decompression() {
+        let schema = Arc::new(Schema::new(vec![Field::new("blob", DataType::Utf8, false)]));
+        let payload = "Z".repeat(8192);
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![Arc::new(StringArray::from(vec![payload.as_str(); 32]))],
+        )
+        .expect("compressible batch");
+
+        for codec in [CompressionType::ZSTD, CompressionType::LZ4_FRAME] {
+            let mut bytes = encode_compressed_stream(&batch, codec);
+            assert!(
+                bytes.len() < 4096,
+                "expected {codec:?} stream to compress tightly, got {} bytes",
+                bytes.len()
+            );
+
+            // Real high-ratio bomb rejected pre-decompression by declared uncompressed bounds.
+            let err = decode_arrow_ipc_stream_guarded(&bytes, Some(2048))
+                .expect_err("high-ratio compressed batch must be rejected");
+            assert!(err.contains("exceeds limit"), "unexpected error: {err}");
+
+            // Forged multi-terabyte uncompressed length prefix proves rejection happens BEFORE
+            // arrow-ipc attempts to allocate or decompress the payload.
+            let (meta_start, meta_len, body_start, _body_len) =
+                locate_first_message_of_type(&bytes, arrow_ipc::MessageHeader::RecordBatch);
+            let msg =
+                arrow_ipc::root_as_message(&bytes[meta_start..meta_start + meta_len]).expect("msg");
+            let rb = msg.header_as_record_batch().expect("rb");
+            let first_non_empty = rb
+                .buffers()
+                .expect("buffers")
+                .iter()
+                .find(|b| b.length() > 0)
+                .expect("non-empty buffer");
+            let off = usize::try_from(first_non_empty.offset()).unwrap();
+            let huge_len: i64 = 1i64 << 42;
+            bytes[body_start + off..body_start + off + 8].copy_from_slice(&huge_len.to_le_bytes());
+
+            let bomb_err = decode_arrow_ipc_stream_guarded(&bytes, Some(64 * 1024))
+                .expect_err("forged 4 TiB compressed header must be rejected before decompression");
+            assert!(
+                bomb_err.contains("declared uncompressed size")
+                    && bomb_err.contains("exceeds limit"),
+                "unexpected bomb error: {bomb_err}"
+            );
+        }
+    }
+
+    #[test]
+    fn compressed_dictionary_batch_bomb_is_rejected_before_decompression() {
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "cat",
+            DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8)),
+            false,
+        )]));
+        let big_dict_val_a = "D".repeat(16_384);
+        let big_dict_val_b = "E".repeat(16_384);
+        let dict_array = DictionaryArray::<Int32Type>::try_new(
+            Int32Array::from(vec![0, 1, 0, 1]),
+            Arc::new(StringArray::from(vec![
+                big_dict_val_a.as_str(),
+                big_dict_val_b.as_str(),
+            ])),
+        )
+        .expect("dictionary array");
+        let batch = RecordBatch::try_new(schema, vec![Arc::new(dict_array)]).expect("dict batch");
+
+        for codec in [CompressionType::ZSTD, CompressionType::LZ4_FRAME] {
+            let mut bytes = encode_compressed_stream(&batch, codec);
+            let (meta_start, meta_len, body_start, _body_len) =
+                locate_first_message_of_type(&bytes, arrow_ipc::MessageHeader::DictionaryBatch);
+
+            // Real compressed DictionaryBatch exceeding limit is rejected pre-decompression.
+            let err = decode_arrow_ipc_stream_guarded(&bytes, Some(1024))
+                .expect_err("compressed DictionaryBatch exceeding limit must be rejected");
+            assert!(
+                err.contains("declared uncompressed size") && err.contains("exceeds limit"),
+                "unexpected dictionary error: {err}"
+            );
+
+            // Forged multi-terabyte DictionaryBatch uncompressed header is rejected before OOM.
+            let msg =
+                arrow_ipc::root_as_message(&bytes[meta_start..meta_start + meta_len]).expect("msg");
+            let dict = msg.header_as_dictionary_batch().expect("dict");
+            let dict_data = dict.data().expect("dict data");
+            let first_non_empty = dict_data
+                .buffers()
+                .expect("buffers")
+                .iter()
+                .find(|b| b.length() > 0)
+                .expect("non-empty buffer");
+            let off = usize::try_from(first_non_empty.offset()).unwrap();
+            let huge_len: i64 = 1i64 << 42;
+            bytes[body_start + off..body_start + off + 8].copy_from_slice(&huge_len.to_le_bytes());
+
+            let forged_err = decode_arrow_ipc_stream_guarded(&bytes, Some(64 * 1024))
+                .expect_err("forged 4 TiB DictionaryBatch header must fail pre-decompression");
+            assert!(
+                forged_err.contains("declared uncompressed size")
+                    && forged_err.contains("exceeds limit"),
+                "unexpected forged dictionary error: {forged_err}"
+            );
+        }
+    }
+
+    #[test]
+    fn compressed_body_validator_rejects_invalid_negative_and_truncated_buffer_prefixes() {
+        let batch = sample_batch();
+        let bytes = encode_compressed_stream(&batch, CompressionType::ZSTD);
+        let (meta_start, meta_len, body_start, body_len) =
+            locate_first_message_of_type(&bytes, arrow_ipc::MessageHeader::RecordBatch);
+        let msg =
+            arrow_ipc::root_as_message(&bytes[meta_start..meta_start + meta_len]).expect("msg");
+        let rb = msg.header_as_record_batch().expect("rb");
+        let buffers = rb.buffers().expect("buffers");
+        let non_empty_buf = buffers
+            .iter()
+            .find(|b| b.length() > 0)
+            .expect("non-empty buffer");
+        let buf_off = usize::try_from(non_empty_buf.offset()).unwrap();
+        let buf_len = usize::try_from(non_empty_buf.length()).unwrap();
+
+        // 1. Invalid uncompressed_len < -1 (e.g. -2 and i64::MIN) must be rejected.
+        for bad_len in [-2i64, i64::MIN] {
+            let mut mutated = bytes.clone();
+            mutated[body_start + buf_off..body_start + buf_off + 8]
+                .copy_from_slice(&bad_len.to_le_bytes());
+            let err = decode_arrow_ipc_stream_guarded(&mutated, Some(1024 * 1024))
+                .expect_err("uncompressed_len < -1 must fail");
+            assert!(
+                err.contains("invalid uncompressed length"),
+                "unexpected error for {bad_len}: {err}"
+            );
+        }
+
+        // 2. Non-empty compressed buffer slice shorter than 8 bytes must be rejected.
+        // Locate the FlatBuffer `Buffer` struct entry inside `rb_meta` matching (buf_off, buf_len)
+        // and shrink its length field to 4 bytes while keeping it within `body_len`.
+        let mut short_buf_stream = bytes.clone();
+        let target_pair: [u8; 16] = {
+            let mut raw = [0u8; 16];
+            raw[0..8].copy_from_slice(&(buf_off as i64).to_le_bytes());
+            raw[8..16].copy_from_slice(&(buf_len as i64).to_le_bytes());
+            raw
+        };
+        let meta_slice = &short_buf_stream[meta_start..meta_start + meta_len];
+        let rel_pos = meta_slice
+            .windows(16)
+            .position(|w| w == target_pair)
+            .expect("Buffer struct (offset, length) in RecordBatch FlatBuffer");
+        short_buf_stream[meta_start + rel_pos + 8..meta_start + rel_pos + 16]
+            .copy_from_slice(&4i64.to_le_bytes());
+
+        let short_err = decode_arrow_ipc_stream_guarded(&short_buf_stream, Some(1024 * 1024))
+            .expect_err("compressed buffer shorter than 8 bytes must fail");
+        assert!(
+            short_err.contains("shorter than 8-byte"),
+            "unexpected truncated-prefix error: {short_err}"
+        );
+
+        // 3. Direct validator call accepts valid uncompressed (-1) and zero (0) sentinel prefixes.
+        let mut sentinel_body = bytes[body_start..body_start + body_len].to_vec();
+        sentinel_body[buf_off..buf_off + 8].copy_from_slice(&(-1i64).to_le_bytes());
+        validate_ipc_compressed_body_bounds(&rb, &sentinel_body, Some(1024 * 1024))
+            .expect("-1 uncompressed sentinel must pass bounds validation");
+        sentinel_body[buf_off..buf_off + 8].copy_from_slice(&0i64.to_le_bytes());
+        validate_ipc_compressed_body_bounds(&rb, &sentinel_body, Some(1024 * 1024))
+            .expect("0 empty-buffer sentinel must pass bounds validation");
+    }
 }

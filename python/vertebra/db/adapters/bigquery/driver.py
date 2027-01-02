@@ -312,6 +312,32 @@ class SyncBigQueryClientProtocol(Protocol):
         """Validate ``sql`` via ``jobs.insert(dryRun=True)``."""
         ...
 
+    def submit_query_job_and_wait(
+        self,
+        sql: str,
+        params_json: str | None = None,
+        session_id: str | None = None,
+        create_session: bool = False,
+        destination_table: str | None = None,
+        write_disposition: str | None = None,
+        maximum_bytes_billed: int | None = None,
+        job_timeout_ms: int | None = None,
+        priority: str | None = None,
+        labels: dict[str, str] | None = None,
+    ) -> Mapping[str, Any]:
+        """Submit a query job via ``jobs.insert``, poll ``jobs.get`` until ``DONE``, and return its destination table."""
+        ...
+
+    def cancel_job(
+        self,
+        job_id: str,
+        *,
+        project_id: str | None = None,
+        location: str | None = None,
+    ) -> Mapping[str, Any]:
+        """Cancel a running BigQuery job via ``POST .../jobs/{jobId}/cancel``."""
+        ...
+
     def read_table_arrow(
         self,
         project_id: str,
@@ -321,6 +347,7 @@ class SyncBigQueryClientProtocol(Protocol):
         row_restriction: str | None = None,
         max_streams: int = 4,
         compression: str = "LZ4_FRAME",
+        snapshot_time_unix_micros: int | None = None,
     ) -> RawArrowCursor:
         """Stream a BigQuery table into a zero-copy ``ArrowCursor``."""
         ...
@@ -604,6 +631,53 @@ class SyncBigQueryDriver(_BigQueryDriverBase[SyncBigQueryClientProtocol], SyncDa
         raw = client.dry_run(rewritten_sql, params_json)
         return BigQueryCore.build_dry_run_result(raw)
 
+    def submit_query_job_and_wait(
+        self,
+        sql: str,
+        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        job_labels: Mapping[str, str] | None = None,
+        destination_table: str | None = None,
+        write_disposition: str | None = None,
+        maximum_bytes_billed: int | None = None,
+        job_timeout_ms: int | None = None,
+        priority: str | None = None,
+    ) -> Mapping[str, Any]:
+        """Submit a query job via `jobs.insert` and poll `jobs.get` until `DONE` without draining rows."""
+        client = self._ensure_client()
+        rewritten_sql, params_json = self._prepare_sql_and_params(sql, parameters)
+        annotated_sql = BigQueryCore.annotate_sql_with_trace(rewritten_sql, self._propagator)
+        merged_labels = BigQueryCore.sanitize_labels(self.config.labels, job_labels)
+        return client.submit_query_job_and_wait(
+            annotated_sql,
+            params_json,
+            self._session_id,
+            False,
+            destination_table,
+            write_disposition,
+            maximum_bytes_billed if maximum_bytes_billed is not None else self.config.maximum_bytes_billed,
+            job_timeout_ms if job_timeout_ms is not None else self.config.job_timeout_ms,
+            priority if priority is not None else self.config.priority,
+            merged_labels or None,
+        )
+
+    def cancel_job(
+        self,
+        job_id: str,
+        *,
+        project_id: str | None = None,
+        location: str | None = None,
+    ) -> Mapping[str, Any]:
+        """Request cancellation of a running BigQuery job via `POST .../jobs/{jobId}/cancel`."""
+        client = self._ensure_client()
+        effective_project = project_id if project_id is not None else self.project_id
+        effective_location = location if location is not None else self.config.location
+        return client.cancel_job(
+            job_id,
+            project_id=effective_project,
+            location=effective_location,
+        )
+
     def select_to_arrow(
         self,
         sql: str,
@@ -613,9 +687,13 @@ class SyncBigQueryDriver(_BigQueryDriverBase[SyncBigQueryClientProtocol], SyncDa
         selected_fields: Sequence[str] | None = None,
         row_restriction: str | None = None,
         max_streams: int | None = None,
+        snapshot_time_unix_micros: int | None = None,
         **kwargs: Any,
     ) -> ArrowCursor:
         """Read a table or query into a zero-copy `VTBARROW` shared-memory `ArrowCursor`."""
+        if snapshot_time_unix_micros is not None and type(snapshot_time_unix_micros) is not int:
+            msg = "snapshot_time_unix_micros must be an integer Unix epoch timestamp in microseconds"
+            raise ValueError(msg)
         client = self._ensure_client()
         streams = max_streams if max_streams is not None else self.config.max_read_streams
         table_parts = BigQueryCore.try_parse_table_reference(
@@ -627,15 +705,27 @@ class SyncBigQueryDriver(_BigQueryDriverBase[SyncBigQueryClientProtocol], SyncDa
             project_id, dataset_id, table_id = table_parts
             lease = self._acquire_pid_lease()
             try:
-                raw_cursor = client.read_table_arrow(
-                    project_id,
-                    dataset_id,
-                    table_id,
-                    list(selected_fields) if selected_fields else None,
-                    row_restriction,
-                    streams,
-                    self.config.arrow_compression,
-                )
+                if snapshot_time_unix_micros is not None:
+                    raw_cursor = client.read_table_arrow(
+                        project_id,
+                        dataset_id,
+                        table_id,
+                        list(selected_fields) if selected_fields else None,
+                        row_restriction,
+                        streams,
+                        self.config.arrow_compression,
+                        snapshot_time_unix_micros,
+                    )
+                else:
+                    raw_cursor = client.read_table_arrow(
+                        project_id,
+                        dataset_id,
+                        table_id,
+                        list(selected_fields) if selected_fields else None,
+                        row_restriction,
+                        streams,
+                        self.config.arrow_compression,
+                    )
                 return ArrowCursor(raw_cursor)
             except Exception as exc:
                 if not BigQueryCore.is_storage_api_fallback_error(exc):
@@ -643,10 +733,14 @@ class SyncBigQueryDriver(_BigQueryDriverBase[SyncBigQueryClientProtocol], SyncDa
             finally:
                 self._release_pid_lease(lease)
 
+        if snapshot_time_unix_micros is not None and table_parts is None:
+            msg = "snapshot_time_unix_micros is only supported for BigQuery table references, not arbitrary SQL queries"
+            raise ValueError(msg)
         select_sql = BigQueryCore.build_table_or_query_sql(
             sql,
             selected_fields=selected_fields,
             row_restriction=row_restriction,
+            snapshot_time_unix_micros=snapshot_time_unix_micros,
         )
         raw = self._run_query(select_sql, parameters)
         return BigQueryCore.query_result_to_arrow_cursor(raw, threshold_rows=threshold_rows)
@@ -1004,6 +1098,32 @@ class AsyncBigQueryClientProtocol(Protocol):
         """Validate ``sql`` asynchronously via ``jobs.insert(dryRun=True)``."""
         ...
 
+    def submit_query_job_and_wait(
+        self,
+        sql: str,
+        params_json: str | None = None,
+        session_id: str | None = None,
+        create_session: bool = False,
+        destination_table: str | None = None,
+        write_disposition: str | None = None,
+        maximum_bytes_billed: int | None = None,
+        job_timeout_ms: int | None = None,
+        priority: str | None = None,
+        labels: dict[str, str] | None = None,
+    ) -> Awaitable[Mapping[str, Any]]:
+        """Submit a query job asynchronously via ``jobs.insert``, poll ``jobs.get`` until ``DONE``, and return its destination table."""
+        ...
+
+    def cancel_job(
+        self,
+        job_id: str,
+        *,
+        project_id: str | None = None,
+        location: str | None = None,
+    ) -> Awaitable[Mapping[str, Any]]:
+        """Cancel a running BigQuery job asynchronously via ``POST .../jobs/{jobId}/cancel``."""
+        ...
+
     def read_table_arrow(
         self,
         project_id: str,
@@ -1013,6 +1133,7 @@ class AsyncBigQueryClientProtocol(Protocol):
         row_restriction: str | None = None,
         max_streams: int = 4,
         compression: str = "LZ4_FRAME",
+        snapshot_time_unix_micros: int | None = None,
     ) -> Awaitable[RawArrowCursor]:
         """Stream a BigQuery table asynchronously into a zero-copy ``ArrowCursor``."""
         ...
@@ -1298,6 +1419,53 @@ class AsyncBigQueryDriver(_BigQueryDriverBase[AsyncBigQueryClientProtocol], Asyn
         raw = await client.dry_run(rewritten_sql, params_json)
         return BigQueryCore.build_dry_run_result(raw)
 
+    async def submit_query_job_and_wait(
+        self,
+        sql: str,
+        parameters: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        job_labels: Mapping[str, str] | None = None,
+        destination_table: str | None = None,
+        write_disposition: str | None = None,
+        maximum_bytes_billed: int | None = None,
+        job_timeout_ms: int | None = None,
+        priority: str | None = None,
+    ) -> Mapping[str, Any]:
+        """Asynchronously submit a query job via `jobs.insert` and poll `jobs.get` until `DONE`."""
+        client = self._ensure_client()
+        rewritten_sql, params_json = self._prepare_sql_and_params(sql, parameters)
+        annotated_sql = BigQueryCore.annotate_sql_with_trace(rewritten_sql, self._propagator)
+        merged_labels = BigQueryCore.sanitize_labels(self.config.labels, job_labels)
+        return await client.submit_query_job_and_wait(
+            annotated_sql,
+            params_json,
+            self._session_id,
+            False,
+            destination_table,
+            write_disposition,
+            maximum_bytes_billed if maximum_bytes_billed is not None else self.config.maximum_bytes_billed,
+            job_timeout_ms if job_timeout_ms is not None else self.config.job_timeout_ms,
+            priority if priority is not None else self.config.priority,
+            merged_labels or None,
+        )
+
+    async def cancel_job(
+        self,
+        job_id: str,
+        *,
+        project_id: str | None = None,
+        location: str | None = None,
+    ) -> Mapping[str, Any]:
+        """Asynchronously request cancellation of a running BigQuery job."""
+        client = self._ensure_client()
+        effective_project = project_id if project_id is not None else self.project_id
+        effective_location = location if location is not None else self.config.location
+        return await client.cancel_job(
+            job_id,
+            project_id=effective_project,
+            location=effective_location,
+        )
+
     async def select_to_arrow(
         self,
         sql: str,
@@ -1307,9 +1475,13 @@ class AsyncBigQueryDriver(_BigQueryDriverBase[AsyncBigQueryClientProtocol], Asyn
         selected_fields: Sequence[str] | None = None,
         row_restriction: str | None = None,
         max_streams: int | None = None,
+        snapshot_time_unix_micros: int | None = None,
         **kwargs: Any,
     ) -> ArrowCursor:
         """Asynchronously read a table or query into a zero-copy `VTBARROW` `ArrowCursor`."""
+        if snapshot_time_unix_micros is not None and type(snapshot_time_unix_micros) is not int:
+            msg = "snapshot_time_unix_micros must be an integer Unix epoch timestamp in microseconds"
+            raise ValueError(msg)
         client = self._ensure_client()
         streams = max_streams if max_streams is not None else self.config.max_read_streams
         table_parts = BigQueryCore.try_parse_table_reference(
@@ -1321,15 +1493,27 @@ class AsyncBigQueryDriver(_BigQueryDriverBase[AsyncBigQueryClientProtocol], Asyn
             project_id, dataset_id, table_id = table_parts
             lease = await self._acquire_pid_lease_async()
             try:
-                raw_cursor = await client.read_table_arrow(
-                    project_id,
-                    dataset_id,
-                    table_id,
-                    list(selected_fields) if selected_fields else None,
-                    row_restriction,
-                    streams,
-                    self.config.arrow_compression,
-                )
+                if snapshot_time_unix_micros is not None:
+                    raw_cursor = await client.read_table_arrow(
+                        project_id,
+                        dataset_id,
+                        table_id,
+                        list(selected_fields) if selected_fields else None,
+                        row_restriction,
+                        streams,
+                        self.config.arrow_compression,
+                        snapshot_time_unix_micros,
+                    )
+                else:
+                    raw_cursor = await client.read_table_arrow(
+                        project_id,
+                        dataset_id,
+                        table_id,
+                        list(selected_fields) if selected_fields else None,
+                        row_restriction,
+                        streams,
+                        self.config.arrow_compression,
+                    )
                 return ArrowCursor(raw_cursor)
             except Exception as exc:
                 if not BigQueryCore.is_storage_api_fallback_error(exc):
@@ -1337,10 +1521,14 @@ class AsyncBigQueryDriver(_BigQueryDriverBase[AsyncBigQueryClientProtocol], Asyn
             finally:
                 self._release_pid_lease(lease)
 
+        if snapshot_time_unix_micros is not None and table_parts is None:
+            msg = "snapshot_time_unix_micros is only supported for BigQuery table references, not arbitrary SQL queries"
+            raise ValueError(msg)
         select_sql = BigQueryCore.build_table_or_query_sql(
             sql,
             selected_fields=selected_fields,
             row_restriction=row_restriction,
+            snapshot_time_unix_micros=snapshot_time_unix_micros,
         )
         raw = await self._run_query(select_sql, parameters)
         return BigQueryCore.query_result_to_arrow_cursor(raw, threshold_rows=threshold_rows)
