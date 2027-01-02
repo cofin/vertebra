@@ -1552,3 +1552,122 @@ async def test_oracle_select_to_arrow_threshold_zero_uses_native_force_shm(
         assert arrow_calls[0]["force_shm"] is expected_force_shm
     finally:
         await settle(mode, driver.close())
+
+
+class _DescriptorColumn:
+    """Lightweight column descriptor carrying `char_length` for offline `describe()` unit tests."""
+
+    __slots__ = ("char_length", "db_size", "name", "nullable", "oracle_type", "precision", "scale", "type_code")
+
+    def __init__(
+        self,
+        name: str,
+        oracle_type: str,
+        *,
+        type_code: int = 1,
+        db_size: int | None = None,
+        char_length: int | None = None,
+        precision: int | None = None,
+        scale: int | None = None,
+        nullable: bool = True,
+    ) -> None:
+        self.name = name
+        self.oracle_type = oracle_type
+        self.type_code = type_code
+        self.db_size = db_size
+        self.char_length = char_length
+        self.precision = precision
+        self.scale = scale
+        self.nullable = nullable
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_oracle_driver_describe_standalone_and_pooled(mode: Literal["sync", "async"]) -> None:
+    """Verify `describe()` forwards casing defaults/overrides, preserves `char_length`, and manages pooled leases."""
+    sample_cols = (
+        _DescriptorColumn("id", "NUMBER", type_code=2, precision=10, scale=2, nullable=False),
+        _DescriptorColumn("name", "VARCHAR2", type_code=1, db_size=40, char_length=40, nullable=True),
+    )
+
+    standalone_stub: Any = StubSyncOracleClient() if mode == "sync" else StubAsyncOracleClient()
+    standalone_stub.queued_describe.extend([sample_cols, sample_cols])
+    driver_cls: Any = SyncOracleDriver if mode == "sync" else AsyncOracleDriver
+    standalone_cfg = OracleConfig(driver_features=OracleDriverFeatures(enable_lowercase_column_names=False))
+    standalone_driver = driver_cls(standalone_cfg, client=standalone_stub)
+    try:
+        cols_default = await settle(mode, standalone_driver.describe("SELECT id, name FROM items WHERE id = :1"))
+        assert len(cols_default) == 2
+        assert cols_default[0].precision == 10
+        assert cols_default[0].scale == 2
+        assert cols_default[0].nullable is False
+        assert cols_default[0].char_length is None
+        assert cols_default[1].char_length == 40
+        assert standalone_stub.calls[0] == (
+            "describe",
+            {
+                "sql": "SELECT id, name FROM items WHERE id = :1",
+                "enable_lowercase_column_names": False,
+            },
+        )
+
+        cols_override = await settle(
+            mode,
+            standalone_driver.describe("SELECT id, name FROM items", enable_lowercase_column_names=True),
+        )
+        assert len(cols_override) == 2
+        assert standalone_stub.calls[1] == (
+            "describe",
+            {
+                "sql": "SELECT id, name FROM items",
+                "enable_lowercase_column_names": True,
+            },
+        )
+    finally:
+        await settle(mode, standalone_driver.close())
+
+    pooled_stub: Any = StubSyncOracleClient() if mode == "sync" else StubAsyncOracleClient()
+    pooled_stub.queued_describe.extend([sample_cols, sample_cols])
+    raw_pool: Any = (
+        StubSyncOraclePool(min_size=0, max_size=2) if mode == "sync" else StubAsyncOraclePool(min_size=0, max_size=2)
+    )
+    raw_pool._idle.append(pooled_stub)
+    pool_cls: Any = SyncOraclePool if mode == "sync" else AsyncOraclePool
+    pool = pool_cls(native_pool=raw_pool)
+    pooled_driver = driver_cls(pool=pool)
+    try:
+        described = await settle(mode, pooled_driver.describe("SELECT id, name FROM items"))
+        assert len(described) == 2
+        assert described[1].char_length == 40
+        assert pool.borrowed_size == 0
+        assert pool.idle_size == 1
+
+        if mode == "sync":
+            with pooled_driver.transaction():
+                assert pool.borrowed_size == 1
+                tx_described = pooled_driver.describe("SELECT id, name FROM items")
+                assert len(tx_described) == 2
+                assert tx_described[1].char_length == 40
+                assert pool.borrowed_size == 1
+        else:
+            async with pooled_driver.transaction():
+                assert pool.borrowed_size == 1
+                tx_described = await pooled_driver.describe("SELECT id, name FROM items")
+                assert len(tx_described) == 2
+                assert tx_described[1].char_length == 40
+                assert pool.borrowed_size == 1
+        assert pool.borrowed_size == 0
+        assert pool.idle_size == 1
+
+        fatal_err = OperationalError("ORA-03113: end-of-file on communication channel")
+        fatal_err.vendor_code = 3113
+        fatal_err.sqlstate = "08006"
+        pooled_stub.queued_describe.append(fatal_err)
+        with pytest.raises(OperationalError, match="ORA-03113"):
+            await settle(mode, pooled_driver.describe("SELECT id, name FROM items"))
+        assert pooled_stub.closed is True
+        assert pool.borrowed_size == 0
+        assert pool.idle_size == 0
+        assert pool.size == 0
+    finally:
+        await settle(mode, pooled_driver.close())
+        await settle(mode, pool.close())

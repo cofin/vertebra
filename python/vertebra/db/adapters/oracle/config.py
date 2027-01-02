@@ -13,7 +13,7 @@ from vertebra.db.adapters.oracle.core import (
     ORACLE_DIALECT_TAG,
     OracleCore,
 )
-from vertebra.db.driver._common import BaseDatabaseConfig
+from vertebra.db.driver._common import BaseDatabaseConfig, redact_dsn
 from vertebra.typing import FrozenBaseStruct, ImproperConfigurationError
 from vertebra.utils.text import validate_identifier
 
@@ -34,6 +34,21 @@ DEFAULT_ORACLE_DSN: Final[str] = "oracle://localhost:1521/FREEPDB1"
 _MAX_WALLET_ZIP_ENTRIES: Final[int] = 64
 _MAX_WALLET_ENTRY_BYTES: Final[int] = 1_048_576
 _MAX_WALLET_TOTAL_BYTES: Final[int] = 4_194_304
+_REDACTED_DSN_QUERY_KEYS: Final[frozenset[str]] = frozenset(
+    {"password", "wallet_password", "access_token", "token", "client_secret"}
+)
+
+
+def _redact_oracle_dsn(dsn: str) -> str:
+    """Return ``dsn`` with embedded URI or Easy Connect credentials and secret query parameters redacted."""
+    if "://" in dsn:
+        return redact_dsn(dsn, redacted_query_keys=_REDACTED_DSN_QUERY_KEYS, token="<redacted>")
+    if "@" in dsn:
+        userinfo, _, rest = dsn.partition("@")
+        if "/" in userinfo:
+            user, _, _ = userinfo.partition("/")
+            return f"{user}/<redacted>@{rest}"
+    return dsn
 
 
 class OracleConnectDescriptor(FrozenBaseStruct, frozen=True, gc=False):
@@ -223,6 +238,16 @@ class OracleWallet(FrozenBaseStruct, frozen=True):
         """Resolve a TNS service alias defined in this wallet's `tnsnames.ora`."""
         return OracleConnectDescriptor.resolve_tns_alias(self.tnsnames_ora, alias)
 
+    def __repr__(self) -> str:
+        """Return a redacted representation omitting raw PEM private keys and SSO wallet bytes."""
+        return (
+            f"OracleWallet(tnsnames_ora_len={len(self.tnsnames_ora)!r}, "
+            f"sqlnet_ora_len={len(self.sqlnet_ora)!r}, "
+            f"ewallet_pem={'<redacted>' if self.ewallet_pem else None!r}, "
+            f"cwallet_sso={'<redacted>' if self.cwallet_sso else None!r}, "
+            f"aliases={sorted(self.aliases)!r})"
+        )
+
 
 class OracleSessionAttrs(FrozenBaseStruct, frozen=True, gc=False):
     """Zero-RTT piggybacked Two-Task Common (TTC) end-to-end session tracing attributes."""
@@ -335,10 +360,16 @@ class OracleConfig(BaseDatabaseConfig, frozen=True):
     """Database username for O5LOGON authentication."""
     password: str = ""
     """Database password for O5LOGON authentication."""
+    proxy_user: str | None = None
+    """Optional Oracle proxy target username (`user[proxy_user]`) authenticated via `Config::set_proxy_user`."""
+    session_timezone: str | None = None
+    """Optional Oracle `SESSIONTIMEZONE` (`None` defaults to `'+00:00'`, `'inherit'` skips `ALTER SESSION`, or `[+-]HH:MM` / IANA region)."""
     wallet_path: str | None = None
     """Optional path to an Oracle Cloud Wallet `.zip` archive or extracted wallet directory."""
     wallet_password: str | None = None
     """Optional password decrypting an encrypted Oracle SEPS wallet (`ewallet.p12`)."""
+    pem_cert_data: bytes | None = None
+    """Optional in-memory PEM certificate and private key bundle (`ewallet.pem`) bytes."""
     tns_admin: str | None = None
     """Optional directory containing `tnsnames.ora`, `sqlnet.ora`, and SEPS wallet files."""
     wallet_zip: str | Path | bytes | None = None
@@ -458,6 +489,25 @@ class OracleConfig(BaseDatabaseConfig, frozen=True):
                     "Oracle session_callback must be a callable, a PL/SQL procedure name string, or None."
                 )
 
+    def __repr__(self) -> str:
+        """Return a redacted representation omitting passwords, wallet secrets, PEM/zip bytes, and tokens."""
+        wallet_zip_repr: Any = "<redacted>" if isinstance(self.wallet_zip, (bytes, bytearray)) else self.wallet_zip
+        token_opt_keys = sorted(self.token_auth_options) if self.token_auth_options is not None else None
+        return (
+            f"OracleConfig(dsn={_redact_oracle_dsn(self.dsn)!r}, host={self.host!r}, port={self.port!r}, "
+            f"service_name={self.service_name!r}, sid={self.sid!r}, user={self.user!r}, "
+            f"password={'<redacted>' if self.password else None!r}, proxy_user={self.proxy_user!r}, "
+            f"session_timezone={self.session_timezone!r}, auth_mode={self.auth_mode!r}, "
+            f"externalauth={self.externalauth!r}, wallet_path={self.wallet_path!r}, "
+            f"wallet_password={'<redacted>' if self.wallet_password else None!r}, "
+            f"pem_cert_data={'<redacted>' if self.pem_cert_data else None!r}, "
+            f"wallet_zip={wallet_zip_repr!r}, tns_alias={self.tns_alias!r}, "
+            f"access_token={'<redacted>' if self.access_token else None!r}, "
+            f"token_auth_option_keys={token_opt_keys!r}, tls_profile={self.tls_profile!r}, "
+            f"pool_min_size={self.pool_min_size!r}, pool_max_size={self.pool_max_size!r}, "
+            f"enable_reset_relay={self.enable_reset_relay!r})"
+        )
+
     def connect_descriptor(self) -> OracleConnectDescriptor:
         """Resolve the effective `OracleConnectDescriptor` in strict 4-tier priority order."""
         if self.connect_descriptor_str:
@@ -552,7 +602,15 @@ class OracleConfig(BaseDatabaseConfig, frozen=True):
     def pool_key(self) -> tuple[Any, ...]:
         """Return the canonical shared-pool fingerprint tuple."""
         desc = self.connect_descriptor()
-        return ("oracle", desc.host.lower(), int(desc.port), desc.service_name or desc.sid or "", self.user)
+        return (
+            "oracle",
+            desc.host.lower(),
+            int(desc.port),
+            desc.service_name or desc.sid or "",
+            self.user,
+            self.proxy_user,
+            self.session_timezone,
+        )
 
     def to_client_kwargs(self) -> dict[str, Any]:
         """Build keyword arguments for `SyncOracleClient` and `AsyncOracleClient` from this configuration."""
@@ -595,6 +653,8 @@ class OracleConfig(BaseDatabaseConfig, frozen=True):
         return {
             "user": effective_user,
             "password": effective_password,
+            "proxy_user": self.proxy_user,
+            "session_timezone": self.session_timezone,
             "dsn": dsn_arg,
             "host": desc.host,
             "port": desc.port,
@@ -608,7 +668,7 @@ class OracleConfig(BaseDatabaseConfig, frozen=True):
             "tls_profile": self.tls_profile,
             "wallet_location": wallet_location,
             "wallet_password": self.wallet_password,
-            "pem_cert_data": None,
+            "pem_cert_data": self.pem_cert_data,
             "cwallet_sso_data": bytes(self.wallet_zip) if isinstance(self.wallet_zip, (bytes, bytearray)) else None,
             "auth_mode": effective_auth_mode,
             "externalauth": is_external,

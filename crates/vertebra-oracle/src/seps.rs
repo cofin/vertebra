@@ -67,6 +67,7 @@ const MAX_PBKDF2_ITERATIONS: u32 = 1_000_000;
 const MAX_WALLET_TOTAL_ITERATIONS: u64 = 2_000_000;
 const MAX_ENCRYPTED_BLOBS: usize = 16;
 const MAX_WALLET_FILE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_WALLET_ZIP_ENTRIES: usize = 64;
 const MAX_ASN1_DEPTH: usize = 32;
 const MAX_CACHED_WALLETS: usize = 64;
 
@@ -1376,8 +1377,16 @@ fn read_seps_bytes_from_zip(zip_bytes: &[u8]) -> Result<Option<Vec<u8>>, OracleE
     let cursor = Cursor::new(zip_bytes);
     let mut archive = zip::ZipArchive::new(cursor)
         .map_err(|e| OracleError::Auth(format!("invalid Oracle SEPS wallet .zip archive: {e}")))?;
-    let mut sso_bytes = Vec::new();
-    let mut p12_bytes = Vec::new();
+    if archive.len() > MAX_WALLET_ZIP_ENTRIES {
+        return Err(OracleError::Auth(format!(
+            "Oracle SEPS wallet zip archive exceeds maximum entry count ({} > {MAX_WALLET_ZIP_ENTRIES})",
+            archive.len()
+        )));
+    }
+    let mut sso_bytes: Option<Vec<u8>> = None;
+    let mut p12_bytes: Option<Vec<u8>> = None;
+    let mut total_bytes: usize = 0;
+
     for idx in 0..archive.len() {
         let file = archive.by_index(idx).map_err(|e| {
             OracleError::Auth(format!("failed reading Oracle SEPS wallet zip entry: {e}"))
@@ -1386,32 +1395,101 @@ fn read_seps_bytes_from_zip(zip_bytes: &[u8]) -> Result<Option<Vec<u8>>, OracleE
             let raw_name = file.name().map_err(|e| {
                 OracleError::Auth(format!("invalid Oracle SEPS wallet zip entry name: {e}"))
             })?;
-            Path::new(raw_name.as_ref())
+            let raw_str = raw_name.as_ref();
+            if raw_str.contains("..")
+                || raw_str.contains('\\')
+                || raw_str.contains('\0')
+                || file.enclosed_name().is_none()
+            {
+                return Err(OracleError::Auth(format!(
+                    "unsafe Oracle SEPS wallet zip entry path: {raw_str:?}"
+                )));
+            }
+            Path::new(raw_str)
                 .file_name()
                 .and_then(|s| s.to_str())
                 .unwrap_or("")
                 .to_ascii_lowercase()
         };
+        if file.is_dir() {
+            continue;
+        }
+        let remaining = MAX_WALLET_FILE_BYTES.saturating_sub(total_bytes);
         if name == "cwallet.sso" {
-            if file.size() > MAX_WALLET_FILE_BYTES as u64 {
+            if sso_bytes.is_some() {
+                return Err(OracleError::Auth(
+                    "duplicate Oracle SEPS wallet zip entry: cwallet.sso".to_owned(),
+                ));
+            }
+            if file.size() > remaining as u64 {
                 return Err(OracleError::Auth(format!(
                     "Oracle SEPS wallet zip entry cwallet.sso exceeds maximum size of {MAX_WALLET_FILE_BYTES} bytes"
                 )));
             }
-            sso_bytes = read_bounded_reader(file, "zip entry cwallet.sso")?;
+            let mut buf = Vec::new();
+            file.take((remaining + 1) as u64)
+                .read_to_end(&mut buf)
+                .map_err(|e| {
+                    OracleError::Auth(format!(
+                        "failed reading Oracle SEPS wallet zip entry cwallet.sso: {e}"
+                    ))
+                })?;
+            let next_total = total_bytes.saturating_add(buf.len());
+            if next_total > MAX_WALLET_FILE_BYTES {
+                return Err(OracleError::Auth(format!(
+                    "Oracle SEPS wallet zip archive exceeds maximum total uncompressed size of {MAX_WALLET_FILE_BYTES} bytes"
+                )));
+            }
+            total_bytes = next_total;
+            sso_bytes = Some(buf);
         } else if name == "ewallet.p12" {
-            if file.size() > MAX_WALLET_FILE_BYTES as u64 {
+            if p12_bytes.is_some() {
+                return Err(OracleError::Auth(
+                    "duplicate Oracle SEPS wallet zip entry: ewallet.p12".to_owned(),
+                ));
+            }
+            if file.size() > remaining as u64 {
                 return Err(OracleError::Auth(format!(
                     "Oracle SEPS wallet zip entry ewallet.p12 exceeds maximum size of {MAX_WALLET_FILE_BYTES} bytes"
                 )));
             }
-            p12_bytes = read_bounded_reader(file, "zip entry ewallet.p12")?;
+            let mut buf = Vec::new();
+            file.take((remaining + 1) as u64)
+                .read_to_end(&mut buf)
+                .map_err(|e| {
+                    OracleError::Auth(format!(
+                        "failed reading Oracle SEPS wallet zip entry ewallet.p12: {e}"
+                    ))
+                })?;
+            let next_total = total_bytes.saturating_add(buf.len());
+            if next_total > MAX_WALLET_FILE_BYTES {
+                return Err(OracleError::Auth(format!(
+                    "Oracle SEPS wallet zip archive exceeds maximum total uncompressed size of {MAX_WALLET_FILE_BYTES} bytes"
+                )));
+            }
+            total_bytes = next_total;
+            p12_bytes = Some(buf);
+        } else {
+            let copied =
+                std::io::copy(&mut file.take((remaining + 1) as u64), &mut std::io::sink())
+                    .map_err(|e| {
+                        OracleError::Auth(format!(
+                            "failed reading Oracle SEPS wallet zip entry: {e}"
+                        ))
+                    })?;
+            let next_total = total_bytes.saturating_add(copied as usize);
+            if next_total > MAX_WALLET_FILE_BYTES {
+                return Err(OracleError::Auth(format!(
+                    "Oracle SEPS wallet zip archive exceeds maximum total uncompressed size of {MAX_WALLET_FILE_BYTES} bytes"
+                )));
+            }
+            total_bytes = next_total;
         }
     }
-    if !sso_bytes.is_empty() {
-        Ok(Some(sso_bytes))
-    } else if !p12_bytes.is_empty() {
-        Ok(Some(p12_bytes))
+    if let Some(bytes) = sso_bytes.filter(|b| !b.is_empty()) {
+        Ok(Some(bytes))
+    } else if let Some(bytes) = p12_bytes.filter(|b| !b.is_empty()) {
+        Ok(Some(bytes))
     } else {
         Ok(None)
     }
@@ -1440,6 +1518,15 @@ fn discover_seps_wallet(
             )));
         }
         let digest: [u8; 32] = Sha256::digest(raw).into();
+        if raw.starts_with(b"PK") {
+            if let Some(extracted) = read_seps_bytes_from_zip(raw)? {
+                return Ok((extracted, SepsWalletCacheSource::Inline { digest }));
+            }
+            return Err(OracleError::Auth(
+                "Oracle in-memory wallet zip does not contain cwallet.sso or ewallet.p12"
+                    .to_owned(),
+            ));
+        }
         return Ok((raw.clone(), SepsWalletCacheSource::Inline { digest }));
     }
 
@@ -2332,5 +2419,159 @@ mod tests {
             })
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn discover_seps_wallet_extracts_cwallet_from_in_memory_zip_and_rejects_missing_seps() {
+        use std::io::{Cursor, Write};
+        use zip::write::SimpleFileOptions;
+
+        let pfx = build_plain_pfx(&[
+            ("oracle.security.client.connect_string1", "zip_mem_alias"),
+            ("oracle.security.client.username1", "zip_seps_user"),
+            ("oracle.security.client.password1", "zip_seps_pw"),
+        ]);
+        let mut sso = Vec::with_capacity(12 + pfx.len());
+        sso.extend_from_slice(&ORACLE_SSO_MAGIC_BE);
+        sso.extend_from_slice(&[0x00; 8]);
+        sso.extend_from_slice(&pfx);
+
+        let mut zip_buf = Cursor::new(Vec::new());
+        {
+            let mut z = zip::ZipWriter::new(&mut zip_buf);
+            let opts = SimpleFileOptions::default();
+            z.start_file("cwallet.sso", opts).expect("start cwallet");
+            z.write_all(&sso).expect("write cwallet");
+            z.finish().expect("finish zip");
+        }
+
+        let cfg = OracleClientConfig::validate(RawOracleOptions {
+            dsn: Some("zip_mem_alias".to_owned()),
+            cwallet_sso_data: Some(zip_buf.into_inner()),
+            auth_mode: "external".to_owned(),
+            externalauth: true,
+            ..Default::default()
+        })
+        .expect("valid cfg");
+
+        let cred = resolve_seps_credentials(&cfg, "zip_mem_alias")
+            .expect("in-memory zip with cwallet.sso must resolve SEPS credentials");
+        assert_eq!(cred.user, "zip_seps_user");
+        assert_eq!(cred.password, "zip_seps_pw");
+
+        let mut empty_zip_buf = Cursor::new(Vec::new());
+        {
+            let mut z = zip::ZipWriter::new(&mut empty_zip_buf);
+            let opts = SimpleFileOptions::default();
+            z.start_file("tnsnames.ora", opts).expect("start tns");
+            z.write_all(b"zip_mem_alias = (DESCRIPTION=(ADDRESS=(PROTOCOL=TCPS)(HOST=h)(PORT=1522))(CONNECT_DATA=(SERVICE_NAME=s)))\n")
+                .expect("write tns");
+            z.finish().expect("finish empty zip");
+        }
+        let missing_cfg = OracleClientConfig::validate(RawOracleOptions {
+            dsn: Some("zip_mem_alias".to_owned()),
+            cwallet_sso_data: Some(empty_zip_buf.into_inner()),
+            auth_mode: "external".to_owned(),
+            externalauth: true,
+            ..Default::default()
+        })
+        .expect("valid missing cfg");
+        assert!(matches!(
+            resolve_seps_credentials(&missing_cfg, "zip_mem_alias"),
+            Err(OracleError::Auth(_))
+        ));
+    }
+
+    #[test]
+    fn seps_zip_enforces_entry_cap_decompressed_cap_duplicates_and_path_traversal() {
+        use std::io::{Cursor, Write};
+        use zip::write::SimpleFileOptions;
+
+        let mut too_many = Cursor::new(Vec::new());
+        {
+            let mut z = zip::ZipWriter::new(&mut too_many);
+            let opts = SimpleFileOptions::default();
+            for idx in 0..=super::MAX_WALLET_ZIP_ENTRIES {
+                z.start_file(format!("f_{idx}.txt"), opts).expect("start");
+                z.write_all(b"x").expect("write");
+            }
+            z.finish().expect("finish");
+        }
+        assert!(matches!(
+            super::read_seps_bytes_from_zip(&too_many.into_inner()),
+            Err(OracleError::Auth(_))
+        ));
+
+        let mut bomb = Cursor::new(Vec::new());
+        {
+            let mut z = zip::ZipWriter::new(&mut bomb);
+            let opts =
+                SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+            z.start_file("cwallet.sso", opts).expect("start sso");
+            z.write_all(&vec![b'A'; MAX_WALLET_FILE_BYTES + 1])
+                .expect("write bomb");
+            z.finish().expect("finish");
+        }
+        assert!(matches!(
+            super::read_seps_bytes_from_zip(&bomb.into_inner()),
+            Err(OracleError::Auth(_))
+        ));
+
+        let mut cumulative_bomb = Cursor::new(Vec::new());
+        {
+            let mut z = zip::ZipWriter::new(&mut cumulative_bomb);
+            let opts =
+                SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+            z.start_file("cwallet.sso", opts).expect("start sso");
+            z.write_all(&vec![b'A'; (MAX_WALLET_FILE_BYTES / 2) + 1024])
+                .expect("write sso");
+            z.start_file("ewallet.p12", opts).expect("start p12");
+            z.write_all(&vec![b'B'; (MAX_WALLET_FILE_BYTES / 2) + 1024])
+                .expect("write p12");
+            z.finish().expect("finish");
+        }
+        assert!(matches!(
+            super::read_seps_bytes_from_zip(&cumulative_bomb.into_inner()),
+            Err(OracleError::Auth(_))
+        ));
+
+        for dup_name in ["cwallet.sso", "ewallet.p12"] {
+            let mut dup = Cursor::new(Vec::new());
+            {
+                let mut z = zip::ZipWriter::new(&mut dup);
+                let opts = SimpleFileOptions::default();
+                z.start_file(dup_name, opts).expect("start 1");
+                z.write_all(b"first").expect("write 1");
+                z.start_file(format!("sub/{dup_name}"), opts)
+                    .expect("start 2");
+                z.write_all(b"second").expect("write 2");
+                z.finish().expect("finish");
+            }
+            assert!(
+                matches!(
+                    super::read_seps_bytes_from_zip(&dup.into_inner()),
+                    Err(OracleError::Auth(_))
+                ),
+                "expected duplicate rejection for {dup_name}"
+            );
+        }
+
+        for bad_path in ["../cwallet.sso", "a/../../ewallet.p12", r"sub\cwallet.sso"] {
+            let mut trav = Cursor::new(Vec::new());
+            {
+                let mut z = zip::ZipWriter::new(&mut trav);
+                let opts = SimpleFileOptions::default();
+                z.start_file(bad_path, opts).expect("start bad");
+                z.write_all(b"evil").expect("write bad");
+                z.finish().expect("finish");
+            }
+            assert!(
+                matches!(
+                    super::read_seps_bytes_from_zip(&trav.into_inner()),
+                    Err(OracleError::Auth(_))
+                ),
+                "expected traversal rejection for {bad_path:?}"
+            );
+        }
     }
 }

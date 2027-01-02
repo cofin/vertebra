@@ -78,6 +78,8 @@ fn parse_oracle_broker_dsn(dsn: &str) -> Result<OracleClientConfig, String> {
     let mut raw = RawOracleOptions {
         user: None,
         password: None,
+        proxy_user: None,
+        session_timezone: None,
         dsn: None,
         host: "localhost".to_string(),
         port: 1521,
@@ -149,6 +151,8 @@ fn parse_oracle_broker_dsn(dsn: &str) -> Result<OracleClientConfig, String> {
                 "externalauth" if !v.is_empty() => {
                     raw.externalauth = v.eq_ignore_ascii_case("true") || v == "1";
                 }
+                "proxy_user" => raw.proxy_user = Some(v.into_owned()),
+                "session_timezone" => raw.session_timezone = Some(v.into_owned()),
                 _ => {}
             }
         }
@@ -299,6 +303,7 @@ fn worker_reply_to_outcome(reply: WorkerReply) -> BrokerExecOutcome {
         },
         WorkerReply::Unit
         | WorkerReply::Bytes(_)
+        | WorkerReply::Columns(_)
         | WorkerReply::ArrowDelivery(_)
         | WorkerReply::PipelineOutcomes(_) => BrokerExecOutcome::Count {
             rowcount: 0,

@@ -143,8 +143,229 @@ fn extract_column_alias_or_name(expr: &str) -> String {
     after_dot.to_ascii_uppercase()
 }
 
+fn strip_leading_oracle_comments(mut sql: &str) -> &str {
+    loop {
+        sql = sql.trim_start();
+        if let Some(after_dash) = sql.strip_prefix("--") {
+            match after_dash.find('\n') {
+                Some(nl) => sql = &after_dash[nl + 1..],
+                None => return "",
+            }
+        } else if let Some(after_open) = sql.strip_prefix("/*") {
+            match after_open.find("*/") {
+                Some(close) => sql = &after_open[close + 2..],
+                None => return "",
+            }
+        } else {
+            return sql;
+        }
+    }
+}
+
 pub(super) fn strip_leading_sql_comments(sql: &str) -> &str {
-    vertebra_db::sql_text::strip_leading_sql_comments(sql).trim()
+    strip_leading_oracle_comments(sql).trim()
+}
+
+fn q_quote_closing_delimiter(open: char) -> char {
+    match open {
+        '[' => ']',
+        '{' => '}',
+        '<' => '>',
+        '(' => ')',
+        other => other,
+    }
+}
+
+fn is_word_boundary_before(bytes: &[u8], pos: usize) -> bool {
+    pos == 0
+        || !(bytes[pos - 1].is_ascii_alphanumeric() || matches!(bytes[pos - 1], b'_' | b'$' | b'#'))
+}
+
+fn advance_q_quote(sql: &str, after_quote_idx: usize) -> Result<usize, OracleError> {
+    let rest = &sql[after_quote_idx..];
+    let Some(open) = rest.chars().next() else {
+        return Err(OracleError::Interface(
+            "Oracle describe() received an unterminated q-quote string literal".to_owned(),
+        ));
+    };
+    let close = q_quote_closing_delimiter(open);
+    let mut cursor = after_quote_idx + open.len_utf8();
+    let close_len = close.len_utf8();
+    while cursor < sql.len() {
+        let ch = sql[cursor..].chars().next().unwrap_or('\0');
+        let next = cursor + ch.len_utf8();
+        if ch == close && sql.as_bytes().get(next) == Some(&b'\'') {
+            return Ok(cursor + close_len + 1);
+        }
+        cursor = next;
+    }
+    Err(OracleError::Interface(
+        "Oracle describe() received an unterminated q-quote string literal".to_owned(),
+    ))
+}
+
+/// Validate that `sql` is a read-only `SELECT` or `WITH` query safe for parse-only `describe()`.
+///
+/// Rejects empty SQL, DDL (`CREATE`, `DROP`, `ALTER`, `TRUNCATE`, `GRANT`, `REVOKE`, `RENAME`,
+/// `COMMENT`, `AUDIT`, `NOAUDIT`, `FLASHBACK`, `PURGE`), DML (`INSERT`, `UPDATE`, `DELETE`,
+/// `MERGE`), PL/SQL (`BEGIN`, `DECLARE`, `CALL`), `EXPLAIN`, unbalanced parentheses, and any
+/// unquoted `;` locally before any wire round-trip so Oracle's server-side parse-describe path
+/// cannot execute DDL side effects.
+pub(crate) fn validate_describable_query_sql(sql: &str) -> Result<(), OracleError> {
+    if sql.contains('\0') {
+        return Err(OracleError::Interface(
+            "Oracle describe() SQL must not contain NUL bytes".to_owned(),
+        ));
+    }
+
+    let bytes = sql.as_bytes();
+    let mut i = 0usize;
+    let mut depth = 0isize;
+    let mut head_validated = false;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if b == b'-' && bytes.get(i + 1) == Some(&b'-') {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            let Some(close_rel) = sql[i + 2..].find("*/") else {
+                return Err(OracleError::Interface(
+                    "Oracle describe() received an unterminated block comment".to_owned(),
+                ));
+            };
+            i = i + 2 + close_rel + 2;
+            continue;
+        }
+        if !head_validated {
+            if b == b'(' {
+                depth += 1;
+                i += 1;
+                continue;
+            }
+            if b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$' | b'#') {
+                let start = i;
+                while i < bytes.len()
+                    && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'_' | b'$' | b'#'))
+                {
+                    i += 1;
+                }
+                let head = &sql[start..i];
+                if head.eq_ignore_ascii_case("SELECT") || head.eq_ignore_ascii_case("WITH") {
+                    head_validated = true;
+                    continue;
+                }
+                return Err(OracleError::Interface(format!(
+                    "Oracle describe() only supports SELECT or WITH queries; refusing `{head}` statement"
+                )));
+            }
+            return Err(OracleError::Interface(
+                "Oracle describe() only supports SELECT or WITH queries; refusing `<unknown>` statement"
+                    .to_owned(),
+            ));
+        }
+
+        if matches!(b, b'q' | b'Q')
+            && bytes.get(i + 1) == Some(&b'\'')
+            && is_word_boundary_before(bytes, i)
+        {
+            i = advance_q_quote(sql, i + 2)?;
+            continue;
+        }
+        if matches!(b, b'n' | b'N')
+            && matches!(bytes.get(i + 1), Some(b'q' | b'Q'))
+            && bytes.get(i + 2) == Some(&b'\'')
+            && is_word_boundary_before(bytes, i)
+        {
+            i = advance_q_quote(sql, i + 3)?;
+            continue;
+        }
+        if b == b'\'' {
+            i += 1;
+            let mut closed = false;
+            while i < bytes.len() {
+                if bytes[i] == b'\'' {
+                    if bytes.get(i + 1) == Some(&b'\'') {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    closed = true;
+                    break;
+                }
+                i += 1;
+            }
+            if !closed {
+                return Err(OracleError::Interface(
+                    "Oracle describe() received an unterminated single-quoted string literal"
+                        .to_owned(),
+                ));
+            }
+            continue;
+        }
+        if b == b'"' {
+            i += 1;
+            let mut closed = false;
+            while i < bytes.len() {
+                if bytes[i] == b'"' {
+                    if bytes.get(i + 1) == Some(&b'"') {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    closed = true;
+                    break;
+                }
+                i += 1;
+            }
+            if !closed {
+                return Err(OracleError::Interface(
+                    "Oracle describe() received an unterminated double-quoted identifier"
+                        .to_owned(),
+                ));
+            }
+            continue;
+        }
+        match b {
+            b';' => {
+                return Err(OracleError::Interface(
+                    "Oracle describe() refuses multi-statement or semicolon-terminated SQL"
+                        .to_owned(),
+                ));
+            }
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth < 0 {
+                    return Err(OracleError::Interface(
+                        "Oracle describe() received unbalanced parentheses in SQL query".to_owned(),
+                    ));
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+
+    if !head_validated {
+        return Err(OracleError::Interface(
+            "Oracle describe() requires a non-empty SELECT or WITH query".to_owned(),
+        ));
+    }
+    if depth != 0 {
+        return Err(OracleError::Interface(
+            "Oracle describe() received unbalanced parentheses in SQL query".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 /// High-level Oracle statement kind used by the worker and native cursor.
@@ -218,7 +439,7 @@ mod tests {
 
     use super::{
         StatementFacts, StatementKind, compute_statement_facts, statement_facts,
-        validate_savepoint_identifier,
+        validate_describable_query_sql, validate_savepoint_identifier,
     };
     use crate::errors::OracleError;
 
@@ -350,6 +571,74 @@ mod tests {
             assert!(
                 !super::is_plsql_block(sql),
                 "unexpected PL/SQL block for: {sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_describable_query_sql_accepts_queries_and_rejects_ddl_dml_plsql() {
+        for ok_sql in [
+            "SELECT 1 FROM dual",
+            "  select id, name from employees where id = :1",
+            "WITH cte AS (SELECT 1 AS n FROM dual) SELECT * FROM cte",
+            "/*+ FIRST_ROWS(10) */\n-- comment\nSELECT 1 FROM dual",
+            "/*/ DROP TABLE t */ SELECT 1 FROM dual",
+            "(SELECT 1 FROM dual)",
+            "((/* inner */ SELECT 1 FROM dual))",
+            "(SELECT '(' AS paren FROM dual)",
+            "(SELECT q'[it's (open]' FROM dual)",
+            "SELECT Q'{semi; (open}' AS txt, q'!bang;!' AS txt2 FROM dual",
+            "SELECT ';' AS semi, \"semi;col\" FROM dual -- trailing ;\n",
+        ] {
+            assert!(
+                validate_describable_query_sql(ok_sql).is_ok(),
+                "expected describable query to pass: {ok_sql}"
+            );
+        }
+
+        for rejected_sql in [
+            "",
+            "   -- only a comment",
+            "/* only block comment */",
+            "/* unterminated block comment SELECT 1 FROM dual",
+            "/*/ SELECT 1 FROM dual */ DROP TABLE t",
+            "EXPLAIN PLAN FOR SELECT 1 FROM dual",
+            "SELECT 1 FROM dual; DROP TABLE t",
+            "(SELECT 1 FROM dual); DROP TABLE t",
+            "SELECT 1 FROM dual;",
+            "SELECT 1 FROM dual)",
+            "CREATE TABLE t (id NUMBER)",
+            "DROP TABLE t",
+            "ALTER SESSION SET TIME_ZONE = '+00:00'",
+            "TRUNCATE TABLE t",
+            "GRANT SELECT ON t TO app",
+            "REVOKE SELECT ON t FROM app",
+            "RENAME t TO t2",
+            "COMMENT ON TABLE t IS 'note'",
+            "AUDIT TABLE",
+            "NOAUDIT TABLE",
+            "FLASHBACK TABLE t TO BEFORE DROP",
+            "PURGE RECYCLEBIN",
+            "INSERT INTO t VALUES (1)",
+            "UPDATE t SET a = 1",
+            "DELETE FROM t",
+            "MERGE INTO t USING dual ON (1=1) WHEN MATCHED THEN UPDATE SET a = 1",
+            "BEGIN NULL; END;",
+            "DECLARE v NUMBER; BEGIN NULL; END;",
+            "CALL my_proc()",
+            "/* hint */ -- c\n DROP TABLE t",
+            "(DROP TABLE t)",
+            "(SELECT 1 FROM dual",
+            "SELECT_TABLE FROM dual",
+            "WITH_CTE AS (SELECT 1 FROM dual)",
+            "SELECT 1\0 FROM dual",
+        ] {
+            assert!(
+                matches!(
+                    validate_describable_query_sql(rejected_sql),
+                    Err(OracleError::Interface(_))
+                ),
+                "expected Interface error for non-describable SQL: {rejected_sql:?}"
             );
         }
     }

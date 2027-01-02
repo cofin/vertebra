@@ -1009,3 +1009,142 @@ async def test_oracle_26ai_queue_store_extra_columns_and_cancel_requests(
         finally:
             for table in tables:
                 await driver.execute(f"DROP TABLE IF EXISTS {table} PURGE")
+
+
+@pytest.mark.skip(
+    reason="Upstream blocker: oracledb 26.0.0-beta.7 omits Connection::set_ecid; ECID remains local-only diagnostic staging"
+)
+async def test_oracle_26ai_ecid_propagation_and_pool_reset(
+    oracle_config: OracleConfig,
+) -> None:
+    """Verify `SYS_CONTEXT('USERENV', 'ECID')` propagation and pool return reset once upstream exposes `set_ecid`."""
+    pooled_cfg = msgspec.structs.replace(oracle_config, pool_min_size=1, pool_max_size=1)
+    async with AsyncOraclePool(pooled_cfg) as pool:
+        async with pool.lease() as drv:
+            drv.set_session_attrs(ecid="vtb-trace-ecid-1")
+            assert await drv.select_value("SELECT SYS_CONTEXT('USERENV', 'ECID') FROM dual") == "vtb-trace-ecid-1"
+        async with pool.lease() as next_drv:
+            assert await next_drv.select_value("SELECT SYS_CONTEXT('USERENV', 'ECID') FROM dual") is None
+
+
+async def test_oracle_26ai_parse_only_describe_metadata_and_ddl_guard(
+    oracle_config: OracleConfig,
+    unique_table_name: Callable[..., str],
+) -> None:
+    """Verify parse-only `describe()` returns accurate column metadata (including `char_length`) and rejects DDL."""
+    table = unique_table_name("ora_desc", max_len=30)
+    with SyncOracleDriver(oracle_config) as sync_driver:
+        sync_driver.execute(f"DROP TABLE IF EXISTS {table} PURGE")
+        sync_driver.execute(
+            f"CREATE TABLE {table} ("
+            "id NUMBER(10, 2) NOT NULL, "
+            "label VARCHAR2(40 CHAR), "
+            "code CHAR(8), "
+            "created_on DATE, "
+            "body CLOB"
+            ")"
+        )
+        try:
+            sql = f"SELECT id, label, code, created_on, body FROM {table} WHERE id = :1"
+            sync_cols = sync_driver.describe(sql)
+            assert [c.name for c in sync_cols] == ["id", "label", "code", "created_on", "body"]
+            assert sync_cols[0].oracle_type == "NUMBER"
+            assert sync_cols[0].precision == 10
+            assert sync_cols[0].scale == 2
+            assert sync_cols[0].nullable is False
+            assert sync_cols[0].char_length is None
+            assert sync_cols[1].oracle_type == "VARCHAR2"
+            assert sync_cols[1].char_length == 40
+            assert sync_cols[1].nullable is True
+            assert sync_cols[2].oracle_type == "CHAR"
+            assert sync_cols[2].char_length == 8
+            assert sync_cols[3].oracle_type == "DATE"
+            assert sync_cols[4].oracle_type == "CLOB"
+            assert sync_cols[4].nullable is True
+
+            upper_cols = sync_driver.describe(sql, enable_lowercase_column_names=False)
+            assert [c.name for c in upper_cols] == ["ID", "LABEL", "CODE", "CREATED_ON", "BODY"]
+
+            with pytest.raises(InterfaceError):
+                sync_driver.describe(f"DROP TABLE {table}")
+            assert int(sync_driver.select_value(f"SELECT COUNT(*) FROM {table}")) == 0
+
+            async with AsyncOracleDriver(oracle_config) as async_driver:
+                async_cols = await async_driver.describe(sql)
+                assert [(c.name, c.oracle_type, c.char_length, c.nullable) for c in async_cols] == [
+                    (c.name, c.oracle_type, c.char_length, c.nullable) for c in sync_cols
+                ]
+                with pytest.raises(InterfaceError):
+                    await async_driver.describe(f"/* hint */ DROP TABLE {table}")
+                assert int(await async_driver.select_value(f"SELECT COUNT(*) FROM {table}")) == 0
+        finally:
+            sync_driver.execute(f"DROP TABLE IF EXISTS {table} PURGE")
+
+
+async def test_oracle_26ai_session_timezone_and_long_clob_dictionary_views(
+    oracle_config: OracleConfig,
+    unique_table_name: Callable[..., str],
+) -> None:
+    """Verify configurable `session_timezone` and `LONG`/`CLOB` dictionary view decoding (`USER_VIEWS`, `ALL_VIEWS`, `V$SQL_PLAN`)."""
+    default_cfg = msgspec.structs.replace(oracle_config, session_timezone=None)
+    offset_cfg = msgspec.structs.replace(oracle_config, session_timezone="-05:00")
+    inherit_cfg = msgspec.structs.replace(oracle_config, session_timezone="inherit")
+
+    async with AsyncOracleDriver(default_cfg) as default_driver:
+        assert await default_driver.select_value("SELECT SESSIONTIMEZONE FROM dual") == "+00:00"
+
+    async with AsyncOracleDriver(offset_cfg) as offset_driver:
+        assert await offset_driver.select_value("SELECT SESSIONTIMEZONE FROM dual") == "-05:00"
+
+    async with AsyncOracleDriver(inherit_cfg) as inherit_driver:
+        inherited_tz = await inherit_driver.select_value("SELECT SESSIONTIMEZONE FROM dual")
+        assert isinstance(inherited_tz, str)
+        assert len(inherited_tz) > 0
+
+    view_name = unique_table_name("ora_vw", max_len=30, uppercase=True)
+    seg_a = "A" * 1800
+    seg_b = "B" * 1800
+    seg_c = "C" * 1800
+    view_sql = (
+        f"CREATE OR REPLACE VIEW {view_name} AS SELECT '{seg_a}' AS c1, '{seg_b}' AS c2, '{seg_c}' AS c3 FROM dual"
+    )
+
+    async with AsyncOracleDriver(oracle_config) as driver:
+        await driver.execute(view_sql)
+        try:
+            user_view_row = await driver.select_one(
+                "SELECT view_name, text FROM USER_VIEWS WHERE view_name = :1",
+                (view_name,),
+            )
+            assert user_view_row["view_name"] == view_name
+            assert isinstance(user_view_row["text"], str)
+            assert len(user_view_row["text"]) > 4096
+            assert seg_a in user_view_row["text"]
+            assert seg_c in user_view_row["text"]
+
+            all_view_row = await driver.select_one(
+                "SELECT view_name, text FROM ALL_VIEWS WHERE view_name = :1 AND owner = USER",
+                (view_name,),
+            )
+            assert all_view_row["view_name"] == view_name
+            assert isinstance(all_view_row["text"], str)
+            assert seg_b in all_view_row["text"]
+
+            clob_rows = await driver.select(
+                "SELECT TO_CLOB(:1) || TO_CLOB(:2) AS big_clob, CAST(NULL AS CLOB) AS empty_clob FROM dual",
+                ("A" * 3000, "B" * 3000),
+            )
+            assert clob_rows == [{"big_clob": ("A" * 3000) + ("B" * 3000), "empty_clob": None}]
+
+            try:
+                plan_rows = await driver.select(
+                    "SELECT other_xml FROM V$SQL_PLAN WHERE other_xml IS NOT NULL AND ROWNUM <= 5",
+                )
+                for row in plan_rows:
+                    assert isinstance(row["other_xml"], str)
+                    assert len(row["other_xml"]) > 0
+            except DatabaseError as exc:
+                if getattr(exc, "vendor_code", None) != 942:
+                    raise
+        finally:
+            await driver.execute(f"DROP VIEW {view_name}")
