@@ -23,6 +23,10 @@ pub fn configure_runtime(config: RuntimeConfig) {
     let _ = RUNTIME_CONFIG.set(config);
 }
 
+fn can_install_embedded_handle(handle: &Handle, shared_initialized: bool) -> bool {
+    handle.runtime_flavor() == RuntimeFlavor::MultiThread && !shared_initialized
+}
+
 /// Register the enclosing `vertebra-server` multi-thread Tokio runtime handle for statically
 /// linked workers before `SHARED_RUNTIME` initializes.
 ///
@@ -30,7 +34,7 @@ pub fn configure_runtime(config: RuntimeConfig) {
 /// and calls made after `SHARED_RUNTIME` has already been initialized. When accepted, this
 /// handle takes precedence over `VERTEBRA_IO_THREADS` for statically linked `vertebra-py`.
 pub fn set_embedded_runtime_handle(handle: Handle) {
-    if handle.runtime_flavor() != RuntimeFlavor::MultiThread || SHARED_RUNTIME.get().is_some() {
+    if !can_install_embedded_handle(&handle, SHARED_RUNTIME.get().is_some()) {
         return;
     }
     let _ = EMBEDDED_RUNTIME_HANDLE.set(handle);
@@ -120,8 +124,9 @@ mod tests {
     use std::time::Duration;
 
     use super::{
-        EMBEDDED_RUNTIME_HANDLE, RuntimeConfig, block_on_runtime, format_runtime_thread_name,
-        resolve_max_blocking_threads, resolve_runtime_worker_threads, set_embedded_runtime_handle,
+        EMBEDDED_RUNTIME_HANDLE, RuntimeConfig, block_on_runtime, can_install_embedded_handle,
+        format_runtime_thread_name, resolve_max_blocking_threads, resolve_runtime_worker_threads,
+        set_embedded_runtime_handle,
     };
 
     #[test]
@@ -189,6 +194,15 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
+        let mt_rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        assert!(!can_install_embedded_handle(current_rt.handle(), false));
+        assert!(!can_install_embedded_handle(current_rt.handle(), true));
+        assert!(can_install_embedded_handle(mt_rt.handle(), false));
+        assert!(!can_install_embedded_handle(mt_rt.handle(), true));
         set_embedded_runtime_handle(current_rt.handle().clone());
         assert!(EMBEDDED_RUNTIME_HANDLE.get().is_none());
         assert_eq!(resolve_runtime_worker_threads(Some(&async_io), None, 48), 4);
@@ -217,6 +231,11 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
+        set_embedded_runtime_handle(mt.handle().clone());
+        assert!(
+            EMBEDDED_RUNTIME_HANDLE.get().is_none(),
+            "set_embedded_runtime_handle must be ignored once SHARED_RUNTIME is initialized"
+        );
         let _guard = mt.enter();
         assert_eq!(block_on_runtime(async { 7_u64 }), 7);
 

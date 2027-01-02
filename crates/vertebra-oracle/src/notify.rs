@@ -287,13 +287,17 @@ impl ListenerSharedState {
 
     fn mark_closed(&self) -> bool {
         let was_closed = self.closed.swap(true, Ordering::AcqRel);
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         #[cfg(feature = "pyo3")]
         {
-            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = guard;
             while let Some(tx) = guard.waiters.pop_front() {
                 let _ = tx.send(Ok(None));
             }
+            drop(guard);
         }
+        #[cfg(not(feature = "pyo3"))]
+        drop(guard);
         self.wake_cvar.notify_all();
         !was_closed
     }

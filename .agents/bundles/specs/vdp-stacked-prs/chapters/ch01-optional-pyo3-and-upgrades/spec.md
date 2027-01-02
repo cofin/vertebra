@@ -60,7 +60,7 @@ sources:
     title: "Server runtime startup calling set_embedded_runtime_handle"
   - id: storage-cargo
     resource: repo:crates/vertebra-storage/Cargo.toml
-    title: "vertebra-storage crate manifest with unconditional pyo3"
+    title: "vertebra-storage crate manifest with optional pyo3"
   - id: test-support-cargo
     resource: repo:crates/vertebra-test-support/Cargo.toml
     title: "Dev-only test support crate excluded from production wheels"
@@ -204,6 +204,6 @@ Reserve slow PR-closeout verification (full workspace lint/tests, all companion 
 [^db-py-cursor]: `crates/vertebra-db/src/plan_cache.rs::PlanLruCache` — Pure-Rust `PlanLruCache` and `ShardedPlanCache` module in `vertebra-db`.
 [^db-py-errors]: `crates/vertebra-db/src/errors.rs::DbErrorClass` — Pure-Rust `DbErrorClass` and `classify_sqlstate` module in `vertebra-db`.
 [^http-main]: `crates/vertebra-http/src/main.rs` — Server runtime startup calling `set_embedded_runtime_handle`.
-[^storage-cargo]: `crates/vertebra-storage/Cargo.toml` — `vertebra-storage` crate manifest with unconditional `pyo3`.
+[^storage-cargo]: `crates/vertebra-storage/Cargo.toml` — `vertebra-storage` crate manifest with optional `pyo3`.
 [^test-support-cargo]: `crates/vertebra-test-support/Cargo.toml` — Dev-only test support crate excluded from production wheels.
 [^tech-stack]: `.agents/bundles/product/tech-stack.md` — OKF stack inventory tracking dependency versions and crate features.

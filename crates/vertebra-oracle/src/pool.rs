@@ -11,10 +11,10 @@ use pyo3::prelude::*;
 #[cfg(feature = "pyo3")]
 use pyo3::types::PyDict;
 use tokio::sync::Notify;
+use vertebra_core::blocking_lane;
 #[cfg(feature = "pyo3")]
 use vertebra_db::py_async::{
-    TaskAwaitable, WireResult, blocking_lane, raw_status, spawn_blocking_completion,
-    spawn_rust_db_task_with_attr,
+    TaskAwaitable, WireResult, raw_status, spawn_blocking_completion, spawn_rust_db_task_with_attr,
 };
 #[cfg(feature = "pyo3")]
 use vertebra_db::wire_encode::{WireOutputFormat, WireQuery};
@@ -475,19 +475,8 @@ impl OraclePoolCore {
 
             if !matches!(slot, CheckoutSlot::Wait) {
                 let core = Arc::clone(&self);
-                #[cfg(feature = "pyo3")]
                 let (finalized, returned_purity, returned_request) =
                     blocking_lane::run_async(move || {
-                        let res = core.finalize_checkout(slot, &effective_purity, &mut request);
-                        (res, effective_purity, request)
-                    })
-                    .await
-                    .map_err(|e| {
-                        OracleError::Interface(format!("pool checkout task panicked: {e}"))
-                    })?;
-                #[cfg(not(feature = "pyo3"))]
-                let (finalized, returned_purity, returned_request) =
-                    tokio::task::spawn_blocking(move || {
                         let res = core.finalize_checkout(slot, &effective_purity, &mut request);
                         (res, effective_purity, request)
                     })

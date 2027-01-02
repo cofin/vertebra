@@ -77,7 +77,10 @@ files:
   - crates/vertebra-storage/Cargo.toml
   - crates/vertebra-storage/build.rs
   - crates/vertebra-storage/src/lib.rs
+  - crates/vertebra-storage/src/oci.rs
   - crates/vertebra-storage/src/signing.rs
+  - crates/vertebra-storage/src/store/engine.rs
+  - crates/vertebra-storage/src/store/mod.rs
   - crates/vertebra-bigquery/Cargo.toml
   - crates/vertebra-bigquery/build.rs
   - crates/vertebra-bigquery/src/lib.rs
@@ -91,17 +94,12 @@ files:
   - crates/vertebra-db2/Cargo.toml
   - crates/vertebra-db2/build.rs
   - crates/vertebra-db2/src/lib.rs
-  - crates/vertebra-db2/src/broker.rs
-  - crates/vertebra-db2/src/config.rs
-  - crates/vertebra-db2/src/connection.rs
   - crates/vertebra-db2/src/errors.rs
   - crates/vertebra-duckdb/Cargo.toml
   - crates/vertebra-duckdb/build.rs
   - crates/vertebra-duckdb/src/lib.rs
   - crates/vertebra-duckdb/src/broker.rs
   - crates/vertebra-duckdb/src/errors.rs
-  - crates/vertebra-duckdb/src/exec.rs
-  - crates/vertebra-duckdb/src/inner.rs
   - crates/vertebra-mongodb/Cargo.toml
   - crates/vertebra-mongodb/build.rs
   - crates/vertebra-mongodb/src/lib.rs
@@ -109,7 +107,6 @@ files:
   - crates/vertebra-mongodb/src/config.rs
   - crates/vertebra-mongodb/src/engine.rs
   - crates/vertebra-mongodb/src/error.rs
-  - crates/vertebra-mongodb/src/oidc.rs
   - crates/vertebra-mongodb/src/tls_ca.rs
   - crates/vertebra-mssql/Cargo.toml
   - crates/vertebra-mssql/build.rs
@@ -125,23 +122,39 @@ files:
   - crates/vertebra-mysql/src/loopback.rs
   - crates/vertebra-oracle/Cargo.toml
   - crates/vertebra-oracle/build.rs
+  - crates/vertebra-oracle/src/arrow.rs
   - crates/vertebra-oracle/src/lib.rs
   - crates/vertebra-oracle/src/errors.rs
   - crates/vertebra-oracle/src/notify.rs
   - crates/vertebra-oracle/src/pool.rs
   - crates/vertebra-oracle/src/types.rs
   - crates/vertebra-oracle/src/client/mod.rs
-  - crates/vertebra-oracle/src/client/worker/break_handle.rs
+  - crates/vertebra-oracle/src/client/sql_facts.rs
   - crates/vertebra-oracle/src/client/worker/handle.rs
+  - crates/vertebra-oracle/src/client/worker/mod.rs
   - crates/vertebra-oracle/src/client/worker/session.rs
   - crates/vertebra-postgres/Cargo.toml
   - crates/vertebra-postgres/build.rs
   - crates/vertebra-postgres/src/lib.rs
+  - crates/vertebra-postgres/src/bind_plan.rs
   - crates/vertebra-postgres/src/errors.rs
+  - crates/vertebra-postgres/src/metadata.rs
   - crates/vertebra-postgres/src/arrow/ipc_writer.rs
   - crates/vertebra-postgres/src/arrow/mod.rs
   - crates/vertebra-postgres/src/pipeline_guard.rs
+  - crates/vertebra-postgres/src/pipeline_scope.rs
+  - crates/vertebra-postgres/src/pool.rs
   - crates/vertebra-postgres/src/portal/arrow_async.rs
+  - crates/vertebra-postgres/src/portal/arrow_stream.rs
+  - crates/vertebra-postgres/src/portal/mod.rs
+  - crates/vertebra-postgres/src/portal/row.rs
+  - crates/vertebra-postgres/src/query.rs
+  - crates/vertebra-postgres/src/replication/mod.rs
+  - crates/vertebra-postgres/src/session/connection.rs
+  - crates/vertebra-postgres/src/session/connection_query.rs
+  - crates/vertebra-postgres/src/session/handle.rs
+  - crates/vertebra-postgres/src/session/mod.rs
+  - crates/vertebra-postgres/src/session/state.rs
   - crates/vertebra-postgres/src/wire_encode.rs
   - crates/vertebra-redis/Cargo.toml
   - crates/vertebra-redis/build.rs
@@ -151,16 +164,17 @@ files:
   - crates/vertebra-spanner/build.rs
   - crates/vertebra-spanner/src/lib.rs
   - crates/vertebra-spanner/src/errors.rs
+  - crates/vertebra-spanner/src/rw_tx.rs
   - crates/vertebra-sqlite/Cargo.toml
   - crates/vertebra-sqlite/build.rs
   - crates/vertebra-sqlite/src/lib.rs
   - crates/vertebra-sqlite/src/broker.rs
   - crates/vertebra-sqlite/src/errors.rs
+  - crates/vertebra-sqlite/src/value.rs
   - crates/vertebra-sqlite/src/worker.rs
   - crates/vertebra-sybase/Cargo.toml
   - crates/vertebra-sybase/build.rs
   - crates/vertebra-sybase/src/lib.rs
-  - crates/vertebra-sybase/src/broker.rs
   - crates/vertebra-sybase/src/client.rs
   - crates/vertebra-sybase/src/codecs/temporal.rs
   - crates/vertebra-sybase/src/errors.rs
@@ -172,6 +186,8 @@ files:
   - crates/vertebra-valkey/src/pubsub.rs
 tests:
   - crates/vertebra-storage/tests/it/engine.rs
+  - crates/vertebra-mysql/tests/it/wire_conformance.rs
+  - crates/vertebra-postgres/tests/it/main.rs
   - crates/vertebra-postgres/tests/it/postgres_arrow.rs
   - crates/vertebra-postgres/tests/it/postgres_arrow_import.rs
   - crates/vertebra-postgres/tests/it/postgres_pgoutput.rs
@@ -200,10 +216,10 @@ sources:
     title: "vertebra-storage manifest"
   - id: storage-signing
     resource: repo:crates/vertebra-storage/src/signing.rs
-    title: "SigningError PyErr conversion to cfg-gate"
+    title: "SigningError PyErr conversion cfg-gated on feature = pyo3"
   - id: dbx-client
     resource: repo:crates/vertebra-databricks/src/client.rs
-    title: "DatabricksClient holding pyo3 LeaseGuard to cfg-gate"
+    title: "DatabricksClient holding pyo3 LeaseGuard cfg-gated on feature = pyo3"
   - id: pg-cargo
     resource: repo:crates/vertebra-postgres/Cargo.toml
     title: "vertebra-postgres manifest"
@@ -318,8 +334,8 @@ for c in storage bigquery databricks db2 duckdb mongodb mssql mysql oracle postg
 
 [^core-build]: `crates/vertebra-core/build.rs` — Reference `CARGO_FEATURE_PYO3` + `CARGO_CFG_UNIX` build script.
 [^storage-cargo]: `crates/vertebra-storage/Cargo.toml` — `vertebra-storage` manifest.
-[^storage-signing]: `crates/vertebra-storage/src/signing.rs` — `SigningError` `PyErr` conversion to `cfg`-gate.
-[^dbx-client]: `crates/vertebra-databricks/src/client.rs` — `DatabricksClient` holding `pyo3` `LeaseGuard` to `cfg`-gate.
+[^storage-signing]: `crates/vertebra-storage/src/signing.rs` — `SigningError` `PyErr` conversion `cfg`-gated on `feature = "pyo3"`.
+[^dbx-client]: `crates/vertebra-databricks/src/client.rs` — `DatabricksClient` holding `pyo3` `LeaseGuard` `cfg`-gated on `feature = "pyo3"`.
 [^pg-cargo]: `crates/vertebra-postgres/Cargo.toml` — `vertebra-postgres` manifest.
 [^redis-cargo]: `crates/vertebra-redis/Cargo.toml` — `vertebra-redis` manifest forwarding `vertebra-resp/pyo3`.
 [^valkey-cargo]: `crates/vertebra-valkey/Cargo.toml` — `vertebra-valkey` manifest forwarding `vertebra-resp/pyo3`.

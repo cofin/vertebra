@@ -19,7 +19,7 @@
 ## Root Spec Issues
 
 - Minor wording precision in root `spec.md` §2.1 `R02`: there are 13 driver source files (19 call expressions) importing `vertebra_db::py_broker::next_shm_name` across 11 crates (`bigquery`, `databricks`, `db2`, `duckdb`, `mongodb`, `mssql`, `mysql`, `oracle`, `postgres`, `sqlite`, `sybase`), plus the definition in `crates/vertebra-db/src/py_broker.rs` (14 files total). `ch01:t02` lists all 13 driver files explicitly.
-- Also note that `crates/vertebra-db/build.rs` and `crates/vertebra-resp/build.rs` currently check host `#[cfg(unix)]` instead of target `CARGO_CFG_UNIX`; `ch01:t03` aligns them alongside the 15 extension crates.
+- `crates/vertebra-db/build.rs` and `crates/vertebra-resp/build.rs` check target `CARGO_CFG_UNIX` alongside the 15 extension crates (replacing host `#[cfg(unix)]`).
 
 ## Open Questions
 

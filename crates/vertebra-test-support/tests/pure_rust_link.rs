@@ -1,13 +1,20 @@
 //! Pure-Rust integration verification linking `vertebra-storage` and all 14 database driver
 //! crates with `default-features = false` (no `pyo3`, no `libpython`, no `PyInit__native` collision).
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::process::Command;
+use std::sync::OnceLock;
 
 use bytes::Bytes;
 use vertebra_test_support::pure_rust_verify::{
     exercise_all_fifteen_pure_rust_crates, roundtrip_memory_storage,
 };
 
+static EMBEDDED_TEST_RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+
+// Dynamic-linker inspection relies on `otool -L` (macOS) or `ldd` (Linux); Windows lacks both tools
+// and verifies absence of `pyo3` via Cargo feature resolution and build-time link checks.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn pure_rust_binary_has_zero_libpython_links() {
     let exe = std::env::current_exe().expect("resolve current_exe");
@@ -28,45 +35,39 @@ fn pure_rust_binary_has_zero_libpython_links() {
         Command::new("ldd").arg(&exe).output().expect("run ldd"),
     );
 
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    {
-        let _ = exe;
-        return;
-    }
-
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    {
-        assert!(
-            output.status.success(),
-            "{tool} failed for {}: {}",
-            exe.display(),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(
-            !stdout.trim().is_empty(),
-            "{tool} produced empty dynamic dependency output for {}",
-            exe.display()
-        );
-        let lower = stdout.to_ascii_lowercase();
-        assert!(
-            !lower.contains("libpython"),
-            "pure-Rust test binary unexpectedly links libpython:\n{stdout}"
-        );
-        assert!(
-            !lower.contains("python.framework"),
-            "pure-Rust test binary unexpectedly links Python.framework:\n{stdout}"
-        );
-    }
+    assert!(
+        output.status.success(),
+        "{tool} failed for {}: {}",
+        exe.display(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        !stdout.trim().is_empty(),
+        "{tool} produced empty dynamic dependency output for {}",
+        exe.display()
+    );
+    let lower = stdout.to_ascii_lowercase();
+    assert!(
+        !lower.contains("libpython"),
+        "pure-Rust test binary unexpectedly links libpython:\n{stdout}"
+    );
+    assert!(
+        !lower.contains("python.framework"),
+        "pure-Rust test binary unexpectedly links Python.framework:\n{stdout}"
+    );
 }
 
 #[test]
 fn embedded_runtime_handle_works_without_pyo3() {
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()
-        .expect("build multi-thread Tokio runtime");
+    // Keep the runtime alive in a static OnceLock so the process-global embedded handle never dangles.
+    let rt = EMBEDDED_TEST_RT.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("build multi-thread Tokio runtime")
+    });
 
     vertebra_core::runtime::set_embedded_runtime_handle(rt.handle().clone());
     assert_eq!(

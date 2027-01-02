@@ -1,7 +1,6 @@
 //! Pure-Rust symbol-linkage helpers for verifying `vertebra-storage` and all 14 database
 //! driver crates compile and link together with `default-features = false` (no `pyo3`).
 
-use std::hint::black_box;
 use std::str::FromStr;
 
 use bytes::Bytes;
@@ -13,7 +12,7 @@ pub fn exercise_all_fifteen_pure_rust_crates() {
 
     let storage = verify_storage::store::ObjectStoreEngine::from_url("memory://", None)
         .expect("vertebra-storage memory engine");
-    black_box(&storage);
+    assert_eq!(storage.scheme(), "memory");
 
     let bq_tls = verify_bigquery::client::parse_tls_profile("compatible")
         .expect("vertebra-bigquery tls_profile");
@@ -24,13 +23,13 @@ pub fn exercise_all_fifteen_pure_rust_crates() {
 
     let db2_sec =
         verify_db2::config::parse_security_option(Some("SSL")).expect("vertebra-db2 security");
-    black_box(db2_sec);
+    assert_eq!(db2_sec, verify_db2::config::Db2SecurityMode::Ssl);
 
     verify_duckdb::validate_sql_identifier("events", "table").expect("vertebra-duckdb identifier");
 
-    let mongo_legacy = verify_mongodb::config::parse_uuid_representation("standard")
+    let mongo_standard = verify_mongodb::config::parse_uuid_representation("standard")
         .expect("vertebra-mongodb uuid representation");
-    black_box(mongo_legacy);
+    assert!(mongo_standard);
 
     let (mssql_host, mssql_inst) =
         verify_mssql::config::split_host_instance("db.internal\\SQLEXPRESS")
@@ -47,14 +46,16 @@ pub fn exercise_all_fifteen_pure_rust_crates() {
 
     let pg_ssl =
         verify_postgres::config::parse_strict_sslmode("require").expect("vertebra-postgres ssl");
-    black_box(pg_ssl);
+    assert_eq!(pg_ssl.as_str(), "require");
 
-    let redis_tls =
-        verify_redis::TlsProfile::parse("compatible").expect("vertebra-redis tls_profile");
-    assert_eq!(redis_tls.as_str(), "compatible");
-    assert!(
-        std::any::type_name::<verify_redis::pubsub::RespPubSubMessage>()
-            .contains("RespPubSubMessage")
+    assert_eq!(verify_redis::crc16_xmodem_bytes(b"123456789"), 0x31C3);
+    assert_eq!(
+        verify_redis::redis_hash_slot_bytes(b"{user}:1"),
+        verify_redis::redis_hash_slot_bytes(b"{user}:2")
+    );
+    assert_eq!(
+        verify_redis::parse_cluster_redirect_str("MOVED 3999 127.0.0.1:6381"),
+        Some(("MOVED".to_string(), 3999, "127.0.0.1".to_string(), 6381))
     );
 
     let spanner_tls =

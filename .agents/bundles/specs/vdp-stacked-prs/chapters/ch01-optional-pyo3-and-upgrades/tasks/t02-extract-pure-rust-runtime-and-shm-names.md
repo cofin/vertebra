@@ -87,12 +87,14 @@ files:
   - crates/vertebra-db/src/sync_util.rs
   - crates/vertebra-db/src/errors.rs
   - crates/vertebra-db/src/py_async.rs
+  - crates/vertebra-db/src/py_broker.rs
   - crates/vertebra-db/src/py_cursor.rs
   - crates/vertebra-db/src/py_errors.rs
   - crates/vertebra-http/Cargo.toml
   - crates/vertebra-http/src/main.rs
   - crates/vertebra-storage/src/store/engine.rs
   - crates/vertebra-postgres/src/lib.rs
+  - crates/vertebra-postgres/src/bind_plan.rs
   - crates/vertebra-postgres/src/errors.rs
   - crates/vertebra-postgres/src/pool.rs
   - crates/vertebra-postgres/src/notifications.rs
@@ -122,9 +124,10 @@ files:
   - crates/vertebra-sybase/src/broker.rs
   - crates/vertebra-sybase/src/client.rs
   - crates/vertebra-sybase/src/errors.rs
+  - crates/vertebra-sybase/src/stmt_cache.rs
   - crates/vertebra-sybase/src/arrow_export.rs
+  - crates/vertebra-oracle/src/arrow.rs
   - crates/vertebra-oracle/src/dialer.rs
-  - crates/vertebra-oracle/src/client/py.rs
   - crates/vertebra-oracle/src/client/sql_facts.rs
   - crates/vertebra-oracle/src/client/worker/break_handle.rs
   - crates/vertebra-oracle/src/client/worker/handle.rs
@@ -166,9 +169,6 @@ sources:
   - id: db-arrow-shm
     resource: repo:crates/vertebra-db/src/arrow_shm.rs::next_shm_name
     title: "Canonical pure-Rust SHM name generator"
-  - id: db-py-broker
-    resource: repo:crates/vertebra-db/src/py_broker.rs::next_shm_name
-    title: "Legacy py_broker SHM name wrapper with zero driver callers"
   - id: db-py-cursor
     resource: repo:crates/vertebra-db/src/plan_cache.rs::PlanLruCache
     title: "Pure-Rust PlanLruCache and ShardedPlanCache extracted from py_cursor"
@@ -198,7 +198,7 @@ Decouple the shared Tokio runtime holder, POSIX SHM naming helper, and pure-Rust
 ## Bounded Read Manifest
 
 - Core runtime & bridge: `crates/vertebra-core/{Cargo.toml,src/lib.rs,src/runtime.rs,src/py_async/mod.rs,src/py_async/tests.rs}`[^core-runtime][^core-py-async].
-- Shared DB runtime, pure helpers, & SHM: `crates/vertebra-db/{Cargo.toml,src/lib.rs,src/py_async.rs,src/py_broker.rs,src/py_cursor.rs,src/py_errors.rs,src/arrow_shm.rs}`[^db-py-async][^db-arrow-shm][^db-py-broker][^db-py-cursor][^db-py-errors].
+- Shared DB runtime, pure helpers, & SHM: `crates/vertebra-db/{Cargo.toml,src/lib.rs,src/py_async.rs,src/py_broker.rs,src/py_cursor.rs,src/py_errors.rs,src/arrow_shm.rs}`[^db-py-async][^db-arrow-shm][^db-py-cursor][^db-py-errors].
 - HTTP runtime wiring: `crates/vertebra-http/{Cargo.toml,src/main.rs}`[^http-main].
 - Pure-Rust runtime, plan-cache/sync/error, and all 13 `py_broker::next_shm_name` driver files listed in `read_set`.
 
@@ -213,7 +213,7 @@ Decouple the shared Tokio runtime holder, POSIX SHM naming helper, and pure-Rust
   - Migrate pure-Rust driver files off `py_cursor`/`py_errors` onto `vertebra_db::{plan_cache,sync_util,errors}` across all 7 affected driver crates (`duckdb`: `inner.rs`; `sqlite`: `worker.rs`; `db2`: `connection.rs`, `runner.rs`, `config.rs`, `broker.rs`, `pool.rs`, `errors.rs`; `oracle`: `client/sql_facts.rs`, `client/worker/{handle.rs,break_handle.rs,session.rs,tests.rs}`; `sybase`: `broker.rs`, `client.rs`, `errors.rs`; `postgres`: `lib.rs`, `errors.rs`; `mssql`: `errors.rs`; plus `mysql`: `errors.rs`).
 - **Backwards-Compatible PyO3 Re-Exports**: Keep `vertebra_core::py_async::{RuntimeConfig, configure_runtime, set_embedded_runtime_handle, runtime_handle, block_on_runtime}` and `vertebra_db::py_async::{RuntimeConfig, configure_runtime, block_on_db, db_runtime_handle}` re-exported so PyO3-only files keep compiling without churn.
 - **Unconditional Server Runtime Registration**: Enable `vertebra-core/runtime` in `crates/vertebra-http/Cargo.toml` and call `vertebra_core::runtime::set_embedded_runtime_handle(rt.handle().clone())` in `crates/vertebra-http/src/main.rs` when `config.worker_threads > 1` without `#[cfg(feature = "python")]`.
-- **Zero `py_broker::next_shm_name` in Drivers**: Update all 13 driver files across the 11 crates (`oracle`, `mysql`, `databricks`, `duckdb`, `mssql`, `bigquery`, `db2`, `sqlite`, `mongodb`, `sybase`, `postgres`) to import `vertebra_db::arrow_shm::next_shm_name` directly. Keep `vertebra_db::py_broker::next_shm_name` only as a thin `pyo3`-gated forwarding item if external compatibility requires it, with zero in-repo callers remaining.
+- **Zero `py_broker::next_shm_name` in Drivers**: Update all 13 driver files across the 11 crates (`oracle`, `mysql`, `databricks`, `duckdb`, `mssql`, `bigquery`, `db2`, `sqlite`, `mongodb`, `sybase`, `postgres`) to import `vertebra_db::arrow_shm::next_shm_name` directly, and delete the unused `next_shm_name` / `SHM_NAME_SEQ` wrapper from `crates/vertebra-db/src/py_broker.rs` (keeping only `FREE_THREADED`).
 - **Pure-Rust Unit Tests**: Confirm `crates/vertebra-core/src/runtime.rs` owns `format_runtime_thread_name_and_worker_resolution` (relocated out of `#[cfg(feature = "pyo3")]` `crates/vertebra-core/src/py_async/tests.rs`) and add pure-Rust `block_on_runtime` + `set_embedded_runtime_handle` tests (testing rejection of `current_thread` handles and panic propagation across nested `block_on_runtime`). Move unit tests for `PlanLruCache`, `lock_state`, and `classify_sqlstate` into `plan_cache.rs`, `sync_util.rs`, and `errors.rs` so they execute under `cargo test -p vertebra-db --no-default-features`.
 
 ## Test Matrix
@@ -243,7 +243,6 @@ cargo check -p vertebra-core --no-default-features --features runtime --lib && c
 [^core-py-async]: `crates/vertebra-core/src/py_async/mod.rs` — PyO3 completion bridge re-exporting runtime helpers.
 [^db-py-async]: `crates/vertebra-db/src/py_async.rs` — `vertebra-db` async runtime and PyO3 bridge.
 [^db-arrow-shm]: `crates/vertebra-db/src/arrow_shm.rs::next_shm_name` — Canonical pure-Rust SHM name generator.
-[^db-py-broker]: `crates/vertebra-db/src/py_broker.rs::next_shm_name` — Legacy `py_broker` SHM name wrapper with zero driver callers.
 [^db-py-cursor]: `crates/vertebra-db/src/plan_cache.rs::PlanLruCache` — Pure-Rust `PlanLruCache` and `ShardedPlanCache` extracted from `py_cursor`.
 [^db-py-errors]: `crates/vertebra-db/src/errors.rs::DbErrorClass` — Pure-Rust `DbErrorClass`, `SqlStateCategory`, and `classify_sqlstate` extracted from `py_errors`.
 [^http-main]: `crates/vertebra-http/src/main.rs` — `vertebra-server` embedded Tokio runtime registration.

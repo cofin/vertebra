@@ -1,5 +1,6 @@
-//! Pure-Rust Tokio runtime re-exports for database driver crates.
+//! Pure-Rust Tokio runtime and blocking-lane re-exports for database driver crates.
 
+pub use vertebra_core::blocking_lane;
 pub use vertebra_core::runtime::{
     RuntimeConfig, block_on_runtime, block_on_runtime as block_on_db, configure_runtime,
     runtime_handle, runtime_handle as db_runtime_handle, set_embedded_runtime_handle,
