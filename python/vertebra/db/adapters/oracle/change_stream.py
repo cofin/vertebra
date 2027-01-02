@@ -1,16 +1,18 @@
 """Adapter-owned Oracle Flashback Version Query change stream and SCN checkpoints."""
 
 from collections.abc import Mapping, Sequence
-from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Protocol, cast, runtime_checkable
 
 from vertebra.db.cdc import CDCConfig, ChangeEvent, ChangeFeed
-from vertebra.db.driver import OperationalError, SerializationFailure
+from vertebra.db.driver import OperationalError
 from vertebra.db.driver.change_stream import (
     AsyncPollingChangeStreamSource,
     BasePollingChangeStreamSource,
+    CheckpointConflictError,
     SyncMemoryCASCheckpointStore,
     SyncPollingChangeStreamSource,
     lookup_field,
+    maybe_await,
     validate_int_min,
     validate_non_negative_float,
 )
@@ -22,6 +24,7 @@ if TYPE_CHECKING:
 
 __all__ = (
     "AsyncOracleChangeStreamSource",
+    "AsyncOracleCheckpointStore",
     "MemoryOracleCheckpointStore",
     "OracleChangeConfig",
     "OracleCheckpoint",
@@ -46,7 +49,7 @@ _FLASHBACK_META_COLUMNS: frozenset[str] = frozenset(
 )
 
 
-class OracleCheckpointConflictError(SerializationFailure):
+class OracleCheckpointConflictError(CheckpointConflictError):
     """Raised when optimistic CAS checkpoint persistence detects a stale writer."""
 
     def __init__(
@@ -58,10 +61,13 @@ class OracleCheckpointConflictError(SerializationFailure):
         actual_version: int | None = None,
     ) -> None:
         """Initialize a checkpoint CAS conflict error carrying SQLSTATE 40001."""
-        super().__init__(message)
+        super().__init__(
+            message,
+            stream_key=table_key,
+            expected_version=expected_version,
+            actual_version=actual_version,
+        )
         self.table_key = table_key
-        self.expected_version = expected_version
-        self.actual_version = actual_version
 
 
 class OracleChangeConfig(FrozenBaseStruct, frozen=True, gc=False):
@@ -137,16 +143,56 @@ class OracleCheckpoint(FrozenBaseStruct, frozen=True, gc=False):
             version=self.version + 1,
         )
 
+    @staticmethod
+    def check_monotonic(checkpoint: "OracleCheckpoint", current: "OracleCheckpoint") -> str | None:
+        """Return a conflict message when ``checkpoint.scn`` regresses below ``current.scn``."""
+        if checkpoint.scn < current.scn:
+            return "Checkpoint scn cannot regress"
+        return None
+
+    @staticmethod
+    def build_conflict_error(
+        message: str,
+        key: str,
+        expected_version: int | None,
+        actual_version: int | None,
+    ) -> OracleCheckpointConflictError:
+        """Construct an ``OracleCheckpointConflictError`` for durable SQL or object-store CAS stores."""
+        return OracleCheckpointConflictError(
+            message,
+            table_key=key,
+            expected_version=expected_version,
+            actual_version=actual_version,
+        )
+
 
 @runtime_checkable
 class OracleCheckpointStore(Protocol):
-    """Protocol for optimistic CAS Oracle Flashback SCN checkpoint stores."""
+    """Protocol for synchronous optimistic CAS Oracle Flashback SCN checkpoint stores."""
 
-    def load(self, table_key: str) -> OracleCheckpoint | None:
+    def load(self, table_key: str, /) -> OracleCheckpoint | None:
         """Load the latest persisted checkpoint for ``table_key`` or ``None``."""
         ...
 
     def save(
+        self,
+        checkpoint: OracleCheckpoint,
+        *,
+        expected: OracleCheckpoint | None,
+    ) -> OracleCheckpoint:
+        """Persist ``checkpoint`` atomically only if stored cursor matches ``expected``."""
+        ...
+
+
+@runtime_checkable
+class AsyncOracleCheckpointStore(Protocol):
+    """Protocol for asynchronous optimistic CAS Oracle Flashback SCN checkpoint stores."""
+
+    async def load(self, table_key: str, /) -> OracleCheckpoint | None:
+        """Load the latest persisted checkpoint for ``table_key`` or ``None``."""
+        ...
+
+    async def save(
         self,
         checkpoint: OracleCheckpoint,
         *,
@@ -163,7 +209,7 @@ class MemoryOracleCheckpointStore(SyncMemoryCASCheckpointStore[str, OracleCheckp
 
     _key_field = "table_key"
 
-    def load(self, table_key: str) -> OracleCheckpoint | None:
+    def load(self, table_key: str, /) -> OracleCheckpoint | None:
         """Return the persisted checkpoint for ``table_key`` if present."""
         return self._load(table_key)
 
@@ -177,17 +223,10 @@ class MemoryOracleCheckpointStore(SyncMemoryCASCheckpointStore[str, OracleCheckp
         expected_version: int | None,
         actual_version: int | None,
     ) -> Exception:
-        return OracleCheckpointConflictError(
-            message,
-            table_key=key,
-            expected_version=expected_version,
-            actual_version=actual_version,
-        )
+        return OracleCheckpoint.build_conflict_error(message, key, expected_version, actual_version)
 
     def _check_monotonic(self, checkpoint: OracleCheckpoint, current: OracleCheckpoint) -> str | None:
-        if checkpoint.scn < current.scn:
-            return "Checkpoint scn cannot regress"
-        return None
+        return OracleCheckpoint.check_monotonic(checkpoint, current)
 
 
 class _SyncOracleSelectDriver(Protocol):
@@ -210,8 +249,8 @@ class _AsyncOracleSelectDriver(Protocol):
     ) -> list[Any]: ...
 
 
-class _OracleChangeStreamBase[DriverT](
-    BasePollingChangeStreamSource[DriverT, OracleChangeConfig, OracleCheckpoint, OracleCheckpointStore]
+class _OracleChangeStreamBase[DriverT, StoreT](
+    BasePollingChangeStreamSource[DriverT, OracleChangeConfig, OracleCheckpoint, StoreT]
 ):
     """Shared Flashback SQL builder, row decoder, and ChangeFeed state for Oracle CDC sources."""
 
@@ -221,14 +260,14 @@ class _OracleChangeStreamBase[DriverT](
         self,
         driver: DriverT,
         config: OracleChangeConfig,
-        checkpoint_store: OracleCheckpointStore | None = None,
+        checkpoint_store: StoreT | None = None,
         *,
         feed: ChangeFeed | None = None,
         store: "SyncObjectStore | None" = None,
     ) -> None:
         """Initialize shared Oracle Flashback CDC source state without executing queries."""
-        resolved_store: OracleCheckpointStore = (
-            checkpoint_store if checkpoint_store is not None else MemoryOracleCheckpointStore()
+        resolved_store: StoreT = (
+            checkpoint_store if checkpoint_store is not None else cast("StoreT", MemoryOracleCheckpointStore())
         )
         if feed is not None:
             resolved_feed = feed
@@ -269,25 +308,28 @@ class _OracleChangeStreamBase[DriverT](
             return f'"{schema}"."{table}"'
         return f'"{table}"'
 
-    def _load_initial_checkpoint(self) -> OracleCheckpoint | None:
-        if self._checkpoint is not None:
-            return self._checkpoint
-        loaded = self._checkpoint_store.load(self._config.table_key)
-        if loaded is not None:
-            self._checkpoint = loaded
-            self._sync_feed_cursor(loaded.next_event_id)
-        return self._checkpoint
-
-    def _anchor_baseline(self, current_scn: int) -> OracleCheckpoint:
-        anchor = OracleCheckpoint(
+    def _build_baseline_checkpoint(self, current_scn: int) -> OracleCheckpoint:
+        return OracleCheckpoint(
             table_key=self._config.table_key,
             scn=current_scn,
             next_event_id=self._read_feed_next_id(),
             version=1,
         )
-        saved = self._checkpoint_store.save(anchor, expected=None)
-        self._checkpoint = saved
-        return saved
+
+    def _build_commit_target(self, token: tuple[int, int]) -> tuple[OracleCheckpoint, OracleCheckpoint | None]:
+        target_scn, feed_next_id = token
+        if self._checkpoint is None:
+            target = OracleCheckpoint(
+                table_key=self._config.table_key,
+                scn=target_scn,
+                next_event_id=feed_next_id,
+                version=1,
+            )
+            return target, None
+        next_scn = max(self._checkpoint.scn, target_scn)
+        next_event_id = max(self._checkpoint.next_event_id, feed_next_id)
+        target = self._checkpoint.advance(scn=next_scn, next_event_id=next_event_id)
+        return target, self._checkpoint
 
     def _compute_window(self, end_scn: int) -> tuple[int, int] | None:
         checkpoint = self._checkpoint
@@ -310,23 +352,6 @@ class _OracleChangeStreamBase[DriverT](
         events = [self._feed.publish_event(operation, payload)[1] for operation, payload, _ in parsed]
         target_scn = max_row_scn if len(rows) >= self._config.max_rows_per_poll and max_row_scn is not None else end_scn
         return events, (target_scn, self._read_feed_next_id())
-
-    def _commit_batch(self, token: tuple[int, int]) -> None:
-        target_scn, feed_next_id = token
-        if self._checkpoint is None:
-            target = OracleCheckpoint(
-                table_key=self._config.table_key,
-                scn=target_scn,
-                next_event_id=feed_next_id,
-                version=1,
-            )
-            saved = self._checkpoint_store.save(target, expected=None)
-        else:
-            next_scn = max(self._checkpoint.scn, target_scn)
-            next_event_id = max(self._checkpoint.next_event_id, feed_next_id)
-            target = self._checkpoint.advance(scn=next_scn, next_event_id=next_event_id)
-            saved = self._checkpoint_store.save(target, expected=self._checkpoint)
-        self._checkpoint = saved
 
     def _parse_row(self, row: Any) -> tuple[str, dict[str, Any], int | None]:
         if not isinstance(row, Mapping):
@@ -362,7 +387,7 @@ class _OracleChangeStreamBase[DriverT](
 
 
 class SyncOracleChangeStreamSource(
-    _OracleChangeStreamBase[_SyncOracleSelectDriver],
+    _OracleChangeStreamBase[_SyncOracleSelectDriver, OracleCheckpointStore],
     SyncPollingChangeStreamSource[
         _SyncOracleSelectDriver, OracleChangeConfig, OracleCheckpoint, OracleCheckpointStore, tuple[int, int]
     ],
@@ -370,6 +395,25 @@ class SyncOracleChangeStreamSource(
     """Synchronous Oracle Flashback Version Query change stream source."""
 
     __slots__ = ()
+
+    def _load_initial_checkpoint(self) -> OracleCheckpoint | None:
+        if self._checkpoint is not None:
+            return self._checkpoint
+        loaded = self._checkpoint_store.load(self._config.table_key)
+        if loaded is not None:
+            self._checkpoint = loaded
+            self._sync_feed_cursor(loaded.next_event_id)
+        return self._checkpoint
+
+    def _anchor_baseline(self, current_scn: int) -> OracleCheckpoint:
+        anchor = self._build_baseline_checkpoint(current_scn)
+        saved = self._checkpoint_store.save(anchor, expected=None)
+        self._checkpoint = saved
+        return saved
+
+    def _commit_batch(self, token: tuple[int, int]) -> None:
+        target, expected = self._build_commit_target(token)
+        self._checkpoint = self._checkpoint_store.save(target, expected=expected)
 
     def _poll_batch(self) -> tuple[list[ChangeEvent], tuple[int, int] | None]:
         with self._op_lock:
@@ -395,22 +439,45 @@ class SyncOracleChangeStreamSource(
 
 
 class AsyncOracleChangeStreamSource(
-    _OracleChangeStreamBase[_AsyncOracleSelectDriver],
+    _OracleChangeStreamBase[_AsyncOracleSelectDriver, OracleCheckpointStore | AsyncOracleCheckpointStore],
     AsyncPollingChangeStreamSource[
-        _AsyncOracleSelectDriver, OracleChangeConfig, OracleCheckpoint, OracleCheckpointStore, tuple[int, int]
+        _AsyncOracleSelectDriver,
+        OracleChangeConfig,
+        OracleCheckpoint,
+        OracleCheckpointStore | AsyncOracleCheckpointStore,
+        tuple[int, int],
     ],
 ):
     """Asynchronous Oracle Flashback Version Query change stream source."""
 
     __slots__ = ()
 
+    async def _load_initial_checkpoint_async(self) -> OracleCheckpoint | None:
+        if self._checkpoint is not None:
+            return self._checkpoint
+        loaded = await maybe_await(self._checkpoint_store.load(self._config.table_key))
+        if loaded is not None:
+            self._checkpoint = loaded
+            self._sync_feed_cursor(loaded.next_event_id)
+        return self._checkpoint
+
+    async def _anchor_baseline_async(self, current_scn: int) -> OracleCheckpoint:
+        anchor = self._build_baseline_checkpoint(current_scn)
+        saved = await maybe_await(self._checkpoint_store.save(anchor, expected=None))
+        self._checkpoint = saved
+        return saved
+
+    async def _commit_batch(self, token: tuple[int, int]) -> None:
+        target, expected = self._build_commit_target(token)
+        self._checkpoint = await maybe_await(self._checkpoint_store.save(target, expected=expected))
+
     async def _poll_batch(self) -> tuple[list[ChangeEvent], tuple[int, int] | None]:
         async with self._op_lock:
             self._ensure_open()
-            checkpoint = self._load_initial_checkpoint()
+            checkpoint = await self._load_initial_checkpoint_async()
             end_scn = _extract_current_scn(await self._driver.select(self.build_current_scn_query()))
             if checkpoint is None and self._config.start_scn is None:
-                self._anchor_baseline(end_scn)
+                await self._anchor_baseline_async(end_scn)
                 return [], None
             window = self._compute_window(end_scn)
             if window is None:

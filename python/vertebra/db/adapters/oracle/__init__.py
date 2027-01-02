@@ -7,9 +7,11 @@ from vertebra.utils.module_loader import lazy_exports
 if TYPE_CHECKING:
     from vertebra.db.adapters.oracle.change_stream import (
         AsyncOracleChangeStreamSource,
+        AsyncOracleCheckpointStore,
         MemoryOracleCheckpointStore,
         OracleChangeConfig,
         OracleCheckpoint,
+        OracleCheckpointConflictError,
         OracleCheckpointStore,
         SyncOracleChangeStreamSource,
     )
@@ -67,6 +69,7 @@ __all__ = (
     "OSON_MAGIC",
     "ArrowCursor",
     "AsyncOracleChangeStreamSource",
+    "AsyncOracleCheckpointStore",
     "AsyncOracleDriver",
     "AsyncOracleNotificationSource",
     "AsyncOraclePipeline",
@@ -75,6 +78,7 @@ __all__ = (
     "MemoryOracleCheckpointStore",
     "OracleChangeConfig",
     "OracleCheckpoint",
+    "OracleCheckpointConflictError",
     "OracleCheckpointStore",
     "OracleConfig",
     "OracleConnectDescriptor",
@@ -119,6 +123,7 @@ _EXPORT_MAP: dict[str, tuple[str, str]] = {
     "OSON_MAGIC": ("vertebra.db.adapters.oracle.core", "OSON_MAGIC"),
     "ArrowCursor": ("vertebra.db.arrow", "ArrowCursor"),
     "AsyncOracleChangeStreamSource": ("vertebra.db.adapters.oracle.change_stream", "AsyncOracleChangeStreamSource"),
+    "AsyncOracleCheckpointStore": ("vertebra.db.adapters.oracle.change_stream", "AsyncOracleCheckpointStore"),
     "AsyncOracleDriver": ("vertebra.db.adapters.oracle.driver", "AsyncOracleDriver"),
     "AsyncOracleNotificationSource": ("vertebra.db.adapters.oracle.notify", "AsyncOracleNotificationSource"),
     "AsyncOraclePipeline": ("vertebra.db.adapters.oracle.pipeline", "AsyncOraclePipeline"),
@@ -127,6 +132,7 @@ _EXPORT_MAP: dict[str, tuple[str, str]] = {
     "MemoryOracleCheckpointStore": ("vertebra.db.adapters.oracle.change_stream", "MemoryOracleCheckpointStore"),
     "OracleChangeConfig": ("vertebra.db.adapters.oracle.change_stream", "OracleChangeConfig"),
     "OracleCheckpoint": ("vertebra.db.adapters.oracle.change_stream", "OracleCheckpoint"),
+    "OracleCheckpointConflictError": ("vertebra.db.adapters.oracle.change_stream", "OracleCheckpointConflictError"),
     "OracleCheckpointStore": ("vertebra.db.adapters.oracle.change_stream", "OracleCheckpointStore"),
     "OracleConfig": ("vertebra.db.adapters.oracle.config", "OracleConfig"),
     "OracleConnectDescriptor": ("vertebra.db.adapters.oracle.config", "OracleConnectDescriptor"),

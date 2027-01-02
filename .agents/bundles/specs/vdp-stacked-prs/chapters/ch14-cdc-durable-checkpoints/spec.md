@@ -6,7 +6,7 @@ chapter_id: ch14-cdc-durable-checkpoints
 title: "Durable SQL and Object-Store CAS Checkpoint Stores for CDC"
 description: "Add dialect-neutral SQL and ETag-CAS object-store durable checkpoint stores in vertebra.db.driver.change_stream, wire sync and async checkpoint commits into OracleChangeStream and generic polling ChangeFeeds, verify Parquet crash recovery, and sync OKF CDC docs."
 status: stable
-state: planned
+state: completed
 planning_quality: standard
 planning_degraded_reason: null
 planning_status: complete
@@ -15,13 +15,16 @@ depends_on_chapters:
 replan_trigger: null
 plan_revision: 2
 plan_commit: "9e85026a8"
-current_task: "ch14:t01"
-last_verified_checkpoint: null
-last_reviewed_commit: null
+current_task: null
+last_verified_checkpoint: "b6340af54"
+last_reviewed_commit: b6340af54
 generated:
   by: "flow/0.30.1"
   at: "2027-01-01T22:30:00Z"
 verified:
+  - by: "agent:code-reviewer"
+    at: "2027-01-02T04:05:00Z"
+    commit: "b6340af54"
   - by: "agent:spec-reviewer"
     at: "2027-01-01T23:21:01Z"
     commit: "9e85026a8"
@@ -138,7 +141,7 @@ This chapter adds engine-neutral durable SQL and object-store optimistic CAS che
 
 ## 3. Documentation & OKF Knowledge Plan
 
-Status: [0/1 files documented]
+Status: [1/1 files documented]
 
 | Target File | Kind | Task | Summary of Update |
 | --- | --- | --- | --- |
@@ -154,9 +157,9 @@ Status: [0/1 files documented]
 
 ## 5. Implementation Plan
 
-- [ ] `ch14:t01` — Add dialect-neutral `SyncSQLCheckpointStore` and `AsyncSQLCheckpointStore` with canonical JSON payloads and atomic CAS (`tasks/t01-dialect-neutral-sql-checkpoint-stores.md`)
-- [ ] `ch14:t02` — Add ETag-CAS `SyncObjectStoreCheckpointStore` and `AsyncObjectStoreCheckpointStore` over `SyncObjectStore` / `AsyncObjectStore` (`tasks/t02-etag-cas-object-store-checkpoint-stores.md`)
-- [ ] `ch14:t03` — Wire durable stores into `OracleChangeStream` and polling `ChangeFeed`s, add Parquet crash-recovery tests, and update OKF CDC docs (`tasks/t03-change-stream-wiring-crash-tests-and-docs.md`)
+- [x] [b6340af] `ch14:t01` — Add dialect-neutral `SyncSQLCheckpointStore` and `AsyncSQLCheckpointStore` with canonical JSON payloads and atomic CAS (`tasks/t01-dialect-neutral-sql-checkpoint-stores.md`)
+- [x] [b6340af] `ch14:t02` — Add ETag-CAS `SyncObjectStoreCheckpointStore` and `AsyncObjectStoreCheckpointStore` over `SyncObjectStore` / `AsyncObjectStore` (`tasks/t02-etag-cas-object-store-checkpoint-stores.md`)
+- [x] [b6340af] `ch14:t03` — Wire durable stores into `OracleChangeStream` and polling `ChangeFeed`s, add Parquet crash-recovery tests, and update OKF CDC docs (`tasks/t03-change-stream-wiring-crash-tests-and-docs.md`)
 
 ### Fast Chapter Check (`< 60s`)
 
@@ -168,9 +171,8 @@ At PR closeout, run `flow okf validate --strict --json` and `uv run --no-sync py
 
 ## 6. Current State & Remaining Plan Snapshot
 
-- **State**: `planned` (`status: stable`, `plan_revision: 2`, `plan_commit: "9e85026a8"`).
-- **Progress**: `0/3` tasks completed (`ch14:t01`..`ch14:t03`).
-- **Next Active Task**: `ch14:t01` — add dialect-neutral `SyncSQLCheckpointStore` and `AsyncSQLCheckpointStore` in `python/vertebra/db/driver/change_stream.py`.
+- **State**: `completed` (`status: stable`, `plan_revision: 2`, `plan_commit: "9e85026a8"`, `last_verified_checkpoint: "b6340af54"`, `last_reviewed_commit: "b6340af54"`).
+- **Progress**: `3/3` tasks completed (`b6340af54`); independently audited (2/2 `APPROVE`), 134/134 `tests/unit/db/test_cdc.py` tests passing alongside Ruff, mypy, pyright, `check_extras.py`, `flow okf validate`, and `make review-check`.
 
 [^py-cdc-stream]: `python/vertebra/db/driver/change_stream.py::BasePollingChangeStreamSource` — Polling change-stream bases, CAS validation, and in-memory checkpoint stores.
 [^py-cdc-feed]: `python/vertebra/db/cdc.py::ChangeFeed` — Engine-neutral `ChangeFeed` spill hydration and `flush_to_parquet`.

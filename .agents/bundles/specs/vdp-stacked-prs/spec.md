@@ -34,13 +34,16 @@ depends_on_chapters: []
 replan_trigger: null
 plan_revision: 2
 plan_commit: "9e85026a8"
-last_verified_checkpoint: "182b1beef"
-last_reviewed_chapter: ch10-bigquery-streaming-jobs-cancel
-last_reviewed_commit: "182b1beef"
+last_verified_checkpoint: "b6340af54"
+last_reviewed_chapter: ch14-cdc-durable-checkpoints
+last_reviewed_commit: "b6340af54"
 generated:
   by: "flow/0.30.1"
   at: "2027-01-01T22:28:00Z"
 verified:
+  - by: "agent:code-reviewer"
+    at: "2027-01-02T04:05:00Z"
+    commit: "b6340af54"
   - by: "agent:code-reviewer"
     at: "2027-01-02T04:00:00Z"
     commit: "182b1beef"
@@ -324,7 +327,7 @@ Wave 4:  ├── ch08 (#737 vertebra-wire Arrow Flight + Flight SQL)        [a
 
 ## 3. Documentation & OKF Knowledge Plan
 
-Status: `[18/39 files documented]` (each owning chapter updates its corresponding user docs, skills, and OKF chapters in present tense before chapter review):
+Status: `[19/39 files documented]` (each owning chapter updates its corresponding user docs, skills, and OKF chapters in present tense before chapter review):
 
 | Target File | Kind | Owning Chapter | Summary of Update |
 | --- | --- | --- | --- |
@@ -404,7 +407,7 @@ Status: `[18/39 files documented]` (each owning chapter updates its correspondin
 - [x] [dd33aae] `ch11-mssql-typed-arrow-export` — Export MSSQL `Decimal128`, `Time64(Nanosecond)`, and `FixedSizeBinary(16)` Arrow columns (`chapters/ch11-mssql-typed-arrow-export/spec.md`)
 - [ ] `ch12-snowflake-driver-and-wheel` — Add pure-Rust `vertebra-snowflake` driver crate, Python wheel, and adapters (`chapters/ch12-snowflake-driver-and-wheel/spec.md`)
 - [ ] `ch13-lake-iceberg-and-ducklake` — Add pure-Rust `vertebra-lake` Apache Iceberg and DuckLake engine and wheel (`chapters/ch13-lake-iceberg-and-ducklake/spec.md`)
-- [ ] `ch14-cdc-durable-checkpoints` — Add durable `SQLCheckpointStore` and CAS `ObjectStoreCheckpointStore` for CDC (`chapters/ch14-cdc-durable-checkpoints/spec.md`)
+- [x] [b6340af] `ch14-cdc-durable-checkpoints` — Add durable `SQLCheckpointStore` and CAS `ObjectStoreCheckpointStore` for CDC (`chapters/ch14-cdc-durable-checkpoints/spec.md`)
 - [ ] `ch15-ords-clean-break-and-api` — Replace `extensions.apex` with `extensions.ords`, fix session scoping, and complete ORDS server/client (`chapters/ch15-ords-clean-break-and-api/spec.md`)
 - [ ] `ch16-datafusion-federation` — Add DataFusion native object-store `ListingTable`, `vertebra-lake`, and relational pushdown providers (`chapters/ch16-datafusion-federation/spec.md`)
 
@@ -420,9 +423,9 @@ Reserve slow release gates (full workspace tests, wheel isolation verification, 
 
 ## 6. Current State & Remaining Plan Snapshot
 
-- **State**: `active` (`status: stable`, `plan_revision: 2`, `plan_commit: "9e85026a8"`, `last_verified_checkpoint: "182b1beef"`, `last_reviewed_chapter: ch10-bigquery-streaming-jobs-cancel`, `last_reviewed_commit: "182b1beef"`).
-- **Progress**: `8/16` chapters completed (`ch01` `#718` at `b28f0f11b`, `ch02` `#733`/`#736` at `4ad1d2188`, `ch05` `#726` at `f5b9ec4d9`, `ch11` `#735` at `dd33aaeda`, `ch04` `#725` at `48de80298`, `ch09` `#719`/`#732` at `9ffab3f05`, `ch06` `#724` at `d979a1354`, `ch10` `#721` at `182b1beef`).
-- **Active Chapter**: `ch14-cdc-durable-checkpoints` (next stacked chapter in integration queue).
+- **State**: `active` (`status: stable`, `plan_revision: 2`, `plan_commit: "9e85026a8"`, `last_verified_checkpoint: "b6340af54"`, `last_reviewed_chapter: ch14-cdc-durable-checkpoints`, `last_reviewed_commit: "b6340af54"`).
+- **Progress**: `9/16` chapters completed (`ch01` `#718` at `b28f0f11b`, `ch02` `#733`/`#736` at `4ad1d2188`, `ch05` `#726` at `f5b9ec4d9`, `ch11` `#735` at `dd33aaeda`, `ch04` `#725` at `48de80298`, `ch09` `#719`/`#732` at `9ffab3f05`, `ch06` `#724` at `d979a1354`, `ch10` `#721` at `182b1beef`, `ch14` `#734` at `b6340af54`).
+- **Active Chapter**: `ch15-ords-clean-break-and-api` (next stacked chapter in integration queue).
 
 [^root-pyproject]: `pyproject.toml` — Root `vertebra-core` manifest, extras, and tool configuration.
 [^server-pyproject]: `crates/vertebra-http/pyproject.toml` — `vertebra-server` package manifest and wheel include/exclude boundaries.

@@ -5,7 +5,7 @@ chapter_id: ch14-cdc-durable-checkpoints
 title: "Add dialect-neutral SyncSQLCheckpointStore and AsyncSQLCheckpointStore"
 description: "Implement CheckpointConflictError, DurableCheckpoint, SyncSQLCheckpointStore, and AsyncSQLCheckpointStore in vertebra.db.driver.change_stream supporting Oracle, PostgreSQL, SQLite, and DuckDB atomic CAS persistence."
 status: stable
-state: pending
+state: completed
 priority: P2
 verification_strategy: behavior_tdd
 worksheet_format: full
@@ -30,7 +30,7 @@ plan_revision: 2
 plan_commit: "9e85026a8"
 claimed_by: null
 claimed_at: null
-commit: null
+commit: "b6340af54"
 sources:
   - id: py-cdc-stream
     resource: repo:python/vertebra/db/driver/change_stream.py::SyncMemoryCASCheckpointStore
