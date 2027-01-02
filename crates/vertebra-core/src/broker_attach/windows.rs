@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 
 use super::{
     ACK_STATUS_OK, ACK_STATUS_REJECTED, AttachError, AttachServerHandle, BrokerAttachClient,
-    BrokerAttachServer, HANDSHAKE_MAGIC, HANDSHAKE_VERSION, MAX_SECRET_BYTES, RedactedSecret,
-    validate_timeout,
+    BrokerAttachServer, HANDSHAKE_MAGIC, HANDSHAKE_VERSION, MAX_SECRET_BYTES, PeerAuthPolicy,
+    RedactedSecret, validate_timeout,
 };
 
 struct LocalSecurityDescriptor(windows_sys::Win32::Security::PSECURITY_DESCRIPTOR);
@@ -744,6 +744,30 @@ fn handle_win_client_connection(
 }
 
 impl BrokerAttachServer {
+    /// Bind a current-user-SID Named Pipe broker attach server enforcing `policy`.
+    ///
+    /// Windows Named Pipe attachment enforces a current-user-SID SDDL DACL (`TokenUser`) and
+    /// supports only [`PeerAuthPolicy::SameUid`]; Unix-only [`PeerAuthPolicy::AllowGid`] and
+    /// [`PeerAuthPolicy::AllowUids`] return [`AttachError::UnsupportedPlatform`].
+    #[allow(
+        clippy::not_unsafe_ptr_arg_deref,
+        reason = "RawHandle is *mut c_void on Windows; callers pass an open file-mapping handle"
+    )]
+    pub fn bind_with_policy(
+        socket_path: impl AsRef<Path>,
+        secret: &[u8],
+        shm_handle: RawHandle,
+        shm_size: usize,
+        policy: PeerAuthPolicy,
+    ) -> Result<Self, AttachError> {
+        match policy {
+            PeerAuthPolicy::SameUid => Self::bind(socket_path, secret, shm_handle, shm_size),
+            PeerAuthPolicy::AllowGid(_) | PeerAuthPolicy::AllowUids(_) => {
+                Err(AttachError::UnsupportedPlatform)
+            }
+        }
+    }
+
     #[allow(
         clippy::not_unsafe_ptr_arg_deref,
         reason = "RawHandle is *mut c_void on Windows; callers pass an open file-mapping handle"
@@ -937,6 +961,25 @@ impl BrokerAttachServer {
 }
 
 impl BrokerAttachClient {
+    /// Attach to a current-user-SID Named Pipe broker server enforcing `policy`.
+    ///
+    /// Windows Named Pipe attachment verifies current-user-SID ownership and supports only
+    /// [`PeerAuthPolicy::SameUid`]; Unix-only [`PeerAuthPolicy::AllowGid`] and
+    /// [`PeerAuthPolicy::AllowUids`] return [`AttachError::UnsupportedPlatform`].
+    pub fn attach_with_policy(
+        socket_path: impl AsRef<Path>,
+        secret: &[u8],
+        policy: PeerAuthPolicy,
+        timeout: Duration,
+    ) -> Result<(OwnedHandle, usize), AttachError> {
+        match policy {
+            PeerAuthPolicy::SameUid => Self::attach(socket_path, secret, timeout),
+            PeerAuthPolicy::AllowGid(_) | PeerAuthPolicy::AllowUids(_) => {
+                Err(AttachError::UnsupportedPlatform)
+            }
+        }
+    }
+
     pub fn attach(
         socket_path: impl AsRef<Path>,
         secret: &[u8],

@@ -5,7 +5,7 @@ chapter_id: ch04-ipc-cross-uid-slab-dbrpc
 title: "Implement cross-process DBRPC UDS SCM_RIGHTS endpoint and OKF sync"
 description: "Build cross-process DBRPC / Arrow-stream SPSC ring endpoint over UDS + SCM_RIGHTS, verify multi-process Arrow batch streaming, and update OKF docs."
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: integration_acceptance
 worksheet_format: full
@@ -33,9 +33,12 @@ tests:
 estimated_loc: 620
 plan_revision: 2
 plan_commit: "9e85026a8"
-claimed_by: null
-claimed_at: null
-commit: null
+claimed_by: "agent:executor"
+claimed_at: "2027-01-02T02:44:00Z"
+commit: "48de80298"
+last_verified_commit: "48de80298"
+last_verified_at: "2027-01-02T03:31:40Z"
+verification_evidence: "cargo test -p vertebra-core --test it dbrpc_endpoint (4/4), arrow_slab_ring cross-process PASS, okf + review-check PASS"
 sources:
   - id: core-dbrpc
     resource: repo:crates/vertebra-core/src/dbrpc/mod.rs::DbRpcHeader

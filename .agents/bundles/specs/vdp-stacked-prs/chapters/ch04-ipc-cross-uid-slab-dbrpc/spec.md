@@ -6,7 +6,7 @@ chapter_id: ch04-ipc-cross-uid-slab-dbrpc
 title: "Cross-UID Broker Attach, ArrowSlabRing, and Cross-Process DBRPC"
 description: "Add opt-in Unix PeerAuthPolicy for cross-UID broker attach and SHM, bounded ArrowSlabRing with /dev/shm headroom spill fallback, and a cross-process UDS SCM_RIGHTS DBRPC endpoint."
 status: stable
-state: planned
+state: completed
 planning_quality: standard
 planning_degraded_reason: null
 planning_status: complete
@@ -15,13 +15,16 @@ depends_on_chapters:
 replan_trigger: null
 plan_revision: 2
 plan_commit: "9e85026a8"
-current_task: "ch04:t01"
-last_verified_checkpoint: null
-last_reviewed_commit: null
+current_task: null
+last_verified_checkpoint: "48de80298"
+last_reviewed_commit: 48de80298
 generated:
   by: "flow/0.30.1"
   at: "2027-01-01T22:30:00Z"
 verified:
+  - by: "agent:code-reviewer"
+    at: "2027-01-02T03:32:00Z"
+    commit: "48de80298"
   - by: "agent:spec-reviewer"
     at: "2027-01-01T23:21:01Z"
     commit: "9e85026a8"
@@ -151,7 +154,7 @@ This chapter adds opt-in Unix `PeerAuthPolicy`, fixed-memory `ArrowSlabRing` wit
 
 ## 3. Documentation & OKF Knowledge Plan
 
-Status: [0/2 files documented]
+Status: [2/2 files documented]
 
 | Target File | Kind | Task | Summary of Update |
 | --- | --- | --- | --- |
@@ -168,9 +171,9 @@ Status: [0/2 files documented]
 
 ## 5. Implementation Plan
 
-- [ ] `ch04:t01` — Add opt-in Unix `PeerAuthPolicy` to `broker_attach` and `shm` with negative rejection tests (`tasks/t01-unix-peer-auth-policy.md`)
-- [ ] `ch04:t02` — Implement fixed-memory `ArrowSlabRing` with `memfd`/`shm_open` and `/dev/shm` headroom spill fallback (`tasks/t02-bounded-arrow-slab-ring-with-spill.md`)
-- [ ] `ch04:t03` — Implement cross-process UDS + `SCM_RIGHTS` DBRPC endpoint, multi-process Arrow tests, and OKF sync (`tasks/t03-cross-process-dbrpc-uds-endpoint.md`)
+- [x] [48de802] `ch04:t01` — Add opt-in Unix `PeerAuthPolicy` to `broker_attach` and `shm` with negative rejection tests (`tasks/t01-unix-peer-auth-policy.md`)
+- [x] [48de802] `ch04:t02` — Implement fixed-memory `ArrowSlabRing` with `memfd`/`shm_open` and `/dev/shm` headroom spill fallback (`tasks/t02-bounded-arrow-slab-ring-with-spill.md`)
+- [x] [48de802] `ch04:t03` — Implement cross-process UDS + `SCM_RIGHTS` DBRPC endpoint, multi-process Arrow tests, and OKF sync (`tasks/t03-cross-process-dbrpc-uds-endpoint.md`)
 
 ### Fast Chapter Check (< 60s)
 
@@ -185,9 +188,9 @@ cargo fmt --all -- --check \
 
 ## 6. Current State & Remaining Plan Snapshot
 
-- **State**: `planned` (`plan_revision: 2`, anchored on `9e85026a8`).
-- **Completed**: None.
-- **Next Action**: Implement `ch04:t01` (after `ch01:t02`), then `ch04:t02` (after `ch04:t01` and `ch02:t02`), then `ch04:t03` (after `ch04:t01`, `ch04:t02`, and `ch02:t04`).
+- **State**: `completed` (`status: stable`, `plan_revision: 2`, `plan_commit: "9e85026a8"`, `last_verified_checkpoint: "48de80298"`, `last_reviewed_commit: "48de80298"`).
+- **Progress**: `3/3` tasks completed, verified (`6/6` `broker_attach`, `52/52` `shm`, `31/31` `it::shm`, `4/4` `dbrpc_endpoint`, `5/5` `arrow_slab_ring` including 256 MiB bounded/spill and cross-process `SCM_RIGHTS`), and approved across 2 independent XHigh reviews (`ch04:t01`..`ch04:t03`).
+- **Next Task**: None (chapter closed).
 
 [^core-broker-attach]: `crates/vertebra-core/src/broker_attach.rs::BrokerAttachServer` — Cross-platform broker attachment server, client, and secret verification.
 [^core-attach-unix]: `crates/vertebra-core/src/broker_attach/unix.rs::verify_peer_uid` — Unix UDS permission checks, `SO_PEERCRED`/`getpeereid`, and `SCM_RIGHTS`.

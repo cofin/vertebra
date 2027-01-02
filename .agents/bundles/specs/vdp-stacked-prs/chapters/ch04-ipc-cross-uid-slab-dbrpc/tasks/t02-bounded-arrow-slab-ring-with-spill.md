@@ -5,7 +5,7 @@ chapter_id: ch04-ipc-cross-uid-slab-dbrpc
 title: "Implement bounded ArrowSlabRing with /dev/shm headroom spill fallback"
 description: "Add ShmRegion::create_anonymous_or_spill and fixed-memory ArrowSlabRing over SCM_RIGHTS memfd/unlinked shm_open with automatic file-backed spill."
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: behavior_tdd
 worksheet_format: full
@@ -34,9 +34,12 @@ tests:
 estimated_loc: 660
 plan_revision: 2
 plan_commit: "9e85026a8"
-claimed_by: null
-claimed_at: null
-commit: null
+claimed_by: "agent:executor"
+claimed_at: "2027-01-02T02:44:00Z"
+commit: "48de80298"
+last_verified_commit: "48de80298"
+last_verified_at: "2027-01-02T03:31:40Z"
+verification_evidence: "cargo test -p vertebra-db --no-default-features --features arrow-shm,arrow-ffi --test it arrow_slab_ring (5/5, 256 MiB bounded + spill)"
 sources:
   - id: core-buffer
     resource: repo:crates/vertebra-core/src/buffer.rs::CacheLine

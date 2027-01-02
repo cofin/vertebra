@@ -1225,6 +1225,1451 @@ pub fn parse_ipc_stream_frames(raw: &[u8]) -> Result<ParsedIpcStream, String> {
     })
 }
 
+/// 8-byte magic header identifying an [`ArrowSlabRing`] shared-memory header.
+#[cfg(all(feature = "arrow-shm", feature = "arrow-ffi"))]
+pub const ARROW_SLAB_MAGIC: [u8; 8] = *b"VTBSLAB1";
+
+/// Active binary layout version for [`ArrowSlabRing`].
+#[cfg(all(feature = "arrow-shm", feature = "arrow-ffi"))]
+pub const ARROW_SLAB_VERSION: u32 = 1;
+
+#[cfg(all(feature = "arrow-shm", feature = "arrow-ffi"))]
+mod slab_ring {
+    use std::collections::VecDeque;
+    use std::io;
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::task::{Context, Poll, Waker};
+    use std::time::Duration;
+
+    use arrow_array::{RecordBatch, RecordBatchReader};
+    use arrow_buffer::Buffer;
+    use arrow_ipc::reader::{StreamDecoder, StreamReader};
+    use arrow_ipc::writer::StreamWriter;
+    use arrow_schema::{ArrowError, Schema, SchemaRef};
+    use vertebra_core::buffer::{CACHELINE_BYTES, CacheLine, align_up};
+    use vertebra_core::shm::{ShmBackingKind, ShmHandle, ShmRegion};
+    use vertebra_core::sync::WaitWord;
+
+    use super::{ARROW_SLAB_MAGIC, ARROW_SLAB_VERSION, ArrowShmError, truncate_utf8};
+    use crate::arrow_stream::ArrowStreamSource;
+    use crate::cancel::{BoxFuture, CancelHandle, TransportError};
+
+    const MIN_SLOT_CAPACITY: usize = 4096;
+    const SLOT_STRIDE_ALIGN: usize = 64;
+    const INLINE_ERROR_BYTES: usize = 256;
+    const MAX_REASSEMBLED_SLAB_FRAME_BYTES: usize = 256 * 1024 * 1024;
+
+    const SLAB_STATE_OPEN: u32 = 0;
+    const SLAB_STATE_EOS: u32 = 1;
+    const SLAB_STATE_ERROR: u32 = 2;
+    const SLAB_STATE_CANCELLED: u32 = 3;
+
+    const SLAB_KIND_SCHEMA: u32 = 0;
+    const SLAB_KIND_RECORD_BATCH: u32 = 1;
+    const SLAB_KIND_DICTIONARY_BATCH: u32 = 2;
+    const SLAB_KIND_FRAME_PART: u32 = 3;
+    const SLAB_KIND_FRAME_END: u32 = 4;
+    const SLAB_KIND_ERROR: u32 = 5;
+
+    #[repr(C)]
+    struct ArrowSlabRingHeader {
+        magic: [u8; 8],
+        version: u32,
+        slot_count: u32,
+        slot_capacity: u64,
+        slot_stride: u64,
+        slots_offset: u64,
+        total_rows: AtomicU64,
+        total_batches: AtomicU64,
+        total_bytes: AtomicU64,
+        error_len: AtomicU32,
+        _pad0: u32,
+        error_msg: [AtomicU8; INLINE_ERROR_BYTES],
+        _pad1: [u8; 56],
+        write_seq: CacheLine<AtomicU64>,
+        read_seq: CacheLine<AtomicU64>,
+        state: CacheLine<AtomicU32>,
+        wait_read: CacheLine<WaitWord>,
+        wait_write: CacheLine<WaitWord>,
+        send_waiters: CacheLine<AtomicU32>,
+        recv_waiters: CacheLine<AtomicU32>,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug)]
+    struct ArrowSlabSlotHeader {
+        payload_len: u32,
+        kind: u32,
+        row_count: u64,
+    }
+
+    const _: () = {
+        assert!(
+            core::mem::align_of::<ArrowSlabRingHeader>()
+                == core::mem::align_of::<CacheLine<AtomicU64>>()
+        );
+        assert!(core::mem::size_of::<ArrowSlabRingHeader>().is_multiple_of(CACHELINE_BYTES));
+        assert!(std::mem::offset_of!(ArrowSlabRingHeader, slot_stride) == 24);
+        assert!(std::mem::offset_of!(ArrowSlabRingHeader, slots_offset) == 32);
+        assert!(std::mem::offset_of!(ArrowSlabRingHeader, write_seq) == 384);
+        assert!(std::mem::offset_of!(ArrowSlabRingHeader, read_seq) == 384 + CACHELINE_BYTES);
+        assert!(std::mem::offset_of!(ArrowSlabRingHeader, state) == 384 + 2 * CACHELINE_BYTES);
+        assert!(std::mem::offset_of!(ArrowSlabRingHeader, wait_read) == 384 + 3 * CACHELINE_BYTES);
+        assert!(std::mem::offset_of!(ArrowSlabRingHeader, wait_write) == 384 + 4 * CACHELINE_BYTES);
+        assert!(
+            std::mem::offset_of!(ArrowSlabRingHeader, send_waiters) == 384 + 5 * CACHELINE_BYTES
+        );
+        assert!(
+            std::mem::offset_of!(ArrowSlabRingHeader, recv_waiters) == 384 + 6 * CACHELINE_BYTES
+        );
+        assert!(
+            core::mem::size_of::<ArrowSlabRingHeader>()
+                == if CACHELINE_BYTES == 128 { 1280 } else { 832 }
+        );
+        assert!(core::mem::size_of::<ArrowSlabSlotHeader>() == 16);
+        assert!(core::mem::align_of::<ArrowSlabSlotHeader>() == 8);
+    };
+
+    /// Fixed-memory configuration for [`ArrowSlabRing`].
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct ArrowSlabRingConfig {
+        /// Number of slots in the ring (must be a power of two `>= 2`).
+        pub slot_count: u32,
+        /// Maximum payload byte capacity per slot (`>= 4096` and 8-byte aligned).
+        pub slot_capacity: usize,
+        /// Extra `/dev/shm` headroom margin required before spilling to an unlinked file-backed mmap.
+        pub headroom_margin: usize,
+    }
+
+    impl Default for ArrowSlabRingConfig {
+        fn default() -> Self {
+            Self {
+                slot_count: 8,
+                slot_capacity: 1024 * 1024,
+                headroom_margin: 8 * 1024 * 1024,
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    struct SlabLayout {
+        slot_count: usize,
+        mask: usize,
+        slot_capacity: usize,
+        slot_stride: usize,
+        slots_offset: usize,
+        total_size: usize,
+    }
+
+    fn compute_slab_layout(config: ArrowSlabRingConfig) -> Result<SlabLayout, ArrowShmError> {
+        if config.slot_count < 2 || !config.slot_count.is_power_of_two() {
+            return Err(format!(
+                "ArrowSlabRingConfig::slot_count must be a power of two >= 2, got {}",
+                config.slot_count
+            ));
+        }
+        if config.slot_capacity < MIN_SLOT_CAPACITY
+            || !config.slot_capacity.is_multiple_of(8)
+            || config.slot_capacity > u32::MAX as usize
+        {
+            return Err(format!(
+                "ArrowSlabRingConfig::slot_capacity must be >= {MIN_SLOT_CAPACITY}, 8-byte aligned, and <= u32::MAX, got {}",
+                config.slot_capacity
+            ));
+        }
+        let slot_count = config.slot_count as usize;
+        let slots_offset = align_up(
+            core::mem::size_of::<ArrowSlabRingHeader>(),
+            CACHELINE_BYTES.max(SLOT_STRIDE_ALIGN),
+        );
+        let raw_slot = core::mem::size_of::<ArrowSlabSlotHeader>()
+            .checked_add(config.slot_capacity)
+            .ok_or_else(|| "ArrowSlabRing slot size overflow".to_string())?;
+        let slot_stride = raw_slot
+            .div_ceil(SLOT_STRIDE_ALIGN)
+            .checked_mul(SLOT_STRIDE_ALIGN)
+            .ok_or_else(|| "ArrowSlabRing slot stride overflow".to_string())?;
+        let slots_bytes = slot_stride
+            .checked_mul(slot_count)
+            .ok_or_else(|| "ArrowSlabRing total slots size overflow".to_string())?;
+        let total_size = slots_offset
+            .checked_add(slots_bytes)
+            .ok_or_else(|| "ArrowSlabRing total region size overflow".to_string())?;
+        Ok(SlabLayout {
+            slot_count,
+            mask: slot_count - 1,
+            slot_capacity: config.slot_capacity,
+            slot_stride,
+            slots_offset,
+            total_size,
+        })
+    }
+
+    #[inline]
+    fn slab_header(region: &ShmRegion) -> &ArrowSlabRingHeader {
+        // SAFETY: Both `ArrowSlabProducer` and `ArrowSlabConsumer::attach` validate alignment and
+        // `region.len() >= size_of::<ArrowSlabRingHeader>()` before constructing the handle.
+        unsafe { &*region.as_ptr().cast::<ArrowSlabRingHeader>() }
+    }
+
+    #[inline]
+    fn publish_cursor(cursor: &AtomicU64, next: u64) {
+        #[cfg(target_arch = "x86_64")]
+        {
+            cursor.store(next, Ordering::Release);
+            std::sync::atomic::fence(Ordering::SeqCst);
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            cursor.store(next, Ordering::SeqCst);
+        }
+    }
+
+    #[inline]
+    fn publish_terminal_state(hdr: &ArrowSlabRingHeader, terminal: u32) -> bool {
+        #[cfg(target_arch = "x86_64")]
+        let transitioned = {
+            let ok = hdr
+                .state
+                .0
+                .compare_exchange(
+                    SLAB_STATE_OPEN,
+                    terminal,
+                    Ordering::Release,
+                    Ordering::Acquire,
+                )
+                .is_ok();
+            std::sync::atomic::fence(Ordering::SeqCst);
+            ok
+        };
+        #[cfg(not(target_arch = "x86_64"))]
+        let transitioned = hdr
+            .state
+            .0
+            .compare_exchange(
+                SLAB_STATE_OPEN,
+                terminal,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            )
+            .is_ok();
+
+        // Always bump both wait words with SeqCst and wake all waiters on terminal transition.
+        hdr.wait_read.0.fetch_add_seqcst(1);
+        let _ = hdr.wait_read.0.wake_all();
+        hdr.wait_write.0.fetch_add_seqcst(1);
+        let _ = hdr.wait_write.0.wake_all();
+        transitioned
+    }
+
+    fn write_inline_error(region: &ShmRegion, message: &str) {
+        let hdr = slab_header(region);
+        let truncated = truncate_utf8(message, INLINE_ERROR_BYTES);
+        for (dst, &b) in hdr.error_msg.iter().zip(truncated.as_bytes()) {
+            dst.store(b, Ordering::Relaxed);
+        }
+        hdr.error_len
+            .store(truncated.len() as u32, Ordering::Release);
+    }
+
+    fn read_inline_error(region: &ShmRegion) -> String {
+        let hdr = slab_header(region);
+        let len = (hdr.error_len.load(Ordering::Acquire) as usize).min(INLINE_ERROR_BYTES);
+        if len == 0 {
+            return "ArrowSlabRing producer failed".to_string();
+        }
+        let buf: Vec<u8> = hdr.error_msg[..len]
+            .iter()
+            .map(|byte| byte.load(Ordering::Relaxed))
+            .collect();
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    fn cancel_slab_region(region: &ShmRegion) {
+        let hdr = slab_header(region);
+        let _ = publish_terminal_state(hdr, SLAB_STATE_CANCELLED);
+    }
+
+    struct WaiterCountGuard<'a>(&'a AtomicU32);
+
+    impl Drop for WaiterCountGuard<'_> {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    /// Factory for fixed-memory bounded shared-memory Arrow IPC slab rings.
+    pub struct ArrowSlabRing;
+
+    impl ArrowSlabRing {
+        /// Create a fixed-memory [`ArrowSlabRing`] paired into `(ArrowSlabProducer, ArrowSlabConsumer)`
+        /// using [`ShmRegion::create_anonymous_or_spill`].
+        pub fn create(
+            config: ArrowSlabRingConfig,
+        ) -> Result<(ArrowSlabProducer, ArrowSlabConsumer), ArrowShmError> {
+            let producer = Self::create_producer(config)?;
+            let consumer = ArrowSlabConsumer::attach(Arc::clone(&producer.region))?;
+            Ok((producer, consumer))
+        }
+
+        /// Create a paired `(ArrowSlabProducer, ArrowSlabConsumer)` using an explicit `has_headroom`
+        /// probe result so tests can deterministically verify both SHM and spill paths.
+        pub fn create_with_headroom(
+            config: ArrowSlabRingConfig,
+            has_headroom: bool,
+        ) -> Result<(ArrowSlabProducer, ArrowSlabConsumer), ArrowShmError> {
+            let producer = Self::create_producer_with_headroom(config, has_headroom)?;
+            let consumer = ArrowSlabConsumer::attach(Arc::clone(&producer.region))?;
+            Ok((producer, consumer))
+        }
+
+        /// Create only the [`ArrowSlabProducer`] side so its backing FD (`region_handle()`) can be
+        /// transferred to another OS process over `SCM_RIGHTS` and attached via
+        /// [`ArrowSlabConsumer::attach`].
+        pub fn create_producer(
+            config: ArrowSlabRingConfig,
+        ) -> Result<ArrowSlabProducer, ArrowShmError> {
+            let layout = compute_slab_layout(config)?;
+            let (region, backing_kind) =
+                ShmRegion::create_anonymous_or_spill(layout.total_size, config.headroom_margin)
+                    .map_err(|e| format!("failed to allocate ArrowSlabRing region: {e}"))?;
+            Self::init_producer(region, backing_kind, layout)
+        }
+
+        /// Create only the [`ArrowSlabProducer`] side using an explicit `has_headroom` probe value.
+        pub fn create_producer_with_headroom(
+            config: ArrowSlabRingConfig,
+            has_headroom: bool,
+        ) -> Result<ArrowSlabProducer, ArrowShmError> {
+            let layout = compute_slab_layout(config)?;
+            let (region, backing_kind) =
+                ShmRegion::create_anonymous_or_spill_with_headroom(layout.total_size, has_headroom)
+                    .map_err(|e| format!("failed to allocate ArrowSlabRing region: {e}"))?;
+            Self::init_producer(region, backing_kind, layout)
+        }
+
+        fn init_producer(
+            region: ShmRegion,
+            backing_kind: ShmBackingKind,
+            layout: SlabLayout,
+        ) -> Result<ArrowSlabProducer, ArrowShmError> {
+            let base_addr = region.as_ptr() as usize;
+            let req_align = core::mem::align_of::<ArrowSlabRingHeader>();
+            if !base_addr.is_multiple_of(req_align) || region.len() < layout.total_size {
+                return Err(
+                    "allocated ShmRegion is misaligned or shorter than ArrowSlabRing layout"
+                        .to_string(),
+                );
+            }
+            // SAFETY: `region` is freshly allocated, exclusively owned here, aligned to
+            // `ArrowSlabRingHeader`, and at least `layout.total_size >= size_of::<ArrowSlabRingHeader>()` bytes.
+            unsafe {
+                core::ptr::write_bytes(
+                    region.as_ptr(),
+                    0,
+                    core::mem::size_of::<ArrowSlabRingHeader>(),
+                );
+                let hdr = &mut *region.as_ptr().cast::<ArrowSlabRingHeader>();
+                hdr.magic = ARROW_SLAB_MAGIC;
+                hdr.version = ARROW_SLAB_VERSION;
+                hdr.slot_count = layout.slot_count as u32;
+                hdr.slot_capacity = layout.slot_capacity as u64;
+                hdr.slot_stride = layout.slot_stride as u64;
+                hdr.slots_offset = layout.slots_offset as u64;
+                hdr.total_rows.store(0, Ordering::Relaxed);
+                hdr.total_batches.store(0, Ordering::Relaxed);
+                hdr.total_bytes.store(0, Ordering::Relaxed);
+                hdr.error_len.store(0, Ordering::Relaxed);
+                hdr.write_seq.0.store(0, Ordering::Relaxed);
+                hdr.read_seq.0.store(0, Ordering::Relaxed);
+                hdr.wait_read.0.store(0);
+                hdr.wait_write.0.store(0);
+                hdr.send_waiters.0.store(0, Ordering::Relaxed);
+                hdr.recv_waiters.0.store(0, Ordering::Relaxed);
+                hdr.state.0.store(SLAB_STATE_OPEN, Ordering::Release);
+            }
+            Ok(ArrowSlabProducer {
+                region: Arc::new(region),
+                backing_kind,
+                layout,
+                ipc_writer: None,
+                schema_written: false,
+                finished: false,
+            })
+        }
+    }
+
+    /// Fixed-memory producer writing Arrow IPC schema and `RecordBatch` frames into an
+    /// [`ArrowSlabRing`] without ever resizing or copying the backing [`ShmRegion`].
+    pub struct ArrowSlabProducer {
+        region: Arc<ShmRegion>,
+        backing_kind: ShmBackingKind,
+        layout: SlabLayout,
+        ipc_writer: Option<StreamWriter<Vec<u8>>>,
+        schema_written: bool,
+        finished: bool,
+    }
+
+    impl ArrowSlabProducer {
+        /// Return the underlying OS handle (`RawFd` on Unix, `RawHandle` on Windows) for
+        /// `SCM_RIGHTS` or handle-duplication handoff.
+        #[must_use]
+        pub fn region_handle(&self) -> Option<ShmHandle> {
+            self.region.handle()
+        }
+
+        /// Return the fixed mapped size of the backing [`ShmRegion`] in bytes.
+        #[must_use]
+        pub fn region_size(&self) -> usize {
+            self.region.len()
+        }
+
+        /// Return the storage backing kind selected for this ring (`Memfd`, `PosixShm`, `SpillFile`,
+        /// or `WindowsSection`).
+        #[must_use]
+        pub fn backing_kind(&self) -> ShmBackingKind {
+            self.backing_kind
+        }
+
+        /// Borrow the underlying [`Arc<ShmRegion>`].
+        #[must_use]
+        pub fn region(&self) -> &Arc<ShmRegion> {
+            &self.region
+        }
+
+        /// Return `true` when the consumer has cancelled the stream.
+        #[must_use]
+        pub fn is_cancelled(&self) -> bool {
+            slab_header(&self.region).state.0.load(Ordering::Acquire) == SLAB_STATE_CANCELLED
+        }
+
+        /// Total rows published into the ring so far.
+        #[must_use]
+        pub fn total_rows(&self) -> u64 {
+            slab_header(&self.region).total_rows.load(Ordering::Acquire)
+        }
+
+        /// Total batches published into the ring so far.
+        #[must_use]
+        pub fn total_batches(&self) -> u64 {
+            slab_header(&self.region)
+                .total_batches
+                .load(Ordering::Acquire)
+        }
+
+        /// Total payload bytes published into the ring so far.
+        #[must_use]
+        pub fn total_bytes(&self) -> u64 {
+            slab_header(&self.region)
+                .total_bytes
+                .load(Ordering::Acquire)
+        }
+
+        /// Encode and publish the Arrow `Schema` message into the slab ring.
+        pub fn write_schema(&mut self, schema: &Schema) -> Result<(), ArrowShmError> {
+            if self.schema_written {
+                return Err("ArrowSlabProducer::write_schema already called".to_string());
+            }
+            if self.is_cancelled() {
+                return Err("ArrowSlabRing cancelled by consumer".to_string());
+            }
+            let mut ipc_writer = StreamWriter::try_new(Vec::new(), schema)
+                .map_err(|e| format!("failed to initialize Arrow IPC StreamWriter: {e}"))?;
+            let schema_bytes = std::mem::take(ipc_writer.get_mut());
+            self.publish_frame(SLAB_KIND_SCHEMA, 0, &schema_bytes)?;
+            let mut reuse = schema_bytes;
+            reuse.clear();
+            *ipc_writer.get_mut() = reuse;
+            self.ipc_writer = Some(ipc_writer);
+            self.schema_written = true;
+            Ok(())
+        }
+
+        /// Encode and stream one `RecordBatch` through the bounded slab ring.
+        ///
+        /// If the encoded IPC frame exceeds `slot_capacity`, it spans consecutive `FramePart`..
+        /// `FrameEnd` slots without reallocating or copying the backing [`ShmRegion`].
+        pub fn write_batch(&mut self, batch: &RecordBatch) -> Result<(), ArrowShmError> {
+            if self.is_cancelled() {
+                return Err("ArrowSlabRing cancelled by consumer".to_string());
+            }
+            if !self.schema_written {
+                self.write_schema(batch.schema().as_ref())?;
+            }
+            let ipc_writer = self
+                .ipc_writer
+                .as_mut()
+                .ok_or_else(|| "ArrowSlabProducer missing initialized StreamWriter".to_string())?;
+            ipc_writer.get_mut().clear();
+            ipc_writer
+                .write(batch)
+                .map_err(|e| format!("failed to encode RecordBatch into Arrow IPC: {e}"))?;
+            let encoded = std::mem::take(ipc_writer.get_mut());
+            let payload_len = encoded.len() as u64;
+            let row_count = batch.num_rows() as u64;
+            let res = self.publish_frame(SLAB_KIND_RECORD_BATCH, row_count, &encoded);
+            let mut reuse = encoded;
+            reuse.clear();
+            if let Some(writer) = self.ipc_writer.as_mut() {
+                *writer.get_mut() = reuse;
+            }
+            res?;
+            let hdr = slab_header(&self.region);
+            hdr.total_rows.fetch_add(row_count, Ordering::Relaxed);
+            hdr.total_batches.fetch_add(1, Ordering::Relaxed);
+            hdr.total_bytes.fetch_add(payload_len, Ordering::Relaxed);
+            Ok(())
+        }
+
+        fn publish_frame(
+            &mut self,
+            single_kind: u32,
+            row_count: u64,
+            payload: &[u8],
+        ) -> Result<(), ArrowShmError> {
+            if payload.len() <= self.layout.slot_capacity {
+                return self.write_single_slot(single_kind, row_count, payload);
+            }
+            let mut chunks = payload.chunks(self.layout.slot_capacity).peekable();
+            while let Some(chunk) = chunks.next() {
+                let is_last = chunks.peek().is_none();
+                let kind = if is_last {
+                    SLAB_KIND_FRAME_END
+                } else {
+                    SLAB_KIND_FRAME_PART
+                };
+                let rows = if is_last { row_count } else { 0 };
+                self.write_single_slot(kind, rows, chunk)?;
+            }
+            Ok(())
+        }
+
+        fn wait_for_free_slot(&self, write_seq: u64) -> Result<(), ArrowShmError> {
+            let hdr = slab_header(&self.region);
+            let cap = self.layout.slot_count as u64;
+            loop {
+                for _ in 0..32 {
+                    let state = hdr.state.0.load(Ordering::Acquire);
+                    if state == SLAB_STATE_CANCELLED {
+                        return Err("ArrowSlabRing cancelled by consumer".to_string());
+                    }
+                    if state != SLAB_STATE_OPEN {
+                        return Err("ArrowSlabRing is no longer open".to_string());
+                    }
+                    let read_seq = hdr.read_seq.0.load(Ordering::Acquire);
+                    if write_seq.wrapping_sub(read_seq) < cap {
+                        return Ok(());
+                    }
+                    std::hint::spin_loop();
+                }
+
+                // Exact RT-03 Dekker wait protocol: sample WaitWord (SeqCst), register waiter (SeqCst),
+                // re-check both state and cursor (SeqCst) before parking.
+                let expected = hdr.wait_read.0.load_seqcst();
+                hdr.send_waiters.0.fetch_add(1, Ordering::SeqCst);
+                let _guard = WaiterCountGuard(&hdr.send_waiters.0);
+
+                let state = hdr.state.0.load(Ordering::SeqCst);
+                if state == SLAB_STATE_CANCELLED {
+                    return Err("ArrowSlabRing cancelled by consumer".to_string());
+                }
+                if state != SLAB_STATE_OPEN {
+                    return Err("ArrowSlabRing is no longer open".to_string());
+                }
+                let read_seq = hdr.read_seq.0.load(Ordering::SeqCst);
+                if write_seq.wrapping_sub(read_seq) < cap {
+                    return Ok(());
+                }
+
+                #[cfg(windows)]
+                let _ = hdr
+                    .wait_read
+                    .0
+                    .wait_timeout(expected, Duration::from_millis(5));
+                #[cfg(not(windows))]
+                let _ = hdr.wait_read.0.wait(expected);
+            }
+        }
+
+        fn write_single_slot(
+            &self,
+            kind: u32,
+            row_count: u64,
+            payload: &[u8],
+        ) -> Result<(), ArrowShmError> {
+            debug_assert!(payload.len() <= self.layout.slot_capacity);
+            let hdr = slab_header(&self.region);
+            let write_seq = hdr.write_seq.0.load(Ordering::Relaxed);
+            self.wait_for_free_slot(write_seq)?;
+
+            let slot_idx = (write_seq as usize) & self.layout.mask;
+            let slot_off = self.layout.slots_offset + slot_idx * self.layout.slot_stride;
+            let slot_hdr = ArrowSlabSlotHeader {
+                payload_len: payload.len() as u32,
+                kind,
+                row_count,
+            };
+            // SAFETY: `wait_for_free_slot` guaranteed `write_seq - read_seq < slot_count`, so slot
+            // `slot_idx` is exclusively owned by the producer until `publish_cursor`. `slot_off` is
+            // 64-byte aligned and `slot_off + size_of::<ArrowSlabSlotHeader>() + payload.len() <= region.len()`.
+            unsafe {
+                let slot_ptr = self.region.as_ptr().add(slot_off);
+                core::ptr::write(slot_ptr.cast::<ArrowSlabSlotHeader>(), slot_hdr);
+                if !payload.is_empty() {
+                    core::ptr::copy_nonoverlapping(
+                        payload.as_ptr(),
+                        slot_ptr.add(core::mem::size_of::<ArrowSlabSlotHeader>()),
+                        payload.len(),
+                    );
+                }
+            }
+
+            let next_seq = write_seq.wrapping_add(1);
+            publish_cursor(&hdr.write_seq.0, next_seq);
+            if hdr.recv_waiters.0.load(Ordering::SeqCst) > 0 {
+                hdr.wait_write.0.fetch_add_seqcst(1);
+                let _ = hdr.wait_write.0.wake_all();
+            }
+            Ok(())
+        }
+
+        fn try_write_error_slot_nonblocking(&self, message: &str) {
+            let bytes = message.as_bytes();
+            if bytes.len() > self.layout.slot_capacity {
+                return;
+            }
+            let hdr = slab_header(&self.region);
+            let write_seq = hdr.write_seq.0.load(Ordering::Relaxed);
+            let read_seq = hdr.read_seq.0.load(Ordering::Acquire);
+            if write_seq.wrapping_sub(read_seq) >= self.layout.slot_count as u64 {
+                return;
+            }
+            let slot_idx = (write_seq as usize) & self.layout.mask;
+            let slot_off = self.layout.slots_offset + slot_idx * self.layout.slot_stride;
+            let slot_hdr = ArrowSlabSlotHeader {
+                payload_len: bytes.len() as u32,
+                kind: SLAB_KIND_ERROR,
+                row_count: 0,
+            };
+            // SAFETY: Slot `slot_idx` is free (`write_seq - read_seq < slot_count`), aligned, and
+            // within `region.len()` because `bytes.len() <= self.layout.slot_capacity`.
+            unsafe {
+                let slot_ptr = self.region.as_ptr().add(slot_off);
+                core::ptr::write(slot_ptr.cast::<ArrowSlabSlotHeader>(), slot_hdr);
+                if !bytes.is_empty() {
+                    core::ptr::copy_nonoverlapping(
+                        bytes.as_ptr(),
+                        slot_ptr.add(core::mem::size_of::<ArrowSlabSlotHeader>()),
+                        bytes.len(),
+                    );
+                }
+            }
+            publish_cursor(&hdr.write_seq.0, write_seq.wrapping_add(1));
+        }
+
+        /// Publish clean end-of-stream (`EOS`) and wake any parked consumer.
+        pub fn finish(mut self) -> Result<(), ArrowShmError> {
+            self.finished = true;
+            if self.is_cancelled() {
+                return Err("ArrowSlabRing cancelled by consumer".to_string());
+            }
+            let hdr = slab_header(&self.region);
+            let _ = publish_terminal_state(hdr, SLAB_STATE_EOS);
+            Ok(())
+        }
+
+        /// Publish a terminal producer error and wake any parked consumer immediately without
+        /// blocking even if the ring is currently full.
+        pub fn fail(mut self, message: &str) {
+            self.finished = true;
+            write_inline_error(&self.region, message);
+            self.try_write_error_slot_nonblocking(message);
+            let hdr = slab_header(&self.region);
+            let _ = publish_terminal_state(hdr, SLAB_STATE_ERROR);
+        }
+    }
+
+    impl Drop for ArrowSlabProducer {
+        fn drop(&mut self) {
+            if !self.finished {
+                write_inline_error(&self.region, "ArrowSlabProducer dropped before finish");
+                let hdr = slab_header(&self.region);
+                let _ = publish_terminal_state(hdr, SLAB_STATE_ERROR);
+            }
+        }
+    }
+
+    struct ConsumerState {
+        schema: Option<SchemaRef>,
+        decoder: StreamDecoder,
+        reassembly: Vec<u8>,
+        pending_batches: VecDeque<RecordBatch>,
+        pending_error: Option<ArrowShmError>,
+        exhausted: bool,
+    }
+
+    struct AsyncWaiterState {
+        waker: Mutex<Option<Waker>>,
+        active: AtomicBool,
+        stop: AtomicBool,
+    }
+
+    struct ArrowSlabCancelHandle {
+        region: Arc<ShmRegion>,
+    }
+
+    impl CancelHandle for ArrowSlabCancelHandle {
+        fn cancel(&self) -> BoxFuture<'_, Result<(), TransportError>> {
+            cancel_slab_region(&self.region);
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    enum NonBlockingStep {
+        SchemaReady,
+        Batch(RecordBatch),
+        Eos,
+        Pending(u64),
+    }
+
+    /// Fixed-memory consumer decoding Arrow IPC batches from an attached [`ArrowSlabRing`].
+    ///
+    /// Implements both synchronous [`RecordBatchReader`] and asynchronous [`ArrowStreamSource`].
+    pub struct ArrowSlabConsumer {
+        region: Arc<ShmRegion>,
+        layout: SlabLayout,
+        state: Mutex<ConsumerState>,
+        async_waiter: Arc<AsyncWaiterState>,
+    }
+
+    const _: fn() = || {
+        fn assert_send<T: Send>() {}
+        assert_send::<ArrowSlabConsumer>();
+    };
+
+    impl ArrowSlabConsumer {
+        /// Validate header magic, version, power-of-two slot count, alignment, and checked bounds,
+        /// then attach to an existing [`ArrowSlabRing`] mapping.
+        pub fn attach(region: Arc<ShmRegion>) -> Result<Self, ArrowShmError> {
+            let hdr_size = core::mem::size_of::<ArrowSlabRingHeader>();
+            let hdr_align = core::mem::align_of::<ArrowSlabRingHeader>();
+            if region.len() < hdr_size {
+                return Err("ArrowSlabRing region shorter than header".to_string());
+            }
+            if !(region.as_ptr() as usize).is_multiple_of(hdr_align) {
+                return Err("ArrowSlabRing region pointer misaligned for header".to_string());
+            }
+            // SAFETY: Alignment and minimum byte length were validated immediately above.
+            let hdr = unsafe { &*region.as_ptr().cast::<ArrowSlabRingHeader>() };
+            if hdr.magic != ARROW_SLAB_MAGIC {
+                return Err("invalid ArrowSlabRing header magic (expected VTBSLAB1)".to_string());
+            }
+            if hdr.version != ARROW_SLAB_VERSION {
+                return Err(format!("unsupported ArrowSlabRing version {}", hdr.version));
+            }
+            if hdr.slot_count < 2 || !hdr.slot_count.is_power_of_two() {
+                return Err(format!(
+                    "invalid ArrowSlabRing slot_count {}",
+                    hdr.slot_count
+                ));
+            }
+            let slot_count = hdr.slot_count as usize;
+            let slot_capacity = usize::try_from(hdr.slot_capacity)
+                .map_err(|_| "ArrowSlabRing slot_capacity overflows usize".to_string())?;
+            if slot_capacity < MIN_SLOT_CAPACITY
+                || !slot_capacity.is_multiple_of(8)
+                || slot_capacity > u32::MAX as usize
+            {
+                return Err(format!(
+                    "invalid ArrowSlabRing slot_capacity {slot_capacity}"
+                ));
+            }
+            let slot_stride = usize::try_from(hdr.slot_stride)
+                .map_err(|_| "ArrowSlabRing slot_stride overflows usize".to_string())?;
+            let min_stride = core::mem::size_of::<ArrowSlabSlotHeader>()
+                .checked_add(slot_capacity)
+                .ok_or_else(|| "ArrowSlabRing slot_stride check overflow".to_string())?;
+            if slot_stride < min_stride
+                || !slot_stride.is_multiple_of(core::mem::align_of::<ArrowSlabSlotHeader>())
+            {
+                return Err(format!("invalid ArrowSlabRing slot_stride {slot_stride}"));
+            }
+            let slots_offset = usize::try_from(hdr.slots_offset)
+                .map_err(|_| "ArrowSlabRing slots_offset overflows usize".to_string())?;
+            if slots_offset < hdr_size
+                || !slots_offset.is_multiple_of(core::mem::align_of::<ArrowSlabSlotHeader>())
+            {
+                return Err(format!("invalid ArrowSlabRing slots_offset {slots_offset}"));
+            }
+            let slots_bytes = slot_stride
+                .checked_mul(slot_count)
+                .ok_or_else(|| "ArrowSlabRing slots_bytes overflow".to_string())?;
+            let total_size = slots_offset
+                .checked_add(slots_bytes)
+                .ok_or_else(|| "ArrowSlabRing total_size overflow".to_string())?;
+            if total_size > region.len() {
+                return Err(format!(
+                    "ArrowSlabRing layout ({total_size} bytes) exceeds region length ({} bytes)",
+                    region.len()
+                ));
+            }
+            Ok(Self {
+                region,
+                layout: SlabLayout {
+                    slot_count,
+                    mask: slot_count - 1,
+                    slot_capacity,
+                    slot_stride,
+                    slots_offset,
+                    total_size,
+                },
+                state: Mutex::new(ConsumerState {
+                    schema: None,
+                    decoder: StreamDecoder::new(),
+                    reassembly: Vec::new(),
+                    pending_batches: VecDeque::new(),
+                    pending_error: None,
+                    exhausted: false,
+                }),
+                async_waiter: Arc::new(AsyncWaiterState {
+                    waker: Mutex::new(None),
+                    active: AtomicBool::new(false),
+                    stop: AtomicBool::new(false),
+                }),
+            })
+        }
+
+        /// Return the fixed mapped size of the backing [`ShmRegion`] in bytes.
+        #[must_use]
+        pub fn region_size(&self) -> usize {
+            self.region.len()
+        }
+
+        /// Signal out-of-band cancellation and wake any parked producer immediately.
+        pub fn cancel(&self) {
+            cancel_slab_region(&self.region);
+        }
+
+        /// Return `true` when the ring has transitioned to the cancelled state.
+        #[must_use]
+        pub fn is_cancelled(&self) -> bool {
+            slab_header(&self.region).state.0.load(Ordering::Acquire) == SLAB_STATE_CANCELLED
+        }
+
+        /// Total rows recorded in the ring header.
+        #[must_use]
+        pub fn total_rows(&self) -> u64 {
+            slab_header(&self.region).total_rows.load(Ordering::Acquire)
+        }
+
+        /// Total batches recorded in the ring header.
+        #[must_use]
+        pub fn total_batches(&self) -> u64 {
+            slab_header(&self.region)
+                .total_batches
+                .load(Ordering::Acquire)
+        }
+
+        /// Total payload bytes recorded in the ring header.
+        #[must_use]
+        pub fn total_bytes(&self) -> u64 {
+            slab_header(&self.region)
+                .total_bytes
+                .load(Ordering::Acquire)
+        }
+
+        /// Wait for and return the stream's Arrow [`SchemaRef`], caching it for subsequent reads.
+        pub fn schema(&mut self) -> Result<SchemaRef, ArrowShmError> {
+            self.ensure_schema_blocking()
+        }
+
+        /// Asynchronously wait for and return the stream's Arrow [`SchemaRef`] without blocking
+        /// the calling async runtime worker thread, caching it for subsequent reads.
+        pub async fn schema_async(&mut self) -> Result<SchemaRef, ArrowShmError> {
+            std::future::poll_fn(|cx| {
+                let wait_seq = {
+                    let mut st = self
+                        .state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if let Some(ref schema) = st.schema {
+                        return Poll::Ready(Ok(Arc::clone(schema)));
+                    }
+                    match self.try_advance_locked(&mut st, true) {
+                        Ok(NonBlockingStep::SchemaReady) => {
+                            if let Some(ref schema) = st.schema {
+                                return Poll::Ready(Ok(Arc::clone(schema)));
+                            }
+                            return Poll::Ready(Err(
+                                "ArrowSlabRing schema missing after SchemaReady".to_string(),
+                            ));
+                        }
+                        Ok(NonBlockingStep::Batch(batch)) => {
+                            let schema = batch.schema();
+                            st.schema.get_or_insert_with(|| Arc::clone(&schema));
+                            st.pending_batches.push_front(batch);
+                            return Poll::Ready(Ok(schema));
+                        }
+                        Ok(NonBlockingStep::Eos) => {
+                            return Poll::Ready(Err(
+                                "ArrowSlabRing ended before schema was published".to_string(),
+                            ));
+                        }
+                        Ok(NonBlockingStep::Pending(seq)) => {
+                            if let Some(ref schema) = st.schema {
+                                return Poll::Ready(Ok(Arc::clone(schema)));
+                            }
+                            seq
+                        }
+                        Err(err) => {
+                            st.pending_error = Some(err.clone());
+                            return Poll::Ready(Err(err));
+                        }
+                    }
+                };
+
+                {
+                    let mut guard = self
+                        .async_waiter
+                        .waker
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    *guard = Some(cx.waker().clone());
+                }
+
+                let hdr = slab_header(&self.region);
+                if hdr.write_seq.0.load(Ordering::SeqCst) != wait_seq
+                    || hdr.state.0.load(Ordering::SeqCst) != SLAB_STATE_OPEN
+                {
+                    cx.waker().wake_by_ref();
+                    return Poll::Pending;
+                }
+
+                self.spawn_async_waiter(wait_seq);
+                Poll::Pending
+            })
+            .await
+        }
+
+        fn try_schema_nonblocking(&self) -> SchemaRef {
+            let mut st = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(ref schema) = st.schema {
+                return Arc::clone(schema);
+            }
+            match self.try_advance_locked(&mut st, true) {
+                Ok(NonBlockingStep::SchemaReady) => st
+                    .schema
+                    .as_ref()
+                    .map(Arc::clone)
+                    .unwrap_or_else(|| Arc::new(Schema::empty())),
+                Ok(NonBlockingStep::Batch(batch)) => {
+                    let schema = batch.schema();
+                    st.schema.get_or_insert_with(|| Arc::clone(&schema));
+                    st.pending_batches.push_front(batch);
+                    schema
+                }
+                Ok(NonBlockingStep::Eos | NonBlockingStep::Pending(_)) => st
+                    .schema
+                    .as_ref()
+                    .map(Arc::clone)
+                    .unwrap_or_else(|| Arc::new(Schema::empty())),
+                Err(err) => {
+                    st.pending_error = Some(err);
+                    Arc::new(Schema::empty())
+                }
+            }
+        }
+
+        fn ensure_schema_blocking(&self) -> Result<SchemaRef, ArrowShmError> {
+            loop {
+                let wait_seq = {
+                    let mut st = self
+                        .state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if let Some(ref schema) = st.schema {
+                        return Ok(Arc::clone(schema));
+                    }
+                    match self.try_advance_locked(&mut st, true) {
+                        Ok(NonBlockingStep::SchemaReady) => {
+                            if let Some(ref schema) = st.schema {
+                                return Ok(Arc::clone(schema));
+                            }
+                            return Err(
+                                "ArrowSlabRing schema missing after SchemaReady".to_string()
+                            );
+                        }
+                        Ok(NonBlockingStep::Batch(batch)) => {
+                            let schema = batch.schema();
+                            st.schema.get_or_insert_with(|| Arc::clone(&schema));
+                            st.pending_batches.push_front(batch);
+                            return Ok(schema);
+                        }
+                        Ok(NonBlockingStep::Eos) => {
+                            return Err(
+                                "ArrowSlabRing ended before schema was published".to_string()
+                            );
+                        }
+                        Ok(NonBlockingStep::Pending(seq)) => {
+                            if let Some(ref schema) = st.schema {
+                                return Ok(Arc::clone(schema));
+                            }
+                            seq
+                        }
+                        Err(err) => {
+                            st.pending_error = Some(err.clone());
+                            return Err(err);
+                        }
+                    }
+                };
+                self.wait_for_data(wait_seq);
+            }
+        }
+
+        /// Read and decode the next [`RecordBatch`], blocking via futex/ulock when empty, or
+        /// returning `Ok(None)` cleanly on end-of-stream.
+        pub fn next_batch(&mut self) -> Result<Option<RecordBatch>, ArrowShmError> {
+            self.next_batch_blocking()
+        }
+
+        fn next_batch_blocking(&self) -> Result<Option<RecordBatch>, ArrowShmError> {
+            loop {
+                let wait_seq = {
+                    let mut st = self
+                        .state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    match self.try_advance_locked(&mut st, false)? {
+                        NonBlockingStep::SchemaReady => continue,
+                        NonBlockingStep::Batch(batch) => return Ok(Some(batch)),
+                        NonBlockingStep::Eos => return Ok(None),
+                        NonBlockingStep::Pending(seq) => seq,
+                    }
+                };
+                self.wait_for_data(wait_seq);
+            }
+        }
+
+        fn wait_for_data(&self, read_seq: u64) {
+            let hdr = slab_header(&self.region);
+            for _ in 0..32 {
+                if hdr.write_seq.0.load(Ordering::Acquire) != read_seq
+                    || hdr.state.0.load(Ordering::Acquire) != SLAB_STATE_OPEN
+                {
+                    return;
+                }
+                std::hint::spin_loop();
+            }
+
+            // Exact RT-03 Dekker wait protocol: sample WaitWord (SeqCst), register waiter (SeqCst),
+            // re-check both cursor and state (SeqCst) before parking.
+            let expected = hdr.wait_write.0.load_seqcst();
+            hdr.recv_waiters.0.fetch_add(1, Ordering::SeqCst);
+            let _guard = WaiterCountGuard(&hdr.recv_waiters.0);
+
+            if hdr.write_seq.0.load(Ordering::SeqCst) != read_seq
+                || hdr.state.0.load(Ordering::SeqCst) != SLAB_STATE_OPEN
+            {
+                return;
+            }
+
+            #[cfg(windows)]
+            let _ = hdr
+                .wait_write
+                .0
+                .wait_timeout(expected, Duration::from_millis(5));
+            #[cfg(not(windows))]
+            let _ = hdr.wait_write.0.wait(expected);
+        }
+
+        fn decode_complete_frame(
+            st: &mut ConsumerState,
+            frame_bytes: Vec<u8>,
+            expect_schema: bool,
+        ) -> Result<(), ArrowShmError> {
+            if expect_schema || st.schema.is_none() {
+                let parsed_schema = StreamReader::try_new(io::Cursor::new(&frame_bytes), None)
+                    .map_err(|e| format!("failed to parse Arrow IPC schema from slab ring: {e}"))?
+                    .schema();
+                let mut buf = Buffer::from_vec(frame_bytes);
+                while !buf.is_empty() {
+                    let before = buf.len();
+                    match st.decoder.decode(&mut buf) {
+                        Ok(Some(batch)) => st.pending_batches.push_back(batch),
+                        Ok(None) => {
+                            if buf.len() == before {
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            return Err(format!(
+                                "failed to feed Arrow IPC schema into StreamDecoder: {e}"
+                            ));
+                        }
+                    }
+                }
+                st.schema = Some(parsed_schema);
+                return Ok(());
+            }
+
+            let mut buf = Buffer::from_vec(frame_bytes);
+            while !buf.is_empty() {
+                let before = buf.len();
+                match st.decoder.decode(&mut buf) {
+                    Ok(Some(batch)) => st.pending_batches.push_back(batch),
+                    Ok(None) => {
+                        if buf.len() == before {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        return Err(format!(
+                            "failed to decode Arrow IPC RecordBatch from slab ring: {e}"
+                        ));
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        fn try_advance_locked(
+            &self,
+            st: &mut ConsumerState,
+            stop_after_schema: bool,
+        ) -> Result<NonBlockingStep, ArrowShmError> {
+            loop {
+                if let Some(err) = st.pending_error.take() {
+                    return Err(err);
+                }
+                if let Some(batch) = st.pending_batches.pop_front() {
+                    return Ok(NonBlockingStep::Batch(batch));
+                }
+                if st.exhausted {
+                    return Ok(NonBlockingStep::Eos);
+                }
+
+                let hdr = slab_header(&self.region);
+                let ring_state = hdr.state.0.load(Ordering::Acquire);
+                if ring_state == SLAB_STATE_CANCELLED {
+                    st.exhausted = true;
+                    return Err("ArrowSlabRing cancelled".to_string());
+                }
+
+                let read_seq = hdr.read_seq.0.load(Ordering::Relaxed);
+                let write_seq = hdr.write_seq.0.load(Ordering::Acquire);
+                if read_seq == write_seq {
+                    match ring_state {
+                        SLAB_STATE_OPEN => return Ok(NonBlockingStep::Pending(read_seq)),
+                        SLAB_STATE_EOS => {
+                            st.exhausted = true;
+                            if !st.reassembly.is_empty() {
+                                st.reassembly.clear();
+                                return Err("ArrowSlabRing ended with incomplete multi-slot frame"
+                                    .to_string());
+                            }
+                            return Ok(NonBlockingStep::Eos);
+                        }
+                        SLAB_STATE_ERROR => {
+                            st.exhausted = true;
+                            return Err(read_inline_error(&self.region));
+                        }
+                        SLAB_STATE_CANCELLED => {
+                            st.exhausted = true;
+                            return Err("ArrowSlabRing cancelled".to_string());
+                        }
+                        other => {
+                            st.exhausted = true;
+                            return Err(format!("corrupted ArrowSlabRing state {other}"));
+                        }
+                    }
+                }
+
+                let slot_idx = (read_seq as usize) & self.layout.mask;
+                let slot_off = self.layout.slots_offset + slot_idx * self.layout.slot_stride;
+                // SAFETY: `write_seq` was loaded with `Acquire` (`read_seq != write_seq`), so the
+                // producer's writes to `slot_idx` happen-before this read. `slot_off` is aligned
+                // and `slot_off + size_of::<ArrowSlabSlotHeader>() <= layout.total_size <= region.len()`.
+                let slot_hdr = unsafe {
+                    core::ptr::read(
+                        self.region
+                            .as_ptr()
+                            .add(slot_off)
+                            .cast::<ArrowSlabSlotHeader>(),
+                    )
+                };
+                let payload_len = slot_hdr.payload_len as usize;
+                if payload_len > self.layout.slot_capacity {
+                    st.exhausted = true;
+                    return Err(format!(
+                        "corrupted ArrowSlabRing slot payload_len {payload_len} exceeds slot_capacity {}",
+                        self.layout.slot_capacity
+                    ));
+                }
+                if slot_hdr.kind > SLAB_KIND_ERROR {
+                    st.exhausted = true;
+                    return Err(format!(
+                        "corrupted ArrowSlabRing slot kind {}",
+                        slot_hdr.kind
+                    ));
+                }
+
+                // SAFETY: `payload_len <= self.layout.slot_capacity`, so the payload range stays
+                // strictly within `[slot_off + 16 .. slot_off + slot_stride] <= region.len()`.
+                let payload_bytes = unsafe {
+                    let payload_ptr = self
+                        .region
+                        .as_ptr()
+                        .add(slot_off + core::mem::size_of::<ArrowSlabSlotHeader>());
+                    core::slice::from_raw_parts(payload_ptr, payload_len)
+                };
+
+                let mut owned_frame: Option<(u32, Vec<u8>)> = None;
+                match slot_hdr.kind {
+                    SLAB_KIND_FRAME_PART => {
+                        let new_len = st.reassembly.len().checked_add(payload_len);
+                        if new_len.is_none_or(|len| len > MAX_REASSEMBLED_SLAB_FRAME_BYTES) {
+                            st.exhausted = true;
+                            st.reassembly.clear();
+                            return Err(format!(
+                                "corrupted ArrowSlabRing multi-slot frame exceeds ceiling ({MAX_REASSEMBLED_SLAB_FRAME_BYTES} bytes)"
+                            ));
+                        }
+                        st.reassembly.extend_from_slice(payload_bytes);
+                    }
+                    SLAB_KIND_FRAME_END => {
+                        if st.reassembly.is_empty() {
+                            st.exhausted = true;
+                            st.reassembly.clear();
+                            return Err(
+                                "corrupted ArrowSlabRing received FRAME_END without preceding FRAME_PART"
+                                    .to_string(),
+                            );
+                        }
+                        let new_len = st.reassembly.len().checked_add(payload_len);
+                        if new_len.is_none_or(|len| len > MAX_REASSEMBLED_SLAB_FRAME_BYTES) {
+                            st.exhausted = true;
+                            st.reassembly.clear();
+                            return Err(format!(
+                                "corrupted ArrowSlabRing multi-slot frame exceeds ceiling ({MAX_REASSEMBLED_SLAB_FRAME_BYTES} bytes)"
+                            ));
+                        }
+                        st.reassembly.extend_from_slice(payload_bytes);
+                        let frame = std::mem::take(&mut st.reassembly);
+                        owned_frame = Some((SLAB_KIND_FRAME_END, frame));
+                    }
+                    SLAB_KIND_ERROR => {
+                        st.reassembly.clear();
+                        owned_frame = Some((SLAB_KIND_ERROR, payload_bytes.to_vec()));
+                    }
+                    kind => {
+                        if !st.reassembly.is_empty() {
+                            st.exhausted = true;
+                            st.reassembly.clear();
+                            return Err(format!(
+                                "corrupted ArrowSlabRing received non-continuation slot kind {kind} mid-reassembly"
+                            ));
+                        }
+                        owned_frame = Some((kind, payload_bytes.to_vec()));
+                    }
+                }
+
+                // Release the slot immediately after copying out its payload so multi-slot frames
+                // larger than the entire ring stream without deadlock.
+                let next_read = read_seq.wrapping_add(1);
+                publish_cursor(&hdr.read_seq.0, next_read);
+                if hdr.send_waiters.0.load(Ordering::SeqCst) > 0 {
+                    hdr.wait_read.0.fetch_add_seqcst(1);
+                    let _ = hdr.wait_read.0.wake_all();
+                }
+
+                if let Some((kind, frame)) = owned_frame {
+                    match kind {
+                        SLAB_KIND_SCHEMA => {
+                            Self::decode_complete_frame(st, frame, true)?;
+                            if stop_after_schema && st.schema.is_some() {
+                                return Ok(NonBlockingStep::SchemaReady);
+                            }
+                        }
+                        SLAB_KIND_RECORD_BATCH | SLAB_KIND_DICTIONARY_BATCH => {
+                            Self::decode_complete_frame(st, frame, false)?;
+                        }
+                        SLAB_KIND_FRAME_END => {
+                            let expect_schema = st.schema.is_none();
+                            Self::decode_complete_frame(st, frame, expect_schema)?;
+                            if stop_after_schema && st.schema.is_some() {
+                                return Ok(NonBlockingStep::SchemaReady);
+                            }
+                        }
+                        SLAB_KIND_ERROR => {
+                            st.exhausted = true;
+                            let msg = String::from_utf8_lossy(&frame).into_owned();
+                            return Err(if msg.is_empty() {
+                                read_inline_error(&self.region)
+                            } else {
+                                msg
+                            });
+                        }
+                        _ => unreachable!("slot_hdr.kind validated <= SLAB_KIND_ERROR above"),
+                    }
+                }
+            }
+        }
+
+        fn spawn_async_waiter(&self, wait_seq: u64) {
+            if self
+                .async_waiter
+                .active
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                return;
+            }
+            let region = Arc::clone(&self.region);
+            let waiter = Arc::clone(&self.async_waiter);
+            crate::runtime::runtime_handle().spawn_blocking(move || {
+                let hdr = slab_header(&region);
+                loop {
+                    if waiter.stop.load(Ordering::Acquire)
+                        || hdr.write_seq.0.load(Ordering::Acquire) != wait_seq
+                        || hdr.state.0.load(Ordering::Acquire) != SLAB_STATE_OPEN
+                    {
+                        break;
+                    }
+                    let expected = hdr.wait_write.0.load_seqcst();
+                    hdr.recv_waiters.0.fetch_add(1, Ordering::SeqCst);
+                    let _guard = WaiterCountGuard(&hdr.recv_waiters.0);
+                    if waiter.stop.load(Ordering::Acquire)
+                        || hdr.write_seq.0.load(Ordering::SeqCst) != wait_seq
+                        || hdr.state.0.load(Ordering::SeqCst) != SLAB_STATE_OPEN
+                    {
+                        break;
+                    }
+                    let _ = hdr
+                        .wait_write
+                        .0
+                        .wait_timeout(expected, Duration::from_millis(25));
+                }
+                waiter.active.store(false, Ordering::Release);
+                if let Some(waker) = waiter
+                    .waker
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take()
+                {
+                    waker.wake();
+                }
+            });
+        }
+    }
+
+    impl Drop for ArrowSlabConsumer {
+        fn drop(&mut self) {
+            self.async_waiter.stop.store(true, Ordering::Release);
+            cancel_slab_region(&self.region);
+        }
+    }
+
+    impl Iterator for ArrowSlabConsumer {
+        type Item = Result<RecordBatch, ArrowError>;
+
+        fn next(&mut self) -> Option<Self::Item> {
+            match self.next_batch_blocking() {
+                Ok(Some(batch)) => Some(Ok(batch)),
+                Ok(None) => None,
+                Err(msg) => {
+                    if self.is_cancelled() {
+                        Some(Err(ArrowError::ExternalError(Box::new(
+                            TransportError::Cancelled,
+                        ))))
+                    } else {
+                        Some(Err(ArrowError::ExternalError(Box::new(io::Error::other(
+                            msg,
+                        )))))
+                    }
+                }
+            }
+        }
+    }
+
+    impl RecordBatchReader for ArrowSlabConsumer {
+        fn schema(&self) -> SchemaRef {
+            self.ensure_schema_blocking()
+                .unwrap_or_else(|_| Arc::new(Schema::empty()))
+        }
+    }
+
+    impl ArrowStreamSource for ArrowSlabConsumer {
+        fn schema(&self) -> SchemaRef {
+            self.try_schema_nonblocking()
+        }
+
+        fn poll_next_batch(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<Option<Result<RecordBatch, TransportError>>> {
+            let this = self.get_mut();
+            let wait_seq = {
+                let mut st = this
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                match this.try_advance_locked(&mut st, false) {
+                    Ok(NonBlockingStep::SchemaReady) => {
+                        cx.waker().wake_by_ref();
+                        return Poll::Pending;
+                    }
+                    Ok(NonBlockingStep::Batch(batch)) => return Poll::Ready(Some(Ok(batch))),
+                    Ok(NonBlockingStep::Eos) => return Poll::Ready(None),
+                    Ok(NonBlockingStep::Pending(seq)) => seq,
+                    Err(msg) => {
+                        let err = if this.is_cancelled() {
+                            TransportError::Cancelled
+                        } else {
+                            TransportError::Io(io::Error::other(msg))
+                        };
+                        return Poll::Ready(Some(Err(err)));
+                    }
+                }
+            };
+
+            {
+                let mut guard = this
+                    .async_waiter
+                    .waker
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                *guard = Some(cx.waker().clone());
+            }
+
+            // Re-check after registering waker so concurrent publication never loses a wakeup.
+            let hdr = slab_header(&this.region);
+            if hdr.write_seq.0.load(Ordering::SeqCst) != wait_seq
+                || hdr.state.0.load(Ordering::SeqCst) != SLAB_STATE_OPEN
+            {
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+
+            this.spawn_async_waiter(wait_seq);
+            Poll::Pending
+        }
+
+        fn cancel_handle(&self) -> Option<Arc<dyn CancelHandle>> {
+            Some(Arc::new(ArrowSlabCancelHandle {
+                region: Arc::clone(&self.region),
+            }))
+        }
+    }
+}
+
+#[cfg(all(feature = "arrow-shm", feature = "arrow-ffi"))]
+pub use slab_ring::{ArrowSlabConsumer, ArrowSlabProducer, ArrowSlabRing, ArrowSlabRingConfig};
+
 #[cfg(test)]
 mod tests {
     use super::*;

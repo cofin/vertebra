@@ -3,6 +3,7 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 mod broker;
+mod dbrpc_endpoint;
 #[cfg(feature = "gcp-auth")]
 mod gcp_auth;
 mod mpmc;

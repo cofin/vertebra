@@ -98,8 +98,9 @@ pub use arrow_shm::{
 };
 #[cfg(all(feature = "arrow-shm", feature = "arrow-ffi"))]
 pub use arrow_shm::{
-    IpcDataFrameKind, MAX_INLINE_ARROW_IPC_BYTES, ParsedIpcDataFrame, ParsedIpcStream,
-    ShmArrowBatchWriter, ThresholdArrowBatchWriter, parse_ipc_stream_frames,
+    ARROW_SLAB_MAGIC, ARROW_SLAB_VERSION, ArrowSlabConsumer, ArrowSlabProducer, ArrowSlabRing,
+    ArrowSlabRingConfig, IpcDataFrameKind, MAX_INLINE_ARROW_IPC_BYTES, ParsedIpcDataFrame,
+    ParsedIpcStream, ShmArrowBatchWriter, ThresholdArrowBatchWriter, parse_ipc_stream_frames,
     write_batches_to_shm_ipc, write_batches_to_shm_unregistered,
 };
 #[cfg(feature = "arrow-ffi")]

@@ -1,6 +1,9 @@
 #[cfg(unix)]
 mod unix_tests {
-    use super::super::unix::recv_ack_and_fd;
+    use super::super::unix::{
+        SecurityCheckRole, authorize_peer_creds, recv_ack_and_fd, validate_parent_dir_meta,
+        validate_socket_meta,
+    };
     use super::super::*;
     use std::io::{Read, Write};
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -8,6 +11,11 @@ mod unix_tests {
     use std::os::unix::net::UnixStream;
     use std::sync::atomic::Ordering;
     use std::time::{Duration, Instant};
+
+    fn test_uid_gid() -> (u32, u32) {
+        // SAFETY: `geteuid` and `getegid` have no preconditions and always succeed on Unix.
+        unsafe { (libc::geteuid(), libc::getegid()) }
+    }
 
     #[test]
     fn recv_ack_and_fd_rejects_multiple_fds_and_closes_all() {
@@ -82,7 +90,8 @@ mod unix_tests {
     #[test]
     fn recv_ack_and_fd_reassembles_split_ack_payload() {
         let (server, client) = UnixStream::pair().expect("unix stream pair");
-        let shm = crate::shm::ShmRegion::create(4096).expect("anon shm");
+        let (shm, _) =
+            crate::shm::ShmRegion::create_anonymous_or_spill(4096, 0).expect("anon/spill shm");
         let raw_fd = shm.handle().expect("shm handle");
 
         let mut head = [0u8; 4];
@@ -136,7 +145,8 @@ mod unix_tests {
         std::fs::create_dir_all(&dir).expect("create dir");
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).expect("chmod dir");
         let sock = PathBuf::from(&dir).join("broker.sock");
-        let shm = crate::shm::ShmRegion::create(4096).expect("anon shm");
+        let (shm, _) =
+            crate::shm::ShmRegion::create_anonymous_or_spill(4096, 0).expect("anon/spill shm");
         let server =
             BrokerAttachServer::bind(&sock, b"unit-secret", shm.handle().unwrap(), 4096).unwrap();
 
@@ -163,6 +173,408 @@ mod unix_tests {
         );
         drop(stalled_client);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn peer_auth_policy_predicate_and_credential_matrix() {
+        let dir = Path::new("/tmp/vtb-synthetic-dir");
+        let sock = Path::new("/tmp/vtb-synthetic-dir/broker.sock");
+
+        // authorize_peer_creds: SameUid, AllowGid (primary effective GID), AllowUids.
+        assert!(authorize_peer_creds(1000, 2000, 1000, &PeerAuthPolicy::SameUid).is_ok());
+        assert!(matches!(
+            authorize_peer_creds(1001, 2000, 1000, &PeerAuthPolicy::SameUid),
+            Err(AttachError::AuthFailed(_))
+        ));
+
+        assert!(authorize_peer_creds(1001, 2000, 1000, &PeerAuthPolicy::AllowGid(2000)).is_ok());
+        assert!(matches!(
+            authorize_peer_creds(1000, 2001, 1000, &PeerAuthPolicy::AllowGid(2000)),
+            Err(AttachError::AuthFailed(_))
+        ));
+
+        assert!(
+            authorize_peer_creds(1001, 2000, 1000, &PeerAuthPolicy::AllowUids(vec![1001])).is_ok()
+        );
+        assert!(matches!(
+            authorize_peer_creds(1002, 2000, 1000, &PeerAuthPolicy::AllowUids(vec![1001])),
+            Err(AttachError::AuthFailed(_))
+        ));
+        assert!(matches!(
+            authorize_peer_creds(1000, 2000, 1000, &PeerAuthPolicy::AllowUids(vec![])),
+            Err(AttachError::AuthFailed(_))
+        ));
+
+        // ServerBind vs ClientAttach parent-directory and socket predicates.
+        let gid_pol = PeerAuthPolicy::AllowGid(500);
+        // ServerBind requires owner == local_uid and gid == 500 and mode == 0o750.
+        assert!(
+            validate_parent_dir_meta(
+                dir,
+                1000,
+                500,
+                0o750,
+                1000,
+                &gid_pol,
+                SecurityCheckRole::ServerBind
+            )
+            .is_ok()
+        );
+        assert!(matches!(
+            validate_parent_dir_meta(
+                dir,
+                1001,
+                500,
+                0o750,
+                1000,
+                &gid_pol,
+                SecurityCheckRole::ServerBind
+            ),
+            Err(AttachError::InsecurePermissions(_))
+        ));
+        // ClientAttach allows cross-UID owner if gid matches 500 and mode is 0o750.
+        assert!(
+            validate_parent_dir_meta(
+                dir,
+                1001,
+                500,
+                0o750,
+                1000,
+                &gid_pol,
+                SecurityCheckRole::ClientAttach
+            )
+            .is_ok()
+        );
+        // World-readable or group-writable directory rejected under AllowGid.
+        for bad_mode in [0o755, 0o770, 0o754] {
+            assert!(matches!(
+                validate_parent_dir_meta(
+                    dir,
+                    1001,
+                    500,
+                    bad_mode,
+                    1000,
+                    &gid_pol,
+                    SecurityCheckRole::ClientAttach
+                ),
+                Err(AttachError::InsecurePermissions(_))
+            ));
+        }
+        // Socket world bits rejected under AllowGid; 0o660 accepted for matching GID.
+        assert!(
+            validate_socket_meta(
+                sock,
+                1001,
+                500,
+                0o660,
+                1000,
+                &gid_pol,
+                SecurityCheckRole::ClientAttach
+            )
+            .is_ok()
+        );
+        assert!(matches!(
+            validate_socket_meta(
+                sock,
+                1001,
+                500,
+                0o664,
+                1000,
+                &gid_pol,
+                SecurityCheckRole::ClientAttach
+            ),
+            Err(AttachError::InsecurePermissions(_))
+        ));
+
+        let uid_pol = PeerAuthPolicy::AllowUids(vec![1001]);
+        // ServerBind rejects non-euid parent dir; ClientAttach accepts allowlisted server UID.
+        assert!(matches!(
+            validate_parent_dir_meta(
+                dir,
+                1001,
+                500,
+                0o711,
+                1000,
+                &uid_pol,
+                SecurityCheckRole::ServerBind
+            ),
+            Err(AttachError::InsecurePermissions(_))
+        ));
+        assert!(
+            validate_parent_dir_meta(
+                dir,
+                1001,
+                500,
+                0o711,
+                1000,
+                &uid_pol,
+                SecurityCheckRole::ClientAttach
+            )
+            .is_ok()
+        );
+        // Group-writable or world-writable parent dir rejected under AllowUids.
+        for bad_mode in [0o775, 0o777, 0o720, 0o702] {
+            assert!(matches!(
+                validate_parent_dir_meta(
+                    dir,
+                    1000,
+                    500,
+                    bad_mode,
+                    1000,
+                    &uid_pol,
+                    SecurityCheckRole::ServerBind
+                ),
+                Err(AttachError::InsecurePermissions(_))
+            ));
+        }
+        // ClientAttach allows 0o666 socket owned by allowlisted UID, rejects un-allowlisted UID.
+        assert!(
+            validate_socket_meta(
+                sock,
+                1001,
+                500,
+                0o666,
+                1000,
+                &uid_pol,
+                SecurityCheckRole::ClientAttach
+            )
+            .is_ok()
+        );
+        assert!(matches!(
+            validate_socket_meta(
+                sock,
+                1002,
+                500,
+                0o666,
+                1000,
+                &uid_pol,
+                SecurityCheckRole::ClientAttach
+            ),
+            Err(AttachError::InsecurePermissions(_))
+        ));
+    }
+
+    #[test]
+    fn uds_peer_auth_policies_live_roundtrip_and_negative_rejections() {
+        let (uid, gid) = test_uid_gid();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (shm, _) =
+            crate::shm::ShmRegion::create_anonymous_or_spill(4096, 0).expect("anon/spill shm");
+        let shm_fd = shm.handle().expect("shm handle");
+
+        // 1. SameUid rejects 0o750 parent dir, succeeds on 0o700, rejects wrong secret.
+        let same_dir = tmp.path().join("same");
+        std::fs::create_dir(&same_dir).expect("mkdir same");
+        std::fs::set_permissions(&same_dir, std::fs::Permissions::from_mode(0o750))
+            .expect("chmod 0750");
+        let same_sock = same_dir.join("broker.sock");
+        assert!(matches!(
+            BrokerAttachServer::bind(&same_sock, b"sec-same", shm_fd, 4096),
+            Err(AttachError::InsecurePermissions(_))
+        ));
+        std::fs::set_permissions(&same_dir, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod 0700");
+        let same_srv =
+            BrokerAttachServer::bind(&same_sock, b"sec-same", shm_fd, 4096).expect("bind SameUid");
+        let same_handle = same_srv.start_background().expect("start SameUid");
+        assert!(matches!(
+            BrokerAttachClient::attach(&same_sock, b"wrong", Duration::from_secs(2)),
+            Err(AttachError::AuthFailed(_))
+        ));
+        let (_fd, sz) = BrokerAttachClient::attach(&same_sock, b"sec-same", Duration::from_secs(2))
+            .expect("attach SameUid");
+        assert_eq!(sz, 4096);
+        same_handle.stop();
+
+        // 2. AllowGid(current_gid): rejects 0o755, succeeds on 0o750/0o660, rejects wrong secret.
+        let gid_dir = tmp.path().join("gid");
+        std::fs::create_dir(&gid_dir).expect("mkdir gid");
+        // Ensure parent dir group matches current effective gid (macOS /var/folders may inherit staff/wheel).
+        let gid_cpath = std::ffi::CString::new(gid_dir.to_string_lossy().as_bytes()).unwrap();
+        // SAFETY: `gid_cpath` is a valid NUL-terminated path `CString`.
+        let _ = unsafe { libc::chown(gid_cpath.as_ptr(), libc::uid_t::MAX, gid) };
+        std::fs::set_permissions(&gid_dir, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod 0755");
+        let gid_sock = gid_dir.join("broker.sock");
+        assert!(matches!(
+            BrokerAttachServer::bind_with_policy(
+                &gid_sock,
+                b"sec-gid",
+                shm_fd,
+                4096,
+                PeerAuthPolicy::AllowGid(gid),
+            ),
+            Err(AttachError::InsecurePermissions(_))
+        ));
+        std::fs::set_permissions(&gid_dir, std::fs::Permissions::from_mode(0o750))
+            .expect("chmod 0750");
+        let gid_srv = BrokerAttachServer::bind_with_policy(
+            &gid_sock,
+            b"sec-gid",
+            shm_fd,
+            4096,
+            PeerAuthPolicy::AllowGid(gid),
+        )
+        .expect("bind AllowGid");
+        let sock_mode = std::fs::symlink_metadata(&gid_sock)
+            .expect("stat gid sock")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(sock_mode, 0o660);
+        let gid_handle = gid_srv.start_background().expect("start AllowGid");
+        assert!(matches!(
+            BrokerAttachClient::attach_with_policy(
+                &gid_sock,
+                b"wrong",
+                PeerAuthPolicy::AllowGid(gid),
+                Duration::from_secs(2),
+            ),
+            Err(AttachError::AuthFailed(_))
+        ));
+        let (_fd, sz) = BrokerAttachClient::attach_with_policy(
+            &gid_sock,
+            b"sec-gid",
+            PeerAuthPolicy::AllowGid(gid),
+            Duration::from_secs(2),
+        )
+        .expect("attach AllowGid");
+        assert_eq!(sz, 4096);
+        gid_handle.stop();
+
+        // 3. AllowUids: empty fails closed, 0o777 fails, allowlisted UID succeeds, disallowed UID rejected.
+        let uid_dir = tmp.path().join("uids");
+        std::fs::create_dir(&uid_dir).expect("mkdir uids");
+        let uid_sock = uid_dir.join("broker.sock");
+        assert!(matches!(
+            BrokerAttachServer::bind_with_policy(
+                &uid_sock,
+                b"sec-uid",
+                shm_fd,
+                4096,
+                PeerAuthPolicy::AllowUids(vec![]),
+            ),
+            Err(AttachError::AuthFailed(_))
+        ));
+        std::fs::set_permissions(&uid_dir, std::fs::Permissions::from_mode(0o777))
+            .expect("chmod 0777");
+        assert!(matches!(
+            BrokerAttachServer::bind_with_policy(
+                &uid_sock,
+                b"sec-uid",
+                shm_fd,
+                4096,
+                PeerAuthPolicy::AllowUids(vec![uid]),
+            ),
+            Err(AttachError::InsecurePermissions(_))
+        ));
+        std::fs::set_permissions(&uid_dir, std::fs::Permissions::from_mode(0o711))
+            .expect("chmod 0711");
+        let ok_srv = BrokerAttachServer::bind_with_policy(
+            &uid_sock,
+            b"sec-uid",
+            shm_fd,
+            4096,
+            PeerAuthPolicy::AllowUids(vec![uid]),
+        )
+        .expect("bind AllowUids ok");
+        let ok_handle = ok_srv.start_background().expect("start AllowUids ok");
+        assert!(matches!(
+            BrokerAttachClient::attach_with_policy(
+                &uid_sock,
+                b"wrong-uid-secret",
+                PeerAuthPolicy::AllowUids(vec![uid]),
+                Duration::from_secs(2),
+            ),
+            Err(AttachError::AuthFailed(_))
+        ));
+        let (_fd, sz) = BrokerAttachClient::attach_with_policy(
+            &uid_sock,
+            b"sec-uid",
+            PeerAuthPolicy::AllowUids(vec![uid]),
+            Duration::from_secs(2),
+        )
+        .expect("attach AllowUids ok");
+        assert_eq!(sz, 4096);
+        ok_handle.stop();
+
+        // Server rejects local client when local UID is excluded from AllowUids.
+        let deny_srv = BrokerAttachServer::bind_with_policy(
+            &uid_sock,
+            b"sec-uid",
+            shm_fd,
+            4096,
+            PeerAuthPolicy::AllowUids(vec![uid.wrapping_add(1)]),
+        )
+        .expect("bind AllowUids deny");
+        let deny_thread = std::thread::spawn(move || deny_srv.serve_one(Duration::from_secs(2)));
+        let client_res = BrokerAttachClient::attach_with_policy(
+            &uid_sock,
+            b"sec-uid",
+            PeerAuthPolicy::AllowUids(vec![uid]),
+            Duration::from_secs(2),
+        );
+        assert!(
+            matches!(client_res, Err(AttachError::AuthFailed(_))),
+            "expected client AuthFailed on server UID rejection, got {client_res:?}"
+        );
+        let server_res = deny_thread.join().expect("join deny server");
+        assert!(
+            matches!(server_res, Err(AttachError::AuthFailed(_))),
+            "expected server AuthFailed on UID mismatch, got {server_res:?}"
+        );
+    }
+
+    #[test]
+    fn symlink_parent_dir_and_socket_paths_are_rejected() {
+        let (uid, _) = test_uid_gid();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let real_dir = tmp.path().join("real");
+        std::fs::create_dir(&real_dir).expect("mkdir real");
+        std::fs::set_permissions(&real_dir, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod 0700");
+
+        let link_dir = tmp.path().join("link_dir");
+        std::os::unix::fs::symlink(&real_dir, &link_dir).expect("symlink parent dir");
+
+        let (shm, _) =
+            crate::shm::ShmRegion::create_anonymous_or_spill(4096, 0).expect("anon/spill shm");
+        let shm_fd = shm.handle().expect("shm handle");
+        let via_link_dir = link_dir.join("broker.sock");
+
+        assert!(matches!(
+            BrokerAttachServer::bind(&via_link_dir, b"sec-sym", shm_fd, 4096),
+            Err(AttachError::InsecurePermissions(_))
+        ));
+        assert!(matches!(
+            BrokerAttachClient::attach(&via_link_dir, b"sec-sym", Duration::from_secs(1)),
+            Err(AttachError::InsecurePermissions(_))
+        ));
+
+        let real_sock = real_dir.join("real.sock");
+        let srv =
+            BrokerAttachServer::bind(&real_sock, b"sec-sym", shm_fd, 4096).expect("bind real");
+        let link_sock = real_dir.join("link.sock");
+        std::os::unix::fs::symlink(&real_sock, &link_sock).expect("symlink socket");
+
+        assert!(matches!(
+            BrokerAttachServer::bind(&link_sock, b"sec-sym", shm_fd, 4096),
+            Err(AttachError::InsecurePermissions(_))
+        ));
+        assert!(matches!(
+            BrokerAttachClient::attach(&link_sock, b"sec-sym", Duration::from_secs(1)),
+            Err(AttachError::InsecurePermissions(_))
+        ));
+        assert!(matches!(
+            BrokerAttachClient::attach_with_policy(
+                &link_sock,
+                b"sec-sym",
+                PeerAuthPolicy::AllowUids(vec![uid]),
+                Duration::from_secs(1),
+            ),
+            Err(AttachError::InsecurePermissions(_))
+        ));
+        drop(srv);
     }
 }
 
@@ -286,5 +698,52 @@ mod windows_tests {
             start.elapsed()
         );
         drop(stalled_client);
+    }
+
+    #[test]
+    fn windows_policy_rejects_unix_only_allow_gid_and_allow_uids() {
+        let pid = std::process::id();
+        let pipe_path = PathBuf::from(format!(r"\\.\pipe\vtb-attach-unit-pol-{pid}"));
+        let shm = crate::shm::ShmRegion::create(4096).expect("create windows shm");
+        let handle = shm.handle().expect("windows shm handle");
+
+        assert!(matches!(
+            BrokerAttachServer::bind_with_policy(
+                &pipe_path,
+                b"sec-win",
+                handle,
+                4096,
+                PeerAuthPolicy::AllowGid(100),
+            ),
+            Err(AttachError::UnsupportedPlatform)
+        ));
+        assert!(matches!(
+            BrokerAttachServer::bind_with_policy(
+                &pipe_path,
+                b"sec-win",
+                handle,
+                4096,
+                PeerAuthPolicy::AllowUids(vec![100]),
+            ),
+            Err(AttachError::UnsupportedPlatform)
+        ));
+        assert!(matches!(
+            BrokerAttachClient::attach_with_policy(
+                &pipe_path,
+                b"sec-win",
+                PeerAuthPolicy::AllowGid(100),
+                Duration::from_secs(1),
+            ),
+            Err(AttachError::UnsupportedPlatform)
+        ));
+        assert!(matches!(
+            BrokerAttachClient::attach_with_policy(
+                &pipe_path,
+                b"sec-win",
+                PeerAuthPolicy::AllowUids(vec![100]),
+                Duration::from_secs(1),
+            ),
+            Err(AttachError::UnsupportedPlatform)
+        ));
     }
 }

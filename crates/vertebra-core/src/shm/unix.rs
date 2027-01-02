@@ -6,9 +6,9 @@ use std::sync::Mutex;
 use std::sync::atomic::Ordering;
 
 use super::{
-    INIT_WAIT_TIMEOUT_MS, NamedAttach, SHM_INIT_PENDING, SHM_INIT_READY, SHM_INIT_REAPING,
-    SHM_NAME_MAX_LEN, SHM_OWNER_MAGIC, ShmError, ShmOwnerPage, ShmRegion, align_to_page,
-    dev_shm_has_headroom, os_page_size,
+    INIT_WAIT_TIMEOUT_MS, NamedAttach, PeerAuthPolicy, SHM_INIT_PENDING, SHM_INIT_READY,
+    SHM_INIT_REAPING, SHM_NAME_MAX_LEN, SHM_OWNER_MAGIC, ShmBackingKind, ShmError, ShmOwnerPage,
+    ShmRegion, align_to_page, dev_shm_has_headroom, os_page_size,
 };
 
 enum CreateOrOpenConflict {
@@ -32,7 +32,12 @@ fn set_cloexec(fd: RawFd) {
     }
 }
 
-fn validate_stat_mode_and_uid(st: &libc::stat, is_file_backed: bool) -> Result<(), ShmError> {
+pub(crate) fn validate_stat_with_policy(
+    st: &libc::stat,
+    is_file_backed: bool,
+    local_uid: u32,
+    policy: &PeerAuthPolicy,
+) -> Result<(), ShmError> {
     let fmt = st.st_mode & libc::S_IFMT;
     #[cfg(target_os = "linux")]
     let valid_type = {
@@ -48,8 +53,85 @@ fn validate_stat_mode_and_uid(st: &libc::stat, is_file_backed: bool) -> Result<(
     if !valid_type {
         return Err(io::Error::from_raw_os_error(libc::EACCES).into());
     }
-    // SAFETY: `geteuid` has no preconditions and always succeeds.
-    if st.st_uid != unsafe { libc::geteuid() } {
+    match policy {
+        PeerAuthPolicy::SameUid => {
+            if st.st_uid != local_uid {
+                return Err(io::Error::from_raw_os_error(libc::EACCES).into());
+            }
+            Ok(())
+        }
+        PeerAuthPolicy::AllowGid(gid) => {
+            if (st.st_mode & 0o007) != 0 || st.st_gid != *gid {
+                return Err(io::Error::from_raw_os_error(libc::EACCES).into());
+            }
+            Ok(())
+        }
+        PeerAuthPolicy::AllowUids(uids) => {
+            if uids.is_empty() {
+                return Err(io::Error::from_raw_os_error(libc::EACCES).into());
+            }
+            if st.st_uid != local_uid && !uids.contains(&st.st_uid) {
+                return Err(io::Error::from_raw_os_error(libc::EACCES).into());
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Apply group ownership and `0o660` permissions for `PeerAuthPolicy::AllowGid`.
+///
+/// Runs `fstat` unconditionally after `shm_open`, updates group ownership via `fchown` first when
+/// `st_gid != gid`, applies `fchmod(fd, 0o660)`, and always runs a final `fstat` failing closed
+/// with `EACCES` unless group read/write is set, world bits are zero, and `st_gid == gid`.
+/// On macOS/XNU, `fchown`/`fchmod` on POSIX `shm_open` descriptors can return `EINVAL` or
+/// `ENOTSUP`; those errors are tolerated while the final `fstat` enforces the invariant fail-closed.
+fn apply_allow_gid_fd_permissions(fd: RawFd, gid: u32) -> Result<(), ShmError> {
+    // SAFETY: Zeroed `libc::stat` is plain-old-data valid for `fstat` on open `fd`.
+    let mut st: libc::stat = unsafe { core::mem::zeroed() };
+    // SAFETY: `fd` is an open SHM descriptor exclusively owned by the caller.
+    if unsafe { libc::fstat(fd, &mut st) } != 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    if st.st_gid != gid {
+        // SAFETY: `fd` is open; `libc::uid_t::MAX` (`-1`) leaves the owner UID unchanged.
+        if unsafe { libc::fchown(fd, libc::uid_t::MAX, gid) } != 0 {
+            let err = io::Error::last_os_error();
+            #[allow(
+                unreachable_patterns,
+                reason = "ENOTSUP and EOPNOTSUPP share the same value on Linux but differ on other Unix targets"
+            )]
+            if !matches!(
+                err.raw_os_error(),
+                Some(libc::EINVAL | libc::ENOTSUP | libc::EOPNOTSUPP)
+            ) {
+                return Err(err.into());
+            }
+        }
+    }
+    // SAFETY: `fd` is an open SHM descriptor exclusively owned by the caller.
+    if unsafe { libc::fchmod(fd, 0o660) } != 0 {
+        let err = io::Error::last_os_error();
+        #[allow(
+            unreachable_patterns,
+            reason = "ENOTSUP and EOPNOTSUPP share the same value on Linux but differ on other Unix targets"
+        )]
+        if !matches!(
+            err.raw_os_error(),
+            Some(libc::EINVAL | libc::ENOTSUP | libc::EOPNOTSUPP)
+        ) {
+            return Err(err.into());
+        }
+    }
+    // SAFETY: Zeroed `libc::stat` is plain-old-data valid for `fstat` on open `fd`.
+    let mut final_st: libc::stat = unsafe { core::mem::zeroed() };
+    // SAFETY: `fd` is open and `final_st` is initialized.
+    if unsafe { libc::fstat(fd, &mut final_st) } != 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    if (final_st.st_mode & 0o007) != 0
+        || (final_st.st_mode & 0o060) != 0o060
+        || final_st.st_gid != gid
+    {
         return Err(io::Error::from_raw_os_error(libc::EACCES).into());
     }
     Ok(())
@@ -69,22 +151,46 @@ fn random_nonce_u64() -> u64 {
 }
 
 impl ShmRegion {
-    /// Open an existing named region (Unix only).
+    /// Open an existing named region (Unix only) under strict [`PeerAuthPolicy::SameUid`].
     pub fn open_named(name: &str, size: usize) -> Result<Self, ShmError> {
+        Self::open_named_with_policy(name, size, &PeerAuthPolicy::SameUid)
+    }
+
+    /// Open an existing named region (Unix only) enforcing `policy` on `fstat` ownership and mode.
+    pub fn open_named_with_policy(
+        name: &str,
+        size: usize,
+        policy: &PeerAuthPolicy,
+    ) -> Result<Self, ShmError> {
         if size == 0 {
             return Err(ShmError::InvalidSize);
         }
-        Self::open_named_impl(name, Some(size))
+        Self::open_named_impl(name, Some(size), policy)
     }
 
     /// Open an existing named region and map its full usable length in a single `open` + `fstat`
-    /// + `mmap` sequence (Unix only).
+    /// + `mmap` sequence (Unix only) under strict [`PeerAuthPolicy::SameUid`].
     pub fn open_named_full(name: &str) -> Result<Self, ShmError> {
-        Self::open_named_impl(name, None)
+        Self::open_named_full_with_policy(name, &PeerAuthPolicy::SameUid)
     }
 
-    fn open_named_impl(name: &str, min_size: Option<usize>) -> Result<Self, ShmError> {
+    /// Open an existing named region and map its full usable length while enforcing `policy`.
+    pub fn open_named_full_with_policy(
+        name: &str,
+        policy: &PeerAuthPolicy,
+    ) -> Result<Self, ShmError> {
+        Self::open_named_impl(name, None, policy)
+    }
+
+    fn open_named_impl(
+        name: &str,
+        min_size: Option<usize>,
+        policy: &PeerAuthPolicy,
+    ) -> Result<Self, ShmError> {
         validate_name(name)?;
+        if matches!(policy, PeerAuthPolicy::AllowUids(uids) if uids.is_empty()) {
+            return Err(io::Error::from_raw_os_error(libc::EACCES).into());
+        }
         let req_user_len = match min_size {
             Some(size) => Some(align_to_page(size)?),
             None => None,
@@ -94,6 +200,8 @@ impl ShmRegion {
         let is_file_backed = name.starts_with("/tmp/vtb-");
         let start = std::time::Instant::now();
         let deadline = std::time::Duration::from_millis(INIT_WAIT_TIMEOUT_MS);
+        // SAFETY: `geteuid` has no preconditions and always succeeds on Unix.
+        let local_uid = unsafe { libc::geteuid() };
 
         loop {
             let fd = if is_file_backed {
@@ -125,7 +233,8 @@ impl ShmRegion {
                     libc::close(fd);
                     return Err(err.into());
                 }
-                if let Err(err) = validate_stat_mode_and_uid(&st, is_file_backed) {
+                if let Err(err) = validate_stat_with_policy(&st, is_file_backed, local_uid, policy)
+                {
                     libc::close(fd);
                     return Err(err);
                 }
@@ -243,10 +352,25 @@ impl ShmRegion {
         size: usize,
         init: impl FnOnce(&mut ShmRegion) -> Result<(), ShmError>,
     ) -> Result<Self, ShmError> {
+        Self::create_named_with_policy_and_init(name, size, &PeerAuthPolicy::SameUid, init)
+    }
+
+    fn create_named_with_policy_and_init(
+        name: &str,
+        size: usize,
+        policy: &PeerAuthPolicy,
+        init: impl FnOnce(&mut ShmRegion) -> Result<(), ShmError>,
+    ) -> Result<Self, ShmError> {
+        if matches!(policy, PeerAuthPolicy::AllowUids(_)) {
+            return Err(ShmError::UnsupportedPolicy(
+                "AllowUids requires SCM_RIGHTS FD transfer rather than named SHM",
+            ));
+        }
         let mut init_opt = Some(init);
         let mut min_generation = 1u64;
         for _ in 0..8 {
-            match Self::try_create_named_with_gen(name, size, min_generation, &mut init_opt) {
+            match Self::try_create_named_with_gen(name, size, min_generation, policy, &mut init_opt)
+            {
                 Ok(region) => return Ok(region),
                 Err(CreateOrOpenConflict::Retry(next_gen)) => {
                     min_generation = next_gen;
@@ -257,9 +381,28 @@ impl ShmRegion {
         Err(ShmError::InitTimeout)
     }
 
-    /// Create a named shared-memory region on Unix.
+    /// Create a named shared-memory region on Unix under strict [`PeerAuthPolicy::SameUid`].
     pub fn create_named(name: &str, size: usize) -> Result<Self, ShmError> {
-        Self::create_named_with(name, size, |_| Ok(()))
+        Self::create_named_with_policy(name, size, &PeerAuthPolicy::SameUid)
+    }
+
+    /// Create a named shared-memory region on Unix enforcing `policy`.
+    ///
+    /// - [`PeerAuthPolicy::SameUid`] creates the segment with mode `0o600`.
+    /// - [`PeerAuthPolicy::AllowGid`] creates the segment with mode `0o660`, applies `fchmod` to
+    ///   neutralize restrictive `umask`, and updates group ownership when needed. On macOS/XNU,
+    ///   where `fchmod`/`fchown` on POSIX `shm_open` descriptors may return `EINVAL`/`ENOTSUP`,
+    ///   actual mode and group are verified fail-closed via `fstat` (callers must ensure process
+    ///   `umask` permits `0o060`).
+    /// - [`PeerAuthPolicy::AllowUids`] fails closed with [`ShmError::UnsupportedPolicy`] so
+    ///   named `/dev/shm` entries are never created world-writable (`0o666`); cross-UID SHM uses
+    ///   `SCM_RIGHTS` FD transfer instead.
+    pub fn create_named_with_policy(
+        name: &str,
+        size: usize,
+        policy: &PeerAuthPolicy,
+    ) -> Result<Self, ShmError> {
+        Self::create_named_with_policy_and_init(name, size, policy, |_| Ok(()))
     }
 
     /// Atomically open an existing initialized named segment or create and initialize it once.
@@ -281,7 +424,13 @@ impl ShmRegion {
         let mut init_opt = Some(init);
 
         loop {
-            match Self::try_create_exclusive(&cname, req_user_len, page, next_generation) {
+            match Self::try_create_exclusive(
+                &cname,
+                req_user_len,
+                page,
+                next_generation,
+                &PeerAuthPolicy::SameUid,
+            ) {
                 Ok(mut region) => {
                     if let Some(init_fn) = init_opt.take()
                         && let Err(err) = init_fn(&mut region)
@@ -320,6 +469,7 @@ impl ShmRegion {
         name: &str,
         size: usize,
         generation: u64,
+        policy: &PeerAuthPolicy,
         init_opt: &mut Option<F>,
     ) -> Result<Self, CreateOrOpenConflict>
     where
@@ -333,7 +483,7 @@ impl ShmRegion {
         let page = os_page_size().map_err(CreateOrOpenConflict::Err)?;
         let cname = CString::new(name).map_err(|e| CreateOrOpenConflict::Err(e.into()))?;
 
-        match Self::try_create_exclusive(&cname, user_len, page, generation) {
+        match Self::try_create_exclusive(&cname, user_len, page, generation, policy) {
             Ok(mut region) => {
                 if let Some(init_fn) = init_opt.take()
                     && let Err(err) = init_fn(&mut region)
@@ -351,7 +501,7 @@ impl ShmRegion {
 
         let start = std::time::Instant::now();
         let deadline = std::time::Duration::from_millis(INIT_WAIT_TIMEOUT_MS);
-        let probe = Self::inspect_existing_for_create(&cname, page, start, deadline)?;
+        let probe = Self::inspect_existing_for_create(&cname, page, start, deadline, policy)?;
         Err(CreateOrOpenConflict::Retry(probe))
     }
 
@@ -360,20 +510,40 @@ impl ShmRegion {
         user_len: usize,
         page: usize,
         generation: u64,
+        policy: &PeerAuthPolicy,
     ) -> Result<Self, ShmError> {
+        let mode: libc::mode_t = match policy {
+            PeerAuthPolicy::SameUid => 0o600,
+            PeerAuthPolicy::AllowGid(_) => 0o660,
+            PeerAuthPolicy::AllowUids(_) => {
+                return Err(ShmError::UnsupportedPolicy(
+                    "AllowUids requires SCM_RIGHTS FD transfer rather than named SHM",
+                ));
+            }
+        };
         let total_len = user_len.checked_add(page).ok_or(ShmError::InvalidSize)?;
         // SAFETY: `cname` is a valid NUL-terminated `CString` and `O_CREAT | O_EXCL` creates atomically.
         let fd = unsafe {
             libc::shm_open(
                 cname.as_ptr(),
                 libc::O_CREAT | libc::O_EXCL | libc::O_RDWR,
-                0o600,
+                mode as libc::c_uint,
             )
         };
         if fd < 0 {
             return Err(io::Error::last_os_error().into());
         }
         set_cloexec(fd);
+        if let PeerAuthPolicy::AllowGid(gid) = *policy
+            && let Err(err) = apply_allow_gid_fd_permissions(fd, gid)
+        {
+            // SAFETY: `fd` and `cname` were just created above and must be cleaned up on failure.
+            unsafe {
+                libc::close(fd);
+                let _ = libc::shm_unlink(cname.as_ptr());
+            }
+            return Err(err);
+        }
         // SAFETY: `fd` is exclusively owned here and truncated before mapping.
         unsafe {
             if libc::ftruncate(fd, total_len as libc::off_t) != 0 {
@@ -429,6 +599,7 @@ impl ShmRegion {
         page: usize,
         start: std::time::Instant,
         deadline: std::time::Duration,
+        policy: &PeerAuthPolicy,
     ) -> Result<u64, CreateOrOpenConflict> {
         loop {
             // SAFETY: `cname` is a validated NUL-terminated POSIX SHM name `CString`.
@@ -441,7 +612,7 @@ impl ShmRegion {
                 return Err(CreateOrOpenConflict::Err(err.into()));
             }
             set_cloexec(fd);
-            let (file_len, dev, ino) = match stat_fd(fd) {
+            let (file_len, dev, ino) = match stat_fd_with_policy(fd, policy) {
                 Ok(info) => info,
                 Err(err) => {
                     // SAFETY: `fd` was opened above and is closed on `stat_fd` failure.
@@ -509,7 +680,7 @@ impl ShmRegion {
                     && pid != 0
                     && !is_pid_alive(pid)
                 {
-                    let _ = try_unlink_stale_locked(fd, cname, dev, ino, trailer_off, page);
+                    let _ = try_unlink_stale_locked(fd, cname, dev, ino, trailer_off, page, policy);
                     // SAFETY: `fd` is owned by this function and closed on retry.
                     unsafe {
                         libc::close(fd);
@@ -540,7 +711,7 @@ impl ShmRegion {
                     owner_pid: pid,
                 }));
             }
-            let _ = try_unlink_stale_locked(fd, cname, dev, ino, trailer_off, page);
+            let _ = try_unlink_stale_locked(fd, cname, dev, ino, trailer_off, page, policy);
             // SAFETY: `fd` is owned by this function and closed on stale reap.
             unsafe {
                 libc::close(fd);
@@ -614,7 +785,15 @@ impl ShmRegion {
         let owner_gen = owner_page.header.owner_generation.load(Ordering::Acquire);
         if state == SHM_INIT_PENDING {
             if pid != 0 && !is_pid_alive(pid) {
-                let _ = try_unlink_stale_locked(fd, cname, dev, ino, trailer_off, page);
+                let _ = try_unlink_stale_locked(
+                    fd,
+                    cname,
+                    dev,
+                    ino,
+                    trailer_off,
+                    page,
+                    &PeerAuthPolicy::SameUid,
+                );
                 drop(region);
                 if start.elapsed() >= deadline {
                     return Err(AttachOrRetry::Err(ShmError::InitTimeout));
@@ -635,7 +814,15 @@ impl ShmRegion {
             return Err(AttachOrRetry::Err(ShmError::InvalidSize));
         }
         if !is_pid_alive(pid) {
-            let _ = try_unlink_stale_locked(fd, cname, dev, ino, trailer_off, page);
+            let _ = try_unlink_stale_locked(
+                fd,
+                cname,
+                dev,
+                ino,
+                trailer_off,
+                page,
+                &PeerAuthPolicy::SameUid,
+            );
             drop(region);
             if start.elapsed() >= deadline {
                 return Err(AttachOrRetry::Err(ShmError::InitTimeout));
@@ -802,6 +989,112 @@ impl ShmRegion {
     }
 }
 
+fn should_spill_after_shm_err(err: &ShmError) -> bool {
+    if err.is_permission_error() {
+        return true;
+    }
+    matches!(
+        err,
+        ShmError::Sys(io_err) if matches!(io_err.raw_os_error(), Some(libc::ENOSPC | libc::ENOMEM))
+    )
+}
+
+fn create_unlinked_spill_in_dir(
+    dir: &std::path::Path,
+    size: usize,
+) -> Result<(ShmRegion, ShmBackingKind), ShmError> {
+    use core::sync::atomic::AtomicU64;
+    static SLAB_SPILL_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    let pid = std::process::id();
+    let seq = SLAB_SPILL_SEQ.fetch_add(1, Ordering::Relaxed);
+    for _ in 0..8 {
+        let nonce = random_nonce_u64();
+        let path = dir.join(format!("vtb-slab-{pid:x}-{seq:x}-{nonce:016x}"));
+        let Some(path_str) = path.to_str() else {
+            return Err(ShmError::InvalidName);
+        };
+        let cname = CString::new(path_str)?;
+        // SAFETY: `cname` is a valid NUL-terminated path `CString`; `O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC`
+        // atomically creates an exclusive `0o600` spill file without following symlinks.
+        let fd = unsafe {
+            libc::open(
+                cname.as_ptr(),
+                libc::O_CREAT | libc::O_EXCL | libc::O_RDWR | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                0o600,
+            )
+        };
+        if fd < 0 {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EEXIST) {
+                continue;
+            }
+            return Err(err.into());
+        }
+        // SAFETY: `fd` is exclusively owned here and truncated to page-aligned `size` bytes.
+        unsafe {
+            if libc::ftruncate(fd, size as libc::off_t) != 0 {
+                let err = io::Error::last_os_error();
+                libc::close(fd);
+                let _ = libc::unlink(cname.as_ptr());
+                return Err(err.into());
+            }
+        }
+        // SAFETY: `fd` is an open file descriptor truncated to `size` bytes.
+        let region = match unsafe { map_fd_region(fd, size) } {
+            Ok(region) => region,
+            Err(err) => {
+                // SAFETY: `fd` and `cname` were created above and must be cleaned up on `mmap` failure.
+                unsafe {
+                    libc::close(fd);
+                    let _ = libc::unlink(cname.as_ptr());
+                }
+                return Err(err);
+            }
+        };
+        // Immediately unlink the spill file while keeping the open FD and `mmap` alive (`unlink_name = None`).
+        // SAFETY: `cname` is a valid NUL-terminated path `CString` pointing to the spill file created above.
+        unsafe {
+            let _ = libc::unlink(cname.as_ptr());
+        }
+        return Ok((region, ShmBackingKind::SpillFile));
+    }
+    Err(io::Error::from_raw_os_error(libc::EEXIST).into())
+}
+
+fn create_unlinked_spill_region(size: usize) -> Result<(ShmRegion, ShmBackingKind), ShmError> {
+    let primary = std::path::Path::new("/tmp");
+    match create_unlinked_spill_in_dir(primary, size) {
+        Ok(res) => Ok(res),
+        Err(first_err) => {
+            let fallback = std::env::temp_dir();
+            if fallback != primary {
+                create_unlinked_spill_in_dir(&fallback, size).or(Err(first_err))
+            } else {
+                Err(first_err)
+            }
+        }
+    }
+}
+
+pub(super) fn create_anonymous_or_spill_with_headroom(
+    size: usize,
+    has_headroom: bool,
+) -> Result<(ShmRegion, ShmBackingKind), ShmError> {
+    if has_headroom {
+        #[cfg(target_os = "linux")]
+        if let Ok(region) = create_memfd_region(size) {
+            return Ok((region, ShmBackingKind::Memfd));
+        }
+        match create_shm_open_region(size) {
+            Ok(region) => return Ok((region, ShmBackingKind::PosixShm)),
+            Err(err) if should_spill_after_shm_err(&err) => {}
+            Err(err) => return Err(err),
+        }
+    }
+    create_unlinked_spill_region(size)
+}
+
 #[cfg(target_os = "linux")]
 pub(super) fn create_memfd_region(size: usize) -> Result<ShmRegion, ShmError> {
     let name = CString::new("vertebra")?;
@@ -941,19 +1234,28 @@ pub(crate) fn is_pid_alive(pid: u32) -> bool {
     io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
-fn stat_fd(fd: RawFd) -> Result<(usize, libc::dev_t, libc::ino_t), ShmError> {
+fn stat_fd_with_policy(
+    fd: RawFd,
+    policy: &PeerAuthPolicy,
+) -> Result<(usize, libc::dev_t, libc::ino_t), ShmError> {
+    // SAFETY: `geteuid` has no preconditions and always succeeds on Unix.
+    let local_uid = unsafe { libc::geteuid() };
     // SAFETY: zeroed `libc::stat` is valid for `fstat` on an owned `fd`.
     unsafe {
         let mut st: libc::stat = core::mem::zeroed();
         if libc::fstat(fd, &mut st) != 0 {
             return Err(io::Error::last_os_error().into());
         }
-        validate_stat_mode_and_uid(&st, false)?;
+        validate_stat_with_policy(&st, false, local_uid, policy)?;
         if st.st_size < 0 {
             return Err(ShmError::InvalidSize);
         }
         Ok((st.st_size as usize, st.st_dev, st.st_ino))
     }
+}
+
+fn stat_fd(fd: RawFd) -> Result<(usize, libc::dev_t, libc::ino_t), ShmError> {
+    stat_fd_with_policy(fd, &PeerAuthPolicy::SameUid)
 }
 
 fn try_unlink_stale_locked(
@@ -963,6 +1265,7 @@ fn try_unlink_stale_locked(
     expected_ino: libc::ino_t,
     trailer_off: usize,
     page: usize,
+    policy: &PeerAuthPolicy,
 ) -> bool {
     let mut fallback_claim: Option<(*mut libc::c_void, u32)> = None;
     // SAFETY: `fd` is an open file descriptor to the candidate stale segment.
@@ -1033,7 +1336,8 @@ fn try_unlink_stale_locked(
     let cur_fd = unsafe { libc::shm_open(cname.as_ptr(), libc::O_RDONLY, 0) };
     let matches_inode = if cur_fd >= 0 {
         set_cloexec(cur_fd);
-        let matched = stat_fd(cur_fd).is_ok_and(|(_, d, i)| d == expected_dev && i == expected_ino);
+        let matched = stat_fd_with_policy(cur_fd, policy)
+            .is_ok_and(|(_, d, i)| d == expected_dev && i == expected_ino);
         // SAFETY: `cur_fd` was opened above.
         unsafe {
             libc::close(cur_fd);
@@ -1138,7 +1442,15 @@ pub(crate) fn try_unlink_if_dead_owner(name: &str) -> bool {
         libc::munmap(trailer_ptr, page);
     }
     let reaped = if should_reap {
-        try_unlink_stale_locked(fd, &cname, dev, ino, trailer_off, page)
+        try_unlink_stale_locked(
+            fd,
+            &cname,
+            dev,
+            ino,
+            trailer_off,
+            page,
+            &PeerAuthPolicy::SameUid,
+        )
     } else {
         false
     };
@@ -1381,5 +1693,195 @@ mod tests {
                 "expected InvalidName for {invalid:?}"
             );
         }
+    }
+
+    #[test]
+    fn validate_stat_with_policy_matrix() {
+        // SAFETY: Zeroed `libc::stat` is plain-old-data suitable for synthetic predicate testing.
+        let mut st: libc::stat = unsafe { core::mem::zeroed() };
+        st.st_mode = libc::S_IFREG | 0o600;
+        st.st_uid = 1000;
+        st.st_gid = 2000;
+
+        // SameUid accepts owner, rejects different UID.
+        assert!(validate_stat_with_policy(&st, true, 1000, &PeerAuthPolicy::SameUid).is_ok());
+        assert!(validate_stat_with_policy(&st, true, 1001, &PeerAuthPolicy::SameUid).is_err());
+
+        // AllowGid accepts matching GID with zero world bits, rejects wrong GID (even for same UID) and world bits.
+        st.st_mode = libc::S_IFREG | 0o660;
+        assert!(
+            validate_stat_with_policy(&st, true, 1001, &PeerAuthPolicy::AllowGid(2000)).is_ok()
+        );
+        assert!(
+            validate_stat_with_policy(&st, true, 1000, &PeerAuthPolicy::AllowGid(2000)).is_ok()
+        );
+        assert!(
+            validate_stat_with_policy(&st, true, 1001, &PeerAuthPolicy::AllowGid(3000)).is_err()
+        );
+        assert!(
+            validate_stat_with_policy(&st, true, 1000, &PeerAuthPolicy::AllowGid(3000)).is_err()
+        );
+        st.st_mode = libc::S_IFREG | 0o664;
+        assert!(
+            validate_stat_with_policy(&st, true, 1000, &PeerAuthPolicy::AllowGid(2000)).is_err()
+        );
+
+        // AllowUids rejects empty allowlist, accepts allowlisted UID or local UID, rejects others.
+        st.st_mode = libc::S_IFREG | 0o600;
+        assert!(
+            validate_stat_with_policy(&st, true, 1000, &PeerAuthPolicy::AllowUids(vec![])).is_err()
+        );
+        assert!(
+            validate_stat_with_policy(&st, true, 1001, &PeerAuthPolicy::AllowUids(vec![1000]))
+                .is_ok()
+        );
+        assert!(
+            validate_stat_with_policy(&st, true, 1001, &PeerAuthPolicy::AllowUids(vec![1002]))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn create_named_with_policy_rejects_allow_uids_and_supports_allow_gid() {
+        // SAFETY: `geteuid` and `getegid` have no preconditions and always succeed on Unix.
+        let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+
+        let err = ShmRegion::create_named_with_policy(
+            "/vtb-pol-nouid",
+            4096,
+            &PeerAuthPolicy::AllowUids(vec![uid]),
+        )
+        .unwrap_err();
+        assert!(matches!(err, ShmError::UnsupportedPolicy(_)));
+
+        let empty_uid_err = ShmRegion::open_named_with_policy(
+            "/vtb-pol-empty",
+            4096,
+            &PeerAuthPolicy::AllowUids(vec![]),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            empty_uid_err,
+            ShmError::Sys(ref e) if e.raw_os_error() == Some(libc::EACCES)
+        ));
+
+        // File-backed segment verifies wrong-GID and empty-AllowUids rejection even under sandboxes.
+        let fb_unique = super::super::unique_test_shm_name("pgfb");
+        let fb_path = format!("/tmp/vtb-{fb_unique}");
+        let fb_reg = ShmRegion::create_file_backed(&fb_path, 4096).expect("create_file_backed");
+        let wrong_gid_fb_err = ShmRegion::open_named_with_policy(
+            &fb_path,
+            4096,
+            &PeerAuthPolicy::AllowGid(gid.wrapping_add(1)),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            wrong_gid_fb_err,
+            ShmError::Sys(ref e) if e.raw_os_error() == Some(libc::EACCES)
+        ));
+        drop(fb_reg);
+
+        let seg_name = super::super::unique_test_shm_name("/vtb-pgid");
+        let seg_name = if seg_name.len() > 30 {
+            seg_name[..30].to_string()
+        } else {
+            seg_name
+        };
+        match ShmRegion::create_named_with_policy(&seg_name, 4096, &PeerAuthPolicy::AllowGid(gid)) {
+            Ok(mut reg) => {
+                let fd = reg.handle().expect("named SHM handle");
+                // SAFETY: Zeroed `libc::stat` is plain-old-data valid for `fstat` on open `fd`.
+                let mut st: libc::stat = unsafe { core::mem::zeroed() };
+                // SAFETY: `fd` is owned by `reg` for the duration of `fstat`.
+                assert_eq!(unsafe { libc::fstat(fd, &mut st) }, 0);
+                assert_eq!(st.st_mode & 0o777, 0o660);
+                assert_eq!(st.st_gid, gid);
+
+                // SAFETY: Exclusively owned before `open_named_with_policy`.
+                unsafe {
+                    reg.as_mut_slice()[..4].copy_from_slice(b"GID!");
+                }
+                let opened = ShmRegion::open_named_with_policy(
+                    &seg_name,
+                    4096,
+                    &PeerAuthPolicy::AllowGid(gid),
+                )
+                .expect("open_named_with_policy AllowGid");
+                // SAFETY: `reg` is quiescent while `opened` reads.
+                unsafe {
+                    assert_eq!(&opened.as_slice()[..4], b"GID!");
+                }
+                let wrong_gid_err = ShmRegion::open_named_with_policy(
+                    &seg_name,
+                    4096,
+                    &PeerAuthPolicy::AllowGid(gid.wrapping_add(1)),
+                )
+                .unwrap_err();
+                assert!(matches!(
+                    wrong_gid_err,
+                    ShmError::Sys(ref e) if e.raw_os_error() == Some(libc::EACCES)
+                ));
+                let empty_uids_open_err = ShmRegion::open_named_with_policy(
+                    &seg_name,
+                    4096,
+                    &PeerAuthPolicy::AllowUids(vec![]),
+                )
+                .unwrap_err();
+                assert!(matches!(
+                    empty_uids_open_err,
+                    ShmError::Sys(ref e) if e.raw_os_error() == Some(libc::EACCES)
+                ));
+                drop(opened);
+                drop(reg);
+            }
+            Err(ShmError::Sys(err)) if err.raw_os_error() == Some(libc::EPERM) => {
+                // Restricted sandbox disallowing POSIX `shm_open`; never swallow `EACCES`.
+            }
+            Err(err) => panic!("unexpected create_named_with_policy error: {err:?}"),
+        }
+    }
+
+    #[test]
+    fn create_anonymous_or_spill_supports_headroom_and_unlinked_spill() {
+        let (mut spill, kind) =
+            ShmRegion::create_anonymous_or_spill_with_headroom(8192, false).expect("spill region");
+        assert_eq!(kind, ShmBackingKind::SpillFile);
+        assert!(spill.len() >= 8192);
+        let fd = spill
+            .handle()
+            .expect("spill region must retain transferable FD");
+        // SAFETY: `spill` is exclusively owned in this test.
+        unsafe {
+            spill.as_mut_slice()[..8].copy_from_slice(b"SPILLOK!");
+        }
+        // SAFETY: `fd` is a valid open descriptor owned by `spill`; `F_DUPFD_CLOEXEC` duplicates it.
+        let dup_fd = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
+        assert!(dup_fd >= 0, "dup spill fd failed");
+        let mapped = ShmRegion::from_fd(dup_fd, spill.len()).expect("map duplicated spill fd");
+        // SAFETY: `spill` is quiescent while `mapped` verifies shared contents.
+        unsafe {
+            assert_eq!(&mapped.as_slice()[..8], b"SPILLOK!");
+        }
+        assert!(
+            !spill.unlink_now(),
+            "spill region must already be unlinked with unlink_name = None"
+        );
+        drop(mapped);
+        drop(spill);
+
+        let (anon, anon_kind) =
+            ShmRegion::create_anonymous_or_spill_with_headroom(4096, true).expect("anon region");
+        assert!(anon.len() >= 4096);
+        assert!(anon.handle().is_some());
+        #[cfg(target_os = "linux")]
+        assert!(matches!(
+            anon_kind,
+            ShmBackingKind::Memfd | ShmBackingKind::PosixShm | ShmBackingKind::SpillFile
+        ));
+        #[cfg(not(target_os = "linux"))]
+        assert!(matches!(
+            anon_kind,
+            ShmBackingKind::PosixShm | ShmBackingKind::SpillFile
+        ));
     }
 }

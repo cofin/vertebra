@@ -29,6 +29,15 @@ use std::time::Duration;
 #[cfg(any(unix, windows))]
 use sha2::{Digest, Sha256};
 
+pub use crate::shm::PeerAuthPolicy;
+
+#[cfg(unix)]
+pub(crate) use unix::{
+    SecurityCheckRole, authorize_peer_creds, check_parent_dir_security_with_policy,
+    check_socket_security_with_policy, current_uid, query_peer_creds, read_exact_interruptible,
+    validate_policy_non_empty,
+};
+
 /// Platform-native raw handle type for broker SHM attachment.
 #[cfg(unix)]
 pub type AttachRawHandle = RawFd;
@@ -44,7 +53,7 @@ pub type AttachOwnedHandle = OwnedFd;
 pub type AttachOwnedHandle = OwnedHandle;
 
 #[cfg(any(unix, windows))]
-pub(super) fn validate_timeout(timeout: Duration) -> Result<(), AttachError> {
+pub(crate) fn validate_timeout(timeout: Duration) -> Result<(), AttachError> {
     if timeout.is_zero() {
         return Err(AttachError::Timeout(
             "attach timeout must be positive".to_string(),
@@ -58,11 +67,11 @@ const HANDSHAKE_MAGIC: [u8; 4] = *b"VTBA";
 #[cfg(any(unix, windows))]
 const HANDSHAKE_VERSION: u16 = 1;
 #[cfg(any(unix, windows))]
-const MAX_SECRET_BYTES: usize = 256;
+pub(crate) const MAX_SECRET_BYTES: usize = 256;
 #[cfg(any(unix, windows))]
-const ACK_STATUS_OK: u8 = 0;
+pub(crate) const ACK_STATUS_OK: u8 = 0;
 #[cfg(any(unix, windows))]
-const ACK_STATUS_REJECTED: u8 = 1;
+pub(crate) const ACK_STATUS_REJECTED: u8 = 1;
 
 /// Typed errors returned during authenticated broker Unix domain socket attachment.
 #[derive(Debug, thiserror::Error)]
@@ -83,8 +92,8 @@ pub enum AttachError {
 
 #[cfg(any(unix, windows))]
 #[derive(Clone)]
-struct RedactedSecret {
-    bytes: Vec<u8>,
+pub(crate) struct RedactedSecret {
+    pub(crate) bytes: Vec<u8>,
 }
 
 #[cfg(any(unix, windows))]
@@ -96,7 +105,7 @@ impl fmt::Debug for RedactedSecret {
 
 #[cfg(any(unix, windows))]
 impl RedactedSecret {
-    fn new(secret: Vec<u8>) -> Result<Self, AttachError> {
+    pub(crate) fn new(secret: Vec<u8>) -> Result<Self, AttachError> {
         if secret.is_empty() || secret.len() > MAX_SECRET_BYTES {
             return Err(AttachError::AuthFailed(
                 "attach secret length must be in 1..=256 bytes",
@@ -105,7 +114,7 @@ impl RedactedSecret {
         Ok(Self { bytes: secret })
     }
 
-    fn matches_constant_time(&self, candidate: &[u8]) -> bool {
+    pub(crate) fn matches_constant_time(&self, candidate: &[u8]) -> bool {
         let expected_hash = Sha256::digest(&self.bytes);
         let candidate_hash = Sha256::digest(candidate);
         let mut diff = u8::from(self.bytes.len() != candidate.len());
@@ -123,6 +132,8 @@ pub struct BrokerAttachServer {
     listener: UnixListener,
     #[cfg(unix)]
     shm_fd: OwnedFd,
+    #[cfg(unix)]
+    policy: PeerAuthPolicy,
     #[cfg(windows)]
     pipe_handle: OwnedHandle,
     #[cfg(windows)]
@@ -139,6 +150,8 @@ impl fmt::Debug for BrokerAttachServer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut s = f.debug_struct("BrokerAttachServer");
         s.field("socket_path", &self.socket_path);
+        #[cfg(unix)]
+        s.field("policy", &self.policy);
         #[cfg(any(unix, windows))]
         s.field("secret", &self.secret);
         s.finish()
@@ -152,6 +165,17 @@ impl BrokerAttachServer {
         _secret: &[u8],
         _shm_fd: i32,
         _shm_size: usize,
+    ) -> Result<Self, AttachError> {
+        Err(AttachError::UnsupportedPlatform)
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    pub fn bind_with_policy(
+        _socket_path: impl AsRef<Path>,
+        _secret: &[u8],
+        _shm_fd: i32,
+        _shm_size: usize,
+        _policy: PeerAuthPolicy,
     ) -> Result<Self, AttachError> {
         Err(AttachError::UnsupportedPlatform)
     }
@@ -243,6 +267,16 @@ impl BrokerAttachClient {
     pub fn attach(
         _socket_path: impl AsRef<Path>,
         _secret: &[u8],
+        _timeout: Duration,
+    ) -> Result<(i32, usize), AttachError> {
+        Err(AttachError::UnsupportedPlatform)
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    pub fn attach_with_policy(
+        _socket_path: impl AsRef<Path>,
+        _secret: &[u8],
+        _policy: PeerAuthPolicy,
         _timeout: Duration,
     ) -> Result<(i32, usize), AttachError> {
         Err(AttachError::UnsupportedPlatform)

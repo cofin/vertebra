@@ -1,4 +1,13 @@
-//! Versioned DBRPC binary frame header and operation codec.
+//! Versioned DBRPC binary frame header, operation codec, and cross-process UDS endpoint.
+
+pub mod endpoint;
+
+pub use endpoint::{
+    DBRPC_ENDPOINT_MAGIC, DBRPC_ENDPOINT_VERSION, DBRPC_FRAME_ARROW_BATCH, DBRPC_FRAME_EOS,
+    DBRPC_FRAME_ERROR, DBRPC_FRAME_INLINE, DBRPC_FRAME_SCHEMA, DBRPC_STREAM_FRAME_HEADER_SIZE,
+    DbRpcClientSession, DbRpcEndpointClient, DbRpcEndpointConfig, DbRpcEndpointError,
+    DbRpcEndpointServer, DbRpcServerSession, DbRpcStreamFrameHeader,
+};
 
 /// Active DBRPC wire protocol version.
 pub const DBRPC_VERSION: u16 = 2;

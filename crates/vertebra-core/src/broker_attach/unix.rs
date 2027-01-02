@@ -1,5 +1,7 @@
+use std::ffi::CString;
 use std::io::{ErrorKind, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
@@ -11,16 +13,209 @@ use std::time::{Duration, Instant};
 
 use super::{
     ACK_STATUS_OK, ACK_STATUS_REJECTED, AttachError, AttachServerHandle, BrokerAttachClient,
-    BrokerAttachServer, HANDSHAKE_MAGIC, HANDSHAKE_VERSION, MAX_SECRET_BYTES, RedactedSecret,
-    validate_timeout,
+    BrokerAttachServer, HANDSHAKE_MAGIC, HANDSHAKE_VERSION, MAX_SECRET_BYTES, PeerAuthPolicy,
+    RedactedSecret, validate_timeout,
 };
 
-fn current_uid() -> u32 {
+/// Distinguishes ownership/mode predicates between server-bind and client-attach paths.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SecurityCheckRole {
+    ServerBind,
+    ClientAttach,
+}
+
+pub(crate) fn current_uid() -> u32 {
     // SAFETY: `geteuid()` has no preconditions and always succeeds on Unix.
     unsafe { libc::geteuid() }
 }
 
-fn check_parent_dir_security(socket_path: &Path) -> Result<(), AttachError> {
+pub(crate) fn validate_policy_non_empty(policy: &PeerAuthPolicy) -> Result<(), AttachError> {
+    if matches!(policy, PeerAuthPolicy::AllowUids(uids) if uids.is_empty()) {
+        return Err(AttachError::AuthFailed("peer UID allowlist is empty"));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_parent_dir_meta(
+    parent: &Path,
+    uid: u32,
+    gid: u32,
+    mode: u32,
+    local_uid: u32,
+    policy: &PeerAuthPolicy,
+    role: SecurityCheckRole,
+) -> Result<(), AttachError> {
+    validate_policy_non_empty(policy)?;
+    let mode = mode & 0o777;
+    match policy {
+        PeerAuthPolicy::SameUid => {
+            if uid != local_uid {
+                return Err(AttachError::InsecurePermissions(format!(
+                    "socket parent directory {} uid {uid} does not match euid {local_uid}",
+                    parent.display()
+                )));
+            }
+            if mode != 0o700 {
+                return Err(AttachError::InsecurePermissions(format!(
+                    "socket parent directory {} must have mode 0700, found {mode:04o}",
+                    parent.display()
+                )));
+            }
+            Ok(())
+        }
+        PeerAuthPolicy::AllowGid(allowed_gid) => {
+            match role {
+                SecurityCheckRole::ServerBind => {
+                    if uid != local_uid {
+                        return Err(AttachError::InsecurePermissions(format!(
+                            "socket parent directory {} uid {uid} does not match euid {local_uid}",
+                            parent.display()
+                        )));
+                    }
+                    if gid != *allowed_gid {
+                        return Err(AttachError::InsecurePermissions(format!(
+                            "socket parent directory {} gid {gid} does not match allowed gid {allowed_gid}",
+                            parent.display()
+                        )));
+                    }
+                }
+                SecurityCheckRole::ClientAttach => {
+                    if uid != local_uid && gid != *allowed_gid {
+                        return Err(AttachError::InsecurePermissions(format!(
+                            "socket parent directory {} uid {uid} / gid {gid} not permitted by AllowGid({allowed_gid})",
+                            parent.display()
+                        )));
+                    }
+                }
+            }
+            if mode != 0o750 {
+                return Err(AttachError::InsecurePermissions(format!(
+                    "socket parent directory {} must have mode 0750 for AllowGid, found {mode:04o}",
+                    parent.display()
+                )));
+            }
+            Ok(())
+        }
+        PeerAuthPolicy::AllowUids(uids) => {
+            match role {
+                SecurityCheckRole::ServerBind => {
+                    if uid != local_uid {
+                        return Err(AttachError::InsecurePermissions(format!(
+                            "socket parent directory {} uid {uid} does not match euid {local_uid}",
+                            parent.display()
+                        )));
+                    }
+                }
+                SecurityCheckRole::ClientAttach => {
+                    if uid != local_uid && !uids.contains(&uid) {
+                        return Err(AttachError::InsecurePermissions(format!(
+                            "socket parent directory {} uid {uid} not permitted by AllowUids",
+                            parent.display()
+                        )));
+                    }
+                }
+            }
+            if (mode & 0o022) != 0 {
+                return Err(AttachError::InsecurePermissions(format!(
+                    "socket parent directory {} must not be group- or world-writable under AllowUids, found {mode:04o}",
+                    parent.display()
+                )));
+            }
+            Ok(())
+        }
+    }
+}
+
+pub(crate) fn validate_socket_meta(
+    socket_path: &Path,
+    uid: u32,
+    gid: u32,
+    mode: u32,
+    local_uid: u32,
+    policy: &PeerAuthPolicy,
+    role: SecurityCheckRole,
+) -> Result<(), AttachError> {
+    validate_policy_non_empty(policy)?;
+    let mode = mode & 0o777;
+    match policy {
+        PeerAuthPolicy::SameUid => {
+            if uid != local_uid {
+                return Err(AttachError::InsecurePermissions(format!(
+                    "socket {} uid {uid} does not match euid {local_uid}",
+                    socket_path.display()
+                )));
+            }
+            if mode != 0o600 {
+                return Err(AttachError::InsecurePermissions(format!(
+                    "socket {} must have mode 0600, found {mode:04o}",
+                    socket_path.display()
+                )));
+            }
+            Ok(())
+        }
+        PeerAuthPolicy::AllowGid(allowed_gid) => {
+            match role {
+                SecurityCheckRole::ServerBind => {
+                    if uid != local_uid {
+                        return Err(AttachError::InsecurePermissions(format!(
+                            "socket {} uid {uid} does not match euid {local_uid}",
+                            socket_path.display()
+                        )));
+                    }
+                    if gid != *allowed_gid {
+                        return Err(AttachError::InsecurePermissions(format!(
+                            "socket {} gid {gid} does not match allowed gid {allowed_gid}",
+                            socket_path.display()
+                        )));
+                    }
+                }
+                SecurityCheckRole::ClientAttach => {
+                    if uid != local_uid && gid != *allowed_gid {
+                        return Err(AttachError::InsecurePermissions(format!(
+                            "socket {} uid {uid} / gid {gid} not permitted by AllowGid({allowed_gid})",
+                            socket_path.display()
+                        )));
+                    }
+                }
+            }
+            if mode != 0o660 {
+                return Err(AttachError::InsecurePermissions(format!(
+                    "socket {} must have mode 0660 for AllowGid, found {mode:04o}",
+                    socket_path.display()
+                )));
+            }
+            Ok(())
+        }
+        PeerAuthPolicy::AllowUids(uids) => {
+            match role {
+                SecurityCheckRole::ServerBind => {
+                    if uid != local_uid {
+                        return Err(AttachError::InsecurePermissions(format!(
+                            "socket {} uid {uid} does not match euid {local_uid}",
+                            socket_path.display()
+                        )));
+                    }
+                }
+                SecurityCheckRole::ClientAttach => {
+                    if uid != local_uid && !uids.contains(&uid) {
+                        return Err(AttachError::InsecurePermissions(format!(
+                            "socket {} uid {uid} not permitted by AllowUids",
+                            socket_path.display()
+                        )));
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+pub(crate) fn check_parent_dir_security_with_policy(
+    socket_path: &Path,
+    policy: &PeerAuthPolicy,
+    role: SecurityCheckRole,
+) -> Result<(), AttachError> {
+    validate_policy_non_empty(policy)?;
     let parent = socket_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -51,26 +246,23 @@ fn check_parent_dir_security(socket_path: &Path) -> Result<(), AttachError> {
             parent.display()
         )));
     }
-    let expected_uid = current_uid();
-    if meta.uid() != expected_uid {
-        return Err(AttachError::InsecurePermissions(format!(
-            "socket parent directory {} uid {} does not match euid {expected_uid}",
-            parent.display(),
-            meta.uid()
-        )));
-    }
-    let mode = meta.permissions().mode() & 0o777;
-    if mode != 0o700 {
-        return Err(AttachError::InsecurePermissions(format!(
-            "socket parent directory {} must have mode 0700, found {mode:04o}",
-            parent.display()
-        )));
-    }
-    Ok(())
+    validate_parent_dir_meta(
+        parent,
+        meta.uid(),
+        meta.gid(),
+        meta.permissions().mode(),
+        current_uid(),
+        policy,
+        role,
+    )
 }
 
-fn check_socket_security(socket_path: &Path) -> Result<(), AttachError> {
-    check_parent_dir_security(socket_path)?;
+pub(crate) fn check_socket_security_with_policy(
+    socket_path: &Path,
+    policy: &PeerAuthPolicy,
+    role: SecurityCheckRole,
+) -> Result<(), AttachError> {
+    check_parent_dir_security_with_policy(socket_path, policy, role)?;
     let meta = std::fs::symlink_metadata(socket_path)?;
     if meta.file_type().is_symlink() {
         return Err(AttachError::InsecurePermissions(format!(
@@ -84,26 +276,20 @@ fn check_socket_security(socket_path: &Path) -> Result<(), AttachError> {
             socket_path.display()
         )));
     }
-    let expected_uid = current_uid();
-    if meta.uid() != expected_uid {
-        return Err(AttachError::InsecurePermissions(format!(
-            "socket {} uid {} does not match euid {expected_uid}",
-            socket_path.display(),
-            meta.uid()
-        )));
-    }
-    let mode = meta.permissions().mode() & 0o777;
-    if mode != 0o600 {
-        return Err(AttachError::InsecurePermissions(format!(
-            "socket {} must have mode 0600, found {mode:04o}",
-            socket_path.display()
-        )));
-    }
-    Ok(())
+    validate_socket_meta(
+        socket_path,
+        meta.uid(),
+        meta.gid(),
+        meta.permissions().mode(),
+        current_uid(),
+        policy,
+        role,
+    )
 }
 
-fn verify_peer_uid(stream: &UnixStream) -> Result<(), AttachError> {
-    let expected_uid = current_uid();
+/// Query kernel peer `(effective_uid, primary_effective_gid)` via `SO_PEERCRED` (Linux) or
+/// `getpeereid` (macOS/BSD). Supplementary groups are not queried.
+pub(crate) fn query_peer_creds(stream: &UnixStream) -> Result<(u32, u32), AttachError> {
     #[cfg(target_os = "linux")]
     {
         // SAFETY: Zeroed `ucred` is valid for `getsockopt(SO_PEERCRED)`.
@@ -122,10 +308,7 @@ fn verify_peer_uid(stream: &UnixStream) -> Result<(), AttachError> {
         if rc != 0 {
             return Err(AttachError::Io(std::io::Error::last_os_error()));
         }
-        if cred.uid != expected_uid {
-            return Err(AttachError::AuthFailed("peer UID mismatch"));
-        }
-        Ok(())
+        Ok((cred.uid, cred.gid))
     }
     #[cfg(any(
         target_os = "macos",
@@ -142,10 +325,7 @@ fn verify_peer_uid(stream: &UnixStream) -> Result<(), AttachError> {
         if rc != 0 {
             return Err(AttachError::Io(std::io::Error::last_os_error()));
         }
-        if uid != expected_uid {
-            return Err(AttachError::AuthFailed("peer UID mismatch"));
-        }
-        Ok(())
+        Ok((uid, gid))
     }
     #[cfg(not(any(
         target_os = "linux",
@@ -156,9 +336,51 @@ fn verify_peer_uid(stream: &UnixStream) -> Result<(), AttachError> {
         target_os = "dragonfly"
     )))]
     {
-        let _ = (stream, expected_uid);
+        let _ = stream;
         Err(AttachError::UnsupportedPlatform)
     }
+}
+
+/// Verify kernel peer `(peer_uid, peer_gid)` against `policy`.
+///
+/// [`PeerAuthPolicy::AllowGid`] matches the peer's **primary effective GID** (`peer_gid == gid`)
+/// reported by `SO_PEERCRED` / `getpeereid`; supplementary groups are not queried.
+pub(crate) fn authorize_peer_creds(
+    peer_uid: u32,
+    peer_gid: u32,
+    local_uid: u32,
+    policy: &PeerAuthPolicy,
+) -> Result<(), AttachError> {
+    match policy {
+        PeerAuthPolicy::SameUid => {
+            if peer_uid != local_uid {
+                return Err(AttachError::AuthFailed("peer UID mismatch"));
+            }
+            Ok(())
+        }
+        PeerAuthPolicy::AllowGid(gid) => {
+            if peer_gid != *gid {
+                return Err(AttachError::AuthFailed(
+                    "peer primary effective GID mismatch",
+                ));
+            }
+            Ok(())
+        }
+        PeerAuthPolicy::AllowUids(uids) => {
+            if uids.is_empty() {
+                return Err(AttachError::AuthFailed("peer UID allowlist is empty"));
+            }
+            if !uids.contains(&peer_uid) {
+                return Err(AttachError::AuthFailed("peer UID not in allowlist"));
+            }
+            Ok(())
+        }
+    }
+}
+
+fn verify_peer_creds(stream: &UnixStream, policy: &PeerAuthPolicy) -> Result<(), AttachError> {
+    let (peer_uid, peer_gid) = query_peer_creds(stream)?;
+    authorize_peer_creds(peer_uid, peer_gid, current_uid(), policy)
 }
 
 fn dup_cloexec(fd: RawFd) -> Result<OwnedFd, AttachError> {
@@ -424,7 +646,7 @@ pub(super) fn recv_ack_and_fd(stream: &UnixStream) -> Result<(OwnedFd, usize), A
     Ok((owned, shm_size))
 }
 
-fn read_exact_interruptible(
+pub(crate) fn read_exact_interruptible(
     stream: &mut UnixStream,
     buf: &mut [u8],
     deadline: Instant,
@@ -484,6 +706,7 @@ fn read_exact_interruptible(
 fn handle_client_connection(
     mut stream: UnixStream,
     secret: &RedactedSecret,
+    policy: &PeerAuthPolicy,
     shm_fd: RawFd,
     shm_size: u64,
     timeout: Duration,
@@ -491,7 +714,11 @@ fn handle_client_connection(
 ) -> Result<(), AttachError> {
     validate_timeout(timeout)?;
     let deadline = Instant::now() + timeout;
-    verify_peer_uid(&stream)?;
+    if let Err(err) = verify_peer_creds(&stream, policy) {
+        let _ = stream.set_write_timeout(Some(Duration::from_millis(10)));
+        let _ = stream.write_all(&[ACK_STATUS_REJECTED]);
+        return Err(err);
+    }
     stream.set_nonblocking(true)?;
 
     let mut header = [0u8; 8];
@@ -553,18 +780,74 @@ fn handle_client_connection(
     send_ack_and_fd(&stream, shm_fd, shm_size)
 }
 
+struct SocketPathGuard<'a> {
+    path: &'a Path,
+    armed: bool,
+}
+
+impl<'a> SocketPathGuard<'a> {
+    fn new(path: &'a Path) -> Self {
+        Self { path, armed: true }
+    }
+
+    fn disarm(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for SocketPathGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = std::fs::remove_file(self.path);
+        }
+    }
+}
+
 impl BrokerAttachServer {
-    /// Validate permissions, bind a `0600` Unix domain socket, and hold an `FD_CLOEXEC` duplicate
-    /// of `shm_fd`.
+    /// Validate permissions, bind a `0600` Unix domain socket under [`PeerAuthPolicy::SameUid`],
+    /// and hold an `FD_CLOEXEC` duplicate of `shm_fd`.
     pub fn bind(
         socket_path: impl AsRef<Path>,
         secret: &[u8],
         shm_fd: RawFd,
         shm_size: usize,
     ) -> Result<Self, AttachError> {
+        Self::bind_with_policy(
+            socket_path,
+            secret,
+            shm_fd,
+            shm_size,
+            PeerAuthPolicy::SameUid,
+        )
+    }
+
+    /// Validate permissions according to `policy`, bind a Unix domain socket, and hold an
+    /// `FD_CLOEXEC` duplicate of `shm_fd`.
+    ///
+    /// - [`PeerAuthPolicy::SameUid`]: requires `0o700` parent dir owned by `euid`, binds `0o600`.
+    /// - [`PeerAuthPolicy::AllowGid`]: requires `0o750` parent dir owned by `euid` with group `gid`,
+    ///   binds `0o660` with group `gid`, and checks peer primary effective GID via
+    ///   `SO_PEERCRED`/`getpeereid` (supplementary groups are not queried).
+    /// - [`PeerAuthPolicy::AllowUids`]: rejects empty allowlists, requires non-group/world-writable
+    ///   parent dir owned by `euid`, binds `0o666` gated by kernel UID check before secret exchange.
+    pub fn bind_with_policy(
+        socket_path: impl AsRef<Path>,
+        secret: &[u8],
+        shm_fd: RawFd,
+        shm_size: usize,
+        policy: PeerAuthPolicy,
+    ) -> Result<Self, AttachError> {
+        validate_policy_non_empty(&policy)?;
         let path = socket_path.as_ref().to_path_buf();
         let redacted = RedactedSecret::new(secret.to_vec())?;
-        check_parent_dir_security(&path)?;
+        check_parent_dir_security_with_policy(&path, &policy, SecurityCheckRole::ServerBind)?;
+        let allow_gid_cpath = if matches!(policy, PeerAuthPolicy::AllowGid(_)) {
+            Some(CString::new(path.as_os_str().as_bytes()).map_err(|_| {
+                AttachError::InsecurePermissions("socket path contains interior NUL".to_string())
+            })?)
+        } else {
+            None
+        };
         if let Ok(meta) = std::fs::symlink_metadata(&path) {
             if meta.file_type().is_socket() {
                 std::fs::remove_file(&path)?;
@@ -589,11 +872,33 @@ impl BrokerAttachServer {
             }
         };
         let listener = UnixListener::bind(&path)?;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+        let unlink_guard = SocketPathGuard::new(&path);
+        match policy {
+            PeerAuthPolicy::SameUid => {
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+            }
+            PeerAuthPolicy::AllowUids(_) => {
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666))?;
+            }
+            PeerAuthPolicy::AllowGid(gid) => {
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+                let meta = std::fs::symlink_metadata(&path)?;
+                if meta.gid() != gid {
+                    let cpath = allow_gid_cpath.as_ref().expect("validated before bind");
+                    // SAFETY: `cpath` is a valid NUL-terminated path `CString`; `uid_t::MAX` preserves UID.
+                    if unsafe { libc::chown(cpath.as_ptr(), libc::uid_t::MAX, gid) } != 0 {
+                        return Err(AttachError::Io(std::io::Error::last_os_error()));
+                    }
+                }
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o660))?;
+            }
+        }
+        unlink_guard.disarm();
         Ok(Self {
             socket_path: path,
             listener,
             shm_fd: owned_fd,
+            policy,
             shm_size: effective_size,
             secret: redacted,
         })
@@ -606,6 +911,7 @@ impl BrokerAttachServer {
         handle_client_connection(
             stream,
             &self.secret,
+            &self.policy,
             self.shm_fd.as_raw_fd(),
             self.shm_size,
             timeout,
@@ -681,6 +987,7 @@ impl BrokerAttachServer {
                         let _ = handle_client_connection(
                             stream,
                             &self.secret,
+                            &self.policy,
                             self.shm_fd.as_raw_fd(),
                             self.shm_size,
                             Duration::from_secs(5),
@@ -700,22 +1007,36 @@ impl BrokerAttachServer {
 }
 
 impl BrokerAttachClient {
-    /// Verify local socket directory and socket permissions before connecting, authenticate peer
-    /// UID + constant-time secret, and return `(OwnedFd, shm_size)`.
+    /// Verify local socket directory and socket permissions under [`PeerAuthPolicy::SameUid`]
+    /// before connecting, authenticate peer UID + constant-time secret, and return
+    /// `(OwnedFd, shm_size)`.
     pub fn attach(
         socket_path: impl AsRef<Path>,
         secret: &[u8],
         timeout: Duration,
     ) -> Result<(OwnedFd, usize), AttachError> {
+        Self::attach_with_policy(socket_path, secret, PeerAuthPolicy::SameUid, timeout)
+    }
+
+    /// Verify local socket directory and socket permissions according to `policy` before
+    /// connecting, authenticate peer credentials via `SO_PEERCRED`/`getpeereid` + constant-time
+    /// secret, and return `(OwnedFd, shm_size)`.
+    pub fn attach_with_policy(
+        socket_path: impl AsRef<Path>,
+        secret: &[u8],
+        policy: PeerAuthPolicy,
+        timeout: Duration,
+    ) -> Result<(OwnedFd, usize), AttachError> {
         validate_timeout(timeout)?;
+        validate_policy_non_empty(&policy)?;
         let redacted = RedactedSecret::new(secret.to_vec())?;
         let path = socket_path.as_ref();
-        check_socket_security(path)?;
+        check_socket_security_with_policy(path, &policy, SecurityCheckRole::ClientAttach)?;
 
         let mut stream = UnixStream::connect(path)?;
         stream.set_read_timeout(Some(timeout))?;
         stream.set_write_timeout(Some(timeout))?;
-        verify_peer_uid(&stream)?;
+        verify_peer_creds(&stream, &policy)?;
 
         let mut frame = Vec::with_capacity(8 + redacted.bytes.len());
         frame.extend_from_slice(&HANDSHAKE_MAGIC);
@@ -727,6 +1048,13 @@ impl BrokerAttachClient {
                 return Err(AttachError::Timeout(
                     "timed out sending attach handshake".to_string(),
                 ));
+            }
+            if matches!(
+                err.kind(),
+                ErrorKind::BrokenPipe | ErrorKind::ConnectionReset
+            ) && let Err(ack_err @ AttachError::AuthFailed(_)) = recv_ack_and_fd(&stream)
+            {
+                return Err(ack_err);
             }
             return Err(AttachError::Io(err));
         }
