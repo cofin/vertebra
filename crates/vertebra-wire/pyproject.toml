@@ -5,7 +5,7 @@ build-backend = "maturin"
 [project]
 name = "vertebra-wire"
 version = "0.14.0"
-description = "Optional PostgreSQL Wire Protocol v3.0 (PGWire) and Delta Sharing REST server extension for Python."
+description = "Optional PostgreSQL Wire Protocol v3.0 (PGWire), Delta Sharing REST, and Apache Arrow Flight / Flight SQL server extension for Python."
 readme = "README.md"
 requires-python = ">=3.12"
 license = "MIT"
@@ -16,6 +16,8 @@ keywords = [
     "pgwire",
     "postgresql",
     "delta-sharing",
+    "arrow-flight",
+    "flight-sql",
     "arrow",
     "apache-arrow",
     "lakehouse",
@@ -59,7 +61,7 @@ Changelog = "https://cofin.github.io/vertebra/changelog/"
 python-source = "../../python"
 python-packages = []
 module-name = "vertebra.extensions.wire._native"
-features = ["extension-module", "pgwire", "delta-sharing"]
+features = ["extension-module", "pgwire", "delta-sharing", "flight"]
 include = [
     { path = "vertebra/extensions/wire/_native.pyi", format = ["sdist", "wheel"] },
 ]

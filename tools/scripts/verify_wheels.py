@@ -440,7 +440,14 @@ COMPANION_SPECS: dict[CompanionPackage, CompanionWheelSpec] = {
     "wire": _companion_spec(
         "wire",
         core_sentinel="vertebra/extensions/wire/__init__.py",
-        exports=("PgWireServerHandle", "DeltaSharingServerHandle", "FREE_THREADED", "GIL_USED"),
+        exports=(
+            "PgWireServerHandle",
+            "DeltaSharingServerHandle",
+            "FlightServerHandle",
+            "FlightSqlServerHandle",
+            "FREE_THREADED",
+            "GIL_USED",
+        ),
         leaked_core_attr="PgWireServerHandle",
         preinstall_probe=(
             "from vertebra.extensions.wire import ensure_native_module\n"
@@ -454,7 +461,7 @@ COMPANION_SPECS: dict[CompanionPackage, CompanionWheelSpec] = {
         ),
         postinstall_probe=(
             "assert mod.GIL_USED is False\n"
-            "assert hasattr(mod, 'PgWireServerHandle') and hasattr(mod, 'DeltaSharingServerHandle')\n"
+            "assert all(hasattr(mod, name) for name in ('PgWireServerHandle', 'DeltaSharingServerHandle', 'FlightServerHandle', 'FlightSqlServerHandle'))\n"
         ),
     ),
     "oracle": _companion_spec(

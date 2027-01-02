@@ -1,4 +1,4 @@
-"""Wire protocol servers (PGWire v3.0 and Delta Sharing REST) backed by ``vertebra-wire``."""
+"""Wire protocol servers (PGWire v3.0, Delta Sharing REST, and Arrow Flight / Flight SQL) backed by ``vertebra-wire``."""
 
 from typing import TYPE_CHECKING, Any
 
@@ -10,6 +10,13 @@ if TYPE_CHECKING:
         DeltaSharingPresignConfig,
         DeltaSharingProfile,
         DeltaSharingServer,
+    )
+    from vertebra.extensions.wire.flight import (
+        FlightAuthConfig,
+        FlightConfig,
+        FlightServer,
+        FlightSqlServer,
+        FlightTlsConfig,
     )
     from vertebra.extensions.wire.pgwire import (
         PgWireAuthConfig,
@@ -23,6 +30,11 @@ __all__ = (
     "DeltaSharingPresignConfig",
     "DeltaSharingProfile",
     "DeltaSharingServer",
+    "FlightAuthConfig",
+    "FlightConfig",
+    "FlightServer",
+    "FlightSqlServer",
+    "FlightTlsConfig",
     "PgWireAuthConfig",
     "PgWireConfig",
     "PgWireServer",
@@ -42,10 +54,18 @@ _DELTA_SHARING_EXPORTS = (
     "DeltaSharingProfile",
     "DeltaSharingServer",
 )
+_FLIGHT_EXPORTS = (
+    "FlightAuthConfig",
+    "FlightConfig",
+    "FlightServer",
+    "FlightSqlServer",
+    "FlightTlsConfig",
+)
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     **{symbol: ("vertebra.extensions.wire.pgwire", symbol) for symbol in _PGWIRE_EXPORTS},
     **{symbol: ("vertebra.extensions.wire.delta_sharing", symbol) for symbol in _DELTA_SHARING_EXPORTS},
+    **{symbol: ("vertebra.extensions.wire.flight", symbol) for symbol in _FLIGHT_EXPORTS},
 }
 
 

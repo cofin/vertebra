@@ -195,7 +195,12 @@ _IMMUTABLE_PYCLASSES: tuple[tuple[str, str], ...] = (
     *(("vertebra.db.adapters.valkey._native", cls_name) for cls_name in _VALKEY_CLASSES),
     *(
         ("vertebra.extensions.wire._native", cls_name)
-        for cls_name in ("PgWireServerHandle", "DeltaSharingServerHandle")
+        for cls_name in (
+            "PgWireServerHandle",
+            "DeltaSharingServerHandle",
+            "FlightServerHandle",
+            "FlightSqlServerHandle",
+        )
     ),
     *(
         ("vertebra.db.lake._native", cls_name)
