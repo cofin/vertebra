@@ -18,6 +18,8 @@
 //! - Direct JSON and MessagePack result encoding (`wire_encode`).
 
 #[cfg(feature = "arrow-ffi")]
+pub mod arrow_c_abi;
+#[cfg(feature = "arrow-ffi")]
 pub mod arrow_ffi;
 #[cfg(feature = "arrow-shm")]
 pub mod arrow_shm;
@@ -70,6 +72,12 @@ pub fn install_rustls_provider() {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 }
 
+#[cfg(feature = "arrow-ffi")]
+pub use arrow_c_abi::{
+    FFI_ArrowArray, FFI_ArrowArrayStream, FFI_ArrowSchema, collect_stream_to_ipc_bytes,
+    decode_ipc_bytes_to_stream, encode_batches_to_ipc_bytes, export_record_batch_ffi,
+    export_stream_ffi, import_record_batch_ffi, import_stream_ffi,
+};
 #[cfg(all(feature = "arrow-ffi", feature = "arrow-shm"))]
 pub use arrow_ffi::decode_arrow_ipc_or_vtbarrow;
 #[cfg(feature = "arrow-ffi")]
