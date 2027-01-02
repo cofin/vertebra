@@ -23,6 +23,8 @@ use pyo3::types::{PyDict, PyTuple};
 use tokio::signal;
 use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
 
 use vertebra_core::bridge::BatchBridge;
 
@@ -87,25 +89,74 @@ fn resolve_rust_log_json(vtb_format: Option<&str>) -> bool {
     vtb_format.is_some_and(|raw| raw.trim().eq_ignore_ascii_case("json"))
 }
 
-/// Install the global `tracing` subscriber on `stderr` in compact or JSON format.
-fn init_tracing() {
+#[cfg(feature = "otel-otlp")]
+type TracingGuard = Option<vertebra_http::otlp::OtlpGuard>;
+#[cfg(not(feature = "otel-otlp"))]
+type TracingGuard = ();
+
+/// Install the global `tracing` subscriber on `stderr` in compact or JSON format,
+/// optionally attaching the pure-Rust OTLP gRPC tracing layer when `--features otel-otlp`
+/// is enabled and `OTEL_EXPORTER_OTLP[_TRACES]_ENDPOINT` is configured.
+fn init_tracing() -> TracingGuard {
     let rust_log = std::env::var("RUST_LOG").ok();
     let vtb_level = std::env::var("VERTEBRA_LOG_LEVEL").ok();
     let vtb_format = std::env::var("VERTEBRA_LOG_FORMAT").ok();
     let filter_spec = build_rust_log_filter(rust_log.as_deref(), vtb_level.as_deref());
     let filter = EnvFilter::try_new(&filter_spec).unwrap_or_else(|_| EnvFilter::new("info"));
-    if resolve_rust_log_json(vtb_format.as_deref()) {
-        tracing_subscriber::fmt()
-            .with_writer(std::io::stderr)
-            .with_env_filter(filter)
-            .json()
+    let use_json = resolve_rust_log_json(vtb_format.as_deref());
+
+    #[cfg(feature = "otel-otlp")]
+    {
+        let (otlp_layer, otlp_guard) = match vertebra_http::otlp::OtlpConfig::from_env() {
+            Some(cfg) => match vertebra_http::otlp::build_otlp_layer(&cfg) {
+                Ok((layer, guard)) => (Some(layer), Some(guard)),
+                Err(err) => {
+                    eprintln!("warning: failed to initialize OTLP tracing exporter: {err}");
+                    (None, None)
+                }
+            },
+            None => (None, None),
+        };
+        let base = tracing_subscriber::registry().with(filter).with(otlp_layer);
+        if use_json {
+            base.with(
+                tracing_subscriber::fmt::layer()
+                    .with_writer(std::io::stderr)
+                    .json(),
+            )
             .init();
-    } else {
-        tracing_subscriber::fmt()
-            .with_writer(std::io::stderr)
-            .with_env_filter(filter)
-            .compact()
+        } else {
+            base.with(
+                tracing_subscriber::fmt::layer()
+                    .with_writer(std::io::stderr)
+                    .compact(),
+            )
             .init();
+        }
+        otlp_guard
+    }
+
+    #[cfg(not(feature = "otel-otlp"))]
+    {
+        if use_json {
+            tracing_subscriber::registry()
+                .with(filter)
+                .with(
+                    tracing_subscriber::fmt::layer()
+                        .with_writer(std::io::stderr)
+                        .json(),
+                )
+                .init();
+        } else {
+            tracing_subscriber::registry()
+                .with(filter)
+                .with(
+                    tracing_subscriber::fmt::layer()
+                        .with_writer(std::io::stderr)
+                        .compact(),
+                )
+                .init();
+        }
     }
 }
 
@@ -1545,8 +1596,8 @@ fn emit_fatal_error(err: &dyn std::fmt::Display) {
 }
 
 fn main() -> ExitCode {
-    init_tracing();
-    match run() {
+    let _otlp_guard = init_tracing();
+    let exit_code = match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) if err.is::<StartupFailure>() => {
             ExitCode::from(vertebra_http::workers::EXIT_STARTUP_FAILURE as u8)
@@ -1555,7 +1606,12 @@ fn main() -> ExitCode {
             emit_fatal_error(&err);
             ExitCode::FAILURE
         }
+    };
+    #[cfg(feature = "otel-otlp")]
+    if let Some(guard) = _otlp_guard {
+        guard.shutdown();
     }
+    exit_code
 }
 
 #[cfg(test)]

@@ -258,6 +258,18 @@ async fn dispatch_request(
         Some(capture_request_log_state(logger, &parts, peer_addr, secure))
     });
 
+    #[cfg(feature = "otel-otlp")]
+    let otel_span = {
+        let span = tracing::info_span!(
+            "http.server.request",
+            http.request.method = %parts.method,
+            url.path = %parts.uri.path(),
+            http.response.status_code = tracing::field::Empty,
+        );
+        crate::otlp::attach_w3c_parent(&span, extract_trace_context(&parts.headers).as_ref());
+        span
+    };
+
     let mut resp = if !inbound_host_valid {
         let mut bad = error_response(StatusCode::BAD_REQUEST, "Invalid host header");
         if parts.version == http::Version::HTTP_11 && parts.headers.contains_key(header::UPGRADE) {
@@ -266,7 +278,7 @@ async fn dispatch_request(
         }
         bad
     } else {
-        dispatch_request_inner(
+        let inner = dispatch_request_inner(
             &mut parts,
             body,
             on_upgrade,
@@ -276,9 +288,18 @@ async fn dispatch_request(
             peer_identity,
             had_forwarded_header,
             &state,
-        )
-        .await
+        );
+        #[cfg(feature = "otel-otlp")]
+        let resp = tracing::Instrument::instrument(inner, otel_span.clone()).await;
+        #[cfg(not(feature = "otel-otlp"))]
+        let resp = inner.await;
+        resp
     };
+    #[cfg(feature = "otel-otlp")]
+    otel_span.record(
+        "http.response.status_code",
+        i64::from(resp.status().as_u16()),
+    );
     apply_server_header(resp.headers_mut(), state.server_header.as_ref());
     if let Some(port) = state.http3_port {
         crate::http3::inject_alt_svc_header(

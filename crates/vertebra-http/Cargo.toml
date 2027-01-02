@@ -71,6 +71,13 @@ memchr     = { workspace = true }
 mimalloc   = { workspace = true, optional = true }
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 
+# Optional pure-Rust OpenTelemetry OTLP gRPC tracing export
+opentelemetry = { version = "0.33", default-features = false, features = ["trace"], optional = true }
+opentelemetry_sdk = { version = "0.33", default-features = false, features = ["rt-tokio", "trace"], optional = true }
+opentelemetry-otlp = { version = "0.33", default-features = false, features = ["grpc-tonic", "trace", "tls-aws-lc", "tls-webpki-roots"], optional = true }
+tracing-opentelemetry = { version = "0.34", default-features = false, optional = true }
+tonic = { workspace = true, optional = true }
+
 [target.'cfg(unix)'.dependencies]
 pprof = { version = "0.15", features = ["protobuf-codec"], optional = true }
 
@@ -82,6 +89,13 @@ tls = ["dep:rustls", "dep:tokio-rustls", "vertebra-core/rustls-provider"]
 compression = ["vertebra-core/compression"]
 http3 = ["tls", "dep:quinn", "dep:h3", "dep:h3-quinn"]
 profiling = ["dep:pprof"]
+otel-otlp = [
+    "dep:opentelemetry",
+    "dep:opentelemetry_sdk",
+    "dep:opentelemetry-otlp",
+    "dep:tracing-opentelemetry",
+    "dep:tonic",
+]
 
 [build-dependencies]
 pyo3-build-config = { workspace = true }

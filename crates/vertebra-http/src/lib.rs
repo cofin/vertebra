@@ -25,6 +25,8 @@ pub mod hmr;
 pub mod http3;
 pub mod jwks;
 pub use vertebra_core::multipart;
+#[cfg(feature = "otel-otlp")]
+pub mod otlp;
 pub mod payload;
 pub mod profile;
 pub mod pubsub;
