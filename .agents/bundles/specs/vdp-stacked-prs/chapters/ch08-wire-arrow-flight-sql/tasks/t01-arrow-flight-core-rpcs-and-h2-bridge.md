@@ -5,7 +5,7 @@ chapter_id: ch08-wire-arrow-flight-sql
 title: "Add Feature-Gated Arrow Flight Core RPCs over HTTP/2"
 description: "Wire arrow-flight and tonic server/router features behind Cargo feature flight in crates/vertebra-wire and implement all 9 core Arrow Flight RPCs over vertebra-http streaming HTTP/2 pass-through with bounded backpressure, TlsAcceptor/mTLS, JwksVerifier Bearer auth, and ArrowStreamSource."
 status: stable
-state: pending
+state: completed
 priority: P2
 verification_strategy: behavior_tdd
 worksheet_format: full
@@ -42,7 +42,10 @@ plan_revision: 2
 plan_commit: "9e85026a8"
 claimed_by: null
 claimed_at: null
-commit: null
+commit: "75203c46c"
+last_verified_commit: "75203c46c"
+last_verified_at: "2027-01-02T17:04:00Z"
+verification_evidence: "cargo check --offline -p vertebra-wire --no-default-features --features flight; cargo test --offline -p vertebra-wire --no-default-features --features flight (24/24 passed incl. loopback TLS/mTLS/JWKS/h2c/cancel)"
 sources:
   - id: root-cargo
     resource: repo:Cargo.toml
@@ -93,7 +96,7 @@ Out of scope: Flight SQL commands (`ch08:t02`), Python bindings (`ch08:t02`), an
 Reference chapter [`spec.md`](../spec.md) §2.2 for Cargo feature flags, `FlightPrincipal`, `FlightAuthProvider`, `FlightBackend`, `FlightServerConfig`, and `FlightServer`.
 
 - `Cargo.toml` & `crates/vertebra-wire/Cargo.toml`:
-  - Pin `arrow-flight` in `[workspace.dependencies]` to the exact `arrow-array` / `arrow-ipc` / `arrow-schema` workspace version from `ch01:t01`, with `default-features = false, features = ["flight-sql-experimental"]`.
+  - Pin `arrow-flight` in `[workspace.dependencies]` to the exact `arrow-array` / `arrow-ipc` / `arrow-schema` workspace version from `ch01:t01`, with `default-features = false, features = ["flight-sql"]`.
   - Add `tonic = { workspace = true, features = ["server", "router"], optional = true }`, `prost`, `prost-types`, `base64`, `arrow-ipc`, `arrow-flight`, and `"vertebra-db/arrow-ffi"` under `flight = ["dep:arrow-flight", "dep:arrow-ipc", "dep:tonic", "dep:prost", "dep:prost-types", "dep:hyper", "dep:hyper-util", "dep:http", "dep:http-body-util", "dep:base64", "vertebra-db/arrow-ffi"]` in `crates/vertebra-wire/Cargo.toml` without adding `server`/`router` to non-`flight` crates or pulling `codecs-pg`/`pyo3`.
   - Verify `Cargo.lock` resolves a single compatible `tonic` and `prost` version shared between `arrow-flight` and `vertebra-wire`.
 - `crates/vertebra-wire/src/flight/auth.rs`:
