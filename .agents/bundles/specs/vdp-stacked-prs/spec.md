@@ -25,8 +25,8 @@ chapters:
   - ch14-cdc-durable-checkpoints
   - ch15-ords-clean-break-and-api
   - ch16-datafusion-federation
-current_chapter: ch01-optional-pyo3-and-upgrades
-current_task: null
+current_chapter: ch02-arrow-stream-and-c-abi
+current_task: "ch02:t01"
 parent_flow: null
 chapter_id: null
 planning_status: complete
@@ -34,13 +34,16 @@ depends_on_chapters: []
 replan_trigger: null
 plan_revision: 2
 plan_commit: "9e85026a8"
-last_verified_checkpoint: "22cbf824e"
-last_reviewed_chapter: null
-last_reviewed_commit: null
+last_verified_checkpoint: "8a596db46"
+last_reviewed_chapter: ch01-optional-pyo3-and-upgrades
+last_reviewed_commit: "8a596db46"
 generated:
   by: "flow/0.30.1"
   at: "2027-01-01T22:28:00Z"
 verified:
+  - by: "agent:code-reviewer"
+    at: "2027-01-02T00:43:00Z"
+    commit: "8a596db46"
   - by: "agent:spec-reviewer"
     at: "2027-01-01T23:21:01Z"
     commit: "9e85026a8"
@@ -367,7 +370,7 @@ Status: `[1/39 files documented]` (each owning chapter updates its corresponding
 
 ## 5. Implementation Plan
 
-- [~] `ch01-optional-pyo3-and-upgrades` — Upgrade dependencies and make `pyo3` optional across all driver and storage crates (`chapters/ch01-optional-pyo3-and-upgrades/spec.md`)
+- [x] [8a596db] `ch01-optional-pyo3-and-upgrades` — Upgrade dependencies and make `pyo3` optional across all driver and storage crates (`chapters/ch01-optional-pyo3-and-upgrades/spec.md`)
 - [ ] `ch02-arrow-stream-and-c-abi` — Add `ArrowStreamSource`, Arrow C Data Interface, and OLAP broker capsule parity (`chapters/ch02-arrow-stream-and-c-abi/spec.md`)
 - [ ] `ch03-streaming-arrow-wire-vre2` — Lift streaming `ArrowWireTranscoder`, zero-copy `ArrowCursor`, and >64 MiB `VRE2` streaming (`chapters/ch03-streaming-arrow-wire-vre2/spec.md`)
 - [ ] `ch04-ipc-cross-uid-slab-dbrpc` — Add cross-UID broker attach, `ArrowSlabRing` with spill fallback, and cross-process DBRPC (`chapters/ch04-ipc-cross-uid-slab-dbrpc/spec.md`)
@@ -396,9 +399,9 @@ Reserve slow release gates (full workspace tests, wheel isolation verification, 
 
 ## 6. Current State & Remaining Plan Snapshot
 
-- **State**: `active` (`status: stable`, `plan_revision: 2`, `plan_commit: "9e85026a8"`, `last_verified_checkpoint: "22cbf824e"`).
-- **Progress**: `ch01-optional-pyo3-and-upgrades` (`4/4` tasks implemented and verified on `feat/vdp-ch01-optional-pyo3`; awaiting independent Chapter 1 review before advancing to Wave 2).
-- **Next Active Chapter**: `ch01-optional-pyo3-and-upgrades` (complete independent review and closeout, then unblock Wave 2: `ch02`, `ch05`, `ch06`, `ch09`).
+- **State**: `active` (`status: stable`, `plan_revision: 2`, `plan_commit: "9e85026a8"`, `last_verified_checkpoint: "8a596db46"`, `last_reviewed_chapter: ch01-optional-pyo3-and-upgrades`, `last_reviewed_commit: "8a596db46"`).
+- **Progress**: `1/16` chapters completed (`ch01-optional-pyo3-and-upgrades` `#718` implemented, verified, and independently reviewed at `8a596db46`); `15` chapters remain (`ch02`–`ch16`).
+- **Next Active Chapter**: `ch02-arrow-stream-and-c-abi` (Wave 2 unblocked: `ch02`, `ch05`, `ch06`, `ch09`).
 
 [^root-pyproject]: `pyproject.toml` — Root `vertebra-core` manifest, extras, and tool configuration.
 [^server-pyproject]: `crates/vertebra-http/pyproject.toml` — `vertebra-server` package manifest and wheel include/exclude boundaries.

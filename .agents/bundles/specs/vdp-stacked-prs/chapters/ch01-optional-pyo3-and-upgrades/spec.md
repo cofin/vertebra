@@ -6,7 +6,7 @@ chapter_id: ch01-optional-pyo3-and-upgrades
 title: "Chapter 1: Dependency Upgrades & Optional PyO3 (#718)"
 description: "Upgrade Python, Rust, and TypeScript workspace dependencies first, extract pure-Rust vertebra_core::runtime, migrate next_shm_name, and make pyo3 optional across vertebra-storage and all 14 database driver crates."
 status: stable
-state: active
+state: completed
 planning_quality: standard
 planning_degraded_reason: null
 planning_status: complete
@@ -15,12 +15,15 @@ replan_trigger: null
 plan_revision: 2
 plan_commit: "9e85026a8"
 current_task: null
-last_verified_checkpoint: "22cbf824e"
-last_reviewed_commit: null
+last_verified_checkpoint: "8a596db46"
+last_reviewed_commit: 8a596db46
 generated:
   by: "flow/0.30.1"
   at: "2027-01-01T22:30:00Z"
 verified:
+  - by: "agent:code-reviewer"
+    at: "2027-01-02T00:43:00Z"
+    commit: "8a596db46"
   - by: "agent:spec-reviewer"
     at: "2027-01-01T23:21:01Z"
     commit: "9e85026a8"
@@ -172,10 +175,10 @@ Status: [2/2 files documented]
 
 ## 5. Implementation Plan
 
-- [x] [4157e3309] `ch01:t01` — Upgrade Python, Rust, and TypeScript dependencies and probe upstream driver capabilities (`tasks/t01-upgrade-workspace-dependencies.md`)
-- [x] [de7a848cb] `ch01:t02` — Extract pure-Rust `vertebra_core::runtime`, `vertebra_db::{plan_cache,sync_util,errors}`, and migrate `next_shm_name` call sites (`tasks/t02-extract-pure-rust-runtime-and-shm-names.md`)
-- [x] [8ef5d9b51] `ch01:t03` — Make `pyo3` optional across `vertebra-storage` and all 14 database driver crates (`tasks/t03-make-pyo3-optional-in-drivers-and-storage.md`)
-- [x] [22cbf824e] `ch01:t04` — Add pure-Rust zero-`libpython` integration verification and update `tech-stack.md` (`tasks/t04-pure-rust-link-verification-and-docs.md`)
+- [x] [4157e33] `ch01:t01` — Upgrade Python, Rust, and TypeScript dependencies and probe upstream driver capabilities (`tasks/t01-upgrade-workspace-dependencies.md`)
+- [x] [de7a848] `ch01:t02` — Extract pure-Rust `vertebra_core::runtime`, `vertebra_db::{plan_cache,sync_util,errors}`, and migrate `next_shm_name` call sites (`tasks/t02-extract-pure-rust-runtime-and-shm-names.md`)
+- [x] [8ef5d9b] `ch01:t03` — Make `pyo3` optional across `vertebra-storage` and all 14 database driver crates (`tasks/t03-make-pyo3-optional-in-drivers-and-storage.md`)
+- [x] [22cbf82] `ch01:t04` — Add pure-Rust zero-`libpython` integration verification and update `tech-stack.md` (`tasks/t04-pure-rust-link-verification-and-docs.md`)
 
 ### Fast Chapter Gate (`< 60s`)
 
@@ -189,9 +192,9 @@ Reserve slow PR-closeout verification (full workspace lint/tests, all companion 
 
 ## 6. Current State & Remaining Plan Snapshot
 
-- **State**: `active` (`status: stable`, `plan_revision: 2`, `plan_commit: "9e85026a8"`, `last_verified_checkpoint: "22cbf824e"`).
-- **Progress**: `4/4` tasks implemented and verified (`ch01:t01` through `ch01:t04`); `2/2` documentation targets updated (`tech-stack.md`, `planner-notes.md`).
-- **Next Action**: Run independent Chapter 1 code and quality review over `feat/vdp-plan..HEAD` and stamp `last_reviewed_commit`.
+- **State**: `completed` (`status: stable`, `plan_revision: 2`, `plan_commit: "9e85026a8"`, `last_verified_checkpoint: "8a596db46"`, `last_reviewed_commit: "8a596db46"`).
+- **Progress**: `4/4` tasks implemented, verified, and independently reviewed (`ch01:t01` through `ch01:t04`); `2/2` documentation targets updated (`tech-stack.md`, `planner-notes.md`).
+- **Next Action**: Wave 2 chapters (`ch02`, `ch05`, `ch06`, `ch09`) are unblocked; proceed to `/flow implement vdp-stacked-prs`.
 
 [^root-cargo]: `Cargo.toml` — Workspace crate pins and Arrow 60.3.0 dependency declarations.
 [^root-pyproject]: `pyproject.toml` — Python package extras, dependency groups, and tool config.
