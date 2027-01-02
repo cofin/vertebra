@@ -60,8 +60,14 @@ sources:
     resource: repo:crates/vertebra-sqlite/src/worker.rs::schema_epoch
     title: SQLite schema invalidation
   - id: plan-cache
-    resource: repo:crates/vertebra-db/src/py_cursor.rs::PlanLruCache
+    resource: repo:crates/vertebra-db/src/plan_cache.rs::PlanLruCache
     title: Bounded query plans
+  - id: src-vertebra-db-src-sync-util-rs
+    resource: repo:crates/vertebra-db/src/sync_util.rs::lock_state
+    title: Pure-Rust poison-recovering mutex lock helper
+  - id: src-vertebra-db-src-errors-rs
+    resource: repo:crates/vertebra-db/src/errors.rs::DbErrorClass
+    title: Pure-Rust DbErrorClass and SQLSTATE classification helpers
   - id: blocking-db
     resource: repo:crates/vertebra-core/src/py_async/mod.rs::spawn_blocking_completion
     title: Blocking tasks and loop completion
@@ -97,7 +103,7 @@ sources:
     title: Shared Python bytes, bytearray, and C-contiguous buffer extraction helpers
   - id: src-vertebra-db-src-py-cursor-rs
     resource: repo:crates/vertebra-db/src/py_cursor.rs
-    title: Shared PEP 249 buffered cursor state, execution guards, lock recovery, and tuple converters
+    title: Shared PEP 249 buffered cursor state, execution guards, and tuple converters (re-exporting pure-Rust plan_cache and sync_util)
   - id: src-vertebra-resp-src-py-commands-rs
     resource: repo:crates/vertebra-resp/src/py_commands.rs
     title: Shared PyO3 RESP command builders, executors, and reply converters for Redis and Valkey
@@ -280,7 +286,7 @@ BigQuery ([`object_tables.py`](../../../../../python/vertebra/db/adapters/bigque
 
 - **Transport & Error Normalization**: [`connection.rs`](../../../../../crates/vertebra-db/src/connection.rs)[^src-vertebra-db-src-connection-rs] normalizes TCP, `rustls`, Unix socket, Cloud SQL `:3307`, and AlloyDB `:5433` streams with `is_transient()` and SQLSTATE mapping. Canonical `DatabaseError` and cloud exception types live in [`errors.rs`](../../../../../crates/vertebra-py/src/errors.rs)[^src-vertebra-py-src-errors-rs], and Protobuf v3 wire helpers live in [`proto.rs`](../../../../../crates/vertebra-core/src/proto.rs)[^src-vertebra-core-src-proto-rs].
 - **Completion Drainers, Arrow SHM & Shared Arrow FFI**: [`py_async.rs`](../../../../../crates/vertebra-db/src/py_async.rs)[^src-vertebra-db-src-py-async-rs] attaches per-extension `AsyncCompletionQueue` drainers, maps worker panics to `TaskPanicError`, ties Python future cancellation to Tokio `AbortHandle` or cancel hooks, and wraps [`ShmRegion`](../../../../../crates/vertebra-core/src/shm.rs)[^src-vertebra-core-src-shm-rs] ownership in `vertebra.ShmCapsule`. [`arrow_shm.rs`](../../../../../crates/vertebra-db/src/arrow_shm.rs)[^src-vertebra-db-src-arrow-shm-rs] writes `VTBARROW` IPC frames. In `select_to_arrow`, the DuckDB, Db2, MySQL, SQL Server, and Sybase clients return inline Arrow IPC when a result has fewer than `threshold_rows` rows and less than 64 KiB of IPC bytes, and use shared memory otherwise. The Python drivers default to 256 rows, and the native default of `0` always uses shared memory. `ThresholdArrowBatchWriter` applies both limits while Db2, MySQL, SQL Server, and Sybase write batches, and `construct_py_arrow_delivery` in `py_async.rs` builds the matching cursor. For shared-memory cursors, `ArrowCursor.release()`, `close()`, `__exit__()`, and `Drop` unlink the segment. [`arrow_ffi.rs`](../../../../../crates/vertebra-db/src/arrow_ffi.rs)[^src-vertebra-db-src-arrow-ffi-rs] centralizes `ArrowFfiInput`, `vertebra_db::arrow_ffi::decode_arrow_ipc`, `vertebra_db::arrow_ffi::decode_arrow_ipc_or_vtbarrow`, `record_batch_logical_memory_size`, `resolve_column_indices`, `project_record_batch`, `unpack_dictionary_batch`, and `try_extract_arrow_ffi` (paired with `is_arrow_bulk_input` in `vertebra.db.arrow`), enabling direct Arrow C Data Interface streaming (`__arrow_c_stream__`, `__arrow_c_array__`, `PyCapsule`) and once-per-batch columnar ingestion across PostgreSQL, Oracle (`BindParameters::Arrow` + chunked `execute_batch`), DuckDB (streaming `Appender::append_record_batch` + `Arc<Vec<RecordBatch>>` savepoint journal), MySQL (reused prepared statement + 65,535-placeholder chunk clamp), MSSQL (native TDS binary `Numeric` `Decimal128`), SQLite (optional `columns`, `sqlite_temp_master`, nested `SAVEPOINT`), BigQuery, and Spanner.
-- **Shared PyO3 Driver Helpers (`vertebra-db`, `vertebra-resp`)**: [`vertebra_db::py_bytes`](../../../../../crates/vertebra-db/src/py_bytes.rs)[^src-vertebra-db-src-py-bytes-rs] provides `copy_bytes_like` (with critical-section `bytearray` locking for free-threaded Python) and `copy_contiguous_buffer`. [`vertebra_db::py_cursor`](../../../../../crates/vertebra-db/src/py_cursor.rs)[^src-vertebra-db-src-py-cursor-rs] provides `BufferedCursorState`, `PlanLruCache`, `build_description_7tuple`, `vertebra_db::py_cursor::{BufferedExecutingGuard, CursorResultState, lock_state, rows_to_tuples}`, paired with `vertebra_db::civil::civil_from_days` and `vertebra_db::sql_text::strip_leading_sql_comments`. [`vertebra_resp::py_commands`](../../../../../crates/vertebra-resp/src/py_commands.rs)[^src-vertebra-resp-src-py-commands-rs] centralizes PyO3 RESP command builders, executors, and reply converters shared by `vertebra-redis` and `vertebra-valkey`.
+- **Shared Driver Helpers (`vertebra-db`, `vertebra-resp`)**: Unconditional pure-Rust modules in `vertebra-db` provide [`plan_cache`](../../../../../crates/vertebra-db/src/plan_cache.rs)[^plan-cache] (`PlanLruCache`, `ShardedPlanCache`), [`sync_util`](../../../../../crates/vertebra-db/src/sync_util.rs)[^src-vertebra-db-src-sync-util-rs] (`lock_state`), [`errors`](../../../../../crates/vertebra-db/src/errors.rs)[^src-vertebra-db-src-errors-rs] (`DbErrorClass`, `SqlStateCategory`, `classify_sqlstate`), `vertebra_db::civil::civil_from_days`, and `vertebra_db::sql_text::strip_leading_sql_comments`. When `pyo3` is enabled, [`vertebra_db::py_bytes`](../../../../../crates/vertebra-db/src/py_bytes.rs)[^src-vertebra-db-src-py-bytes-rs] provides `copy_bytes_like` (with critical-section `bytearray` locking for free-threaded Python) and `copy_contiguous_buffer`, [`vertebra_db::py_cursor`](../../../../../crates/vertebra-db/src/py_cursor.rs)[^src-vertebra-db-src-py-cursor-rs] provides `BufferedCursorState`, `build_description_7tuple`, `BufferedExecutingGuard`, `CursorResultState`, and `rows_to_tuples` (re-exporting `PlanLruCache`, `ShardedPlanCache`, and `lock_state`), and [`vertebra_resp::py_commands`](../../../../../crates/vertebra-resp/src/py_commands.rs)[^src-vertebra-resp-src-py-commands-rs] centralizes PyO3 RESP command builders, executors, and reply converters shared by `vertebra-redis` and `vertebra-valkey`.
 - **Missing Dependency Guards**: [`ensure_module`](../../../../../python/vertebra/utils/module_loader.py)[^src-module-loader] raises `MissingDependencyError` with `install_package="vertebra-core[<extra>]"` for companion wheels (or the standalone package name for app-provided libraries), verified by AST scanning in [`check_extras.py`](../../../../../tools/scripts/check_extras.py)[^src-packaging-extras-gate].
 - **Cloud Dialers**: [`db/cloud/_common.py`](../../../../../python/vertebra/db/cloud/_common.py)[^src-dialer-base-py] (`_BaseGCPDialer`, `EphemeralCertBundle`) shares ephemeral certificate refresh, native ECDSA P-384 keygen, verified TLS 1.3 mTLS, IAM propagation, and jittered exponential retries (`connector_retry_count=3`, `0.5s`–`5.0s`) across Cloud SQL, AlloyDB, and SQL configs. [`aws.py`](../../../../../python/vertebra/db/cloud/aws.py)[^src-dialer-aws-py] and [`azure.py`](../../../../../python/vertebra/db/cloud/azure.py)[^src-dialer-azure-py] provide `verify-full` TLS contexts (defaulting AWS RDS to the bundled 114-cert `aws_rds_root_ca_pem()`) and `connection_kwargs()`.
 
@@ -300,7 +306,9 @@ CockroachDB (`--cluster=<id>`, `SAVEPOINT cockroach_restart`, `RESET ALL`) is co
 [^src-vertebra-db-src-connection-rs]: `crates/vertebra-db/src/connection.rs` — TransportStream, TlsMode, EndpointTarget, and Connection traits.
 [^src-vertebra-db-src-py-async-rs]: `crates/vertebra-db/src/py_async.rs` — Per-extension event-loop completion drainer and ShmCapsule bridge.
 [^src-vertebra-db-src-py-bytes-rs]: `crates/vertebra-db/src/py_bytes.rs` — Shared Python `bytes`, `bytearray`, and C-contiguous buffer extraction helpers.
-[^src-vertebra-db-src-py-cursor-rs]: `crates/vertebra-db/src/py_cursor.rs` — Shared PEP 249 buffered cursor state, execution guards, lock recovery, and tuple converters.
+[^src-vertebra-db-src-py-cursor-rs]: `crates/vertebra-db/src/py_cursor.rs` — Shared PEP 249 buffered cursor state, execution guards, and tuple converters (re-exporting pure-Rust `plan_cache` and `sync_util`).
+[^src-vertebra-db-src-sync-util-rs]: `crates/vertebra-db/src/sync_util.rs::lock_state` — Pure-Rust poison-recovering mutex lock helper.
+[^src-vertebra-db-src-errors-rs]: `crates/vertebra-db/src/errors.rs::DbErrorClass` — Pure-Rust `DbErrorClass` and SQLSTATE classification helpers.
 [^src-vertebra-resp-src-py-commands-rs]: `crates/vertebra-resp/src/py_commands.rs` — Shared PyO3 RESP command builders, executors, and reply converters for Redis and Valkey.
 [^src-vertebra-db-src-dialer-rs]: `crates/vertebra-db/src/dialer.rs` — Cloud SQL, AlloyDB, AWS RDS, Aurora DSQL, and Azure Entra dialers plus AWS RDS Root CAs.
 [^src-dialer-base-py]: `python/vertebra/db/cloud/_common.py` — Shared `_BaseGCPDialer`, `EphemeralCertBundle`, and `VALID_GCP_IP_TYPES` primitives.
@@ -342,7 +350,7 @@ CockroachDB (`--cluster=<id>`, `SAVEPOINT cockroach_restart`, `RESET ALL`) is co
 [^duck-reuse]: `crates/vertebra-duckdb/src/exec.rs::prepare_cached` — DuckDB cached statements.
 [^duck-options]: `python/vertebra/db/adapters/duckdb/config.py` — DuckDB extension and statement-cache defaults.
 [^sqlite-epoch]: `crates/vertebra-sqlite/src/worker.rs::schema_epoch` — SQLite schema invalidation.
-[^plan-cache]: `crates/vertebra-db/src/py_cursor.rs::PlanLruCache` — Bounded query plans.
+[^plan-cache]: `crates/vertebra-db/src/plan_cache.rs::PlanLruCache` — Bounded query plans.
 [^blocking-db]: `crates/vertebra-core/src/py_async/mod.rs::spawn_blocking_completion` — Blocking tasks and loop completion.
 [^queue-dialect]: `python/vertebra/db/driver/sql_queue.py::SqlQueueDialect` — SQL queue dialects.
 [^pg-uuid]: `crates/vertebra-postgres/src/python_values.rs` — PostgreSQL value projection.

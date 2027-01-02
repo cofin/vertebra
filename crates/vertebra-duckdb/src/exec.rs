@@ -8,11 +8,11 @@ use duckdb::{CachedStatement, Connection, Statement, params_from_iter};
 use vertebra_db::arrow_ffi::{
     ArrowFfiInput, decode_arrow_ipc_or_vtbarrow, project_record_batch, resolve_column_indices,
 };
+use vertebra_db::arrow_shm::next_shm_name;
 use vertebra_db::arrow_shm::{
     ArrowIpcDelivery, ShmArrowBatchWriter, write_batches_to_shm_ipc,
     write_batches_to_shm_unregistered, write_shm_arrow_region_unregistered,
 };
-use vertebra_db::py_broker::next_shm_name;
 
 use crate::errors::DuckDBClientError;
 use crate::inner::{

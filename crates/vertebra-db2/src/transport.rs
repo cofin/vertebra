@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use vertebra_db::install_rustls_provider;
-use vertebra_db::py_async::db_runtime_handle;
+use vertebra_db::runtime::db_runtime_handle;
 use vertebra_db::temp_secret::TempSecretFile;
 
 use crate::config::{Db2AuthMethod, Db2ClientConfig, Db2SecmecMode, Db2TokenSource};

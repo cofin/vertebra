@@ -1936,6 +1936,7 @@ pub(crate) mod test_support {
         pub(super) commit_precommit_retries: usize,
     }
 
+    #[cfg(feature = "pyo3")]
     impl LazyWireState {
         pub(crate) fn begin_count(&self) -> usize {
             self.begin_requests.len()

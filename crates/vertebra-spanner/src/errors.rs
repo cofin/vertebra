@@ -3,13 +3,18 @@
 //! Resolves `GoogleCloudAuthError`, `SpannerError`, and `SpannerAbortedError` via
 //! `vertebra_db::py_errors` so Python callers catch the exact shared exception hierarchy.
 
+#[cfg(feature = "pyo3")]
 use pyo3::prelude::*;
+#[cfg(feature = "pyo3")]
 use pyo3::types::PyType;
+#[cfg(feature = "pyo3")]
 use vertebra_db::gcp::{GcpErrorInfo, gax_error_info};
+#[cfg(feature = "pyo3")]
 use vertebra_db::py_errors::{DbPyExceptionTypes, instantiate_gcp_exc, resolve_db_exceptions};
 
 use crate::client::SpannerError;
 
+#[cfg(feature = "pyo3")]
 fn select_spanner_type(types: &DbPyExceptionTypes, code: i32) -> &Py<PyType> {
     match code {
         10 => &types.spanner_aborted,
@@ -18,6 +23,7 @@ fn select_spanner_type(types: &DbPyExceptionTypes, code: i32) -> &Py<PyType> {
     }
 }
 
+#[cfg(feature = "pyo3")]
 fn spanner_error_with(py: Python<'_>, types: &DbPyExceptionTypes, err: SpannerError) -> PyErr {
     let info = match err {
         SpannerError::InvalidArgument(msg) => GcpErrorInfo::new(3, msg),
@@ -53,6 +59,7 @@ impl From<vertebra_db::gcp::StrictTlsConfigError> for SpannerError {
 }
 
 /// Convert a native [`SpannerError`] into a typed Python `SpannerError` / `SpannerAbortedError` / `GoogleCloudAuthError`.
+#[cfg(feature = "pyo3")]
 pub fn spanner_error_to_py(py: Python<'_>, err: SpannerError) -> PyErr {
     match resolve_db_exceptions(py) {
         Ok(types) => spanner_error_with(py, types, err),
@@ -60,7 +67,7 @@ pub fn spanner_error_to_py(py: Python<'_>, err: SpannerError) -> PyErr {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "pyo3"))]
 mod tests {
     use google_cloud_gax::error::rpc::{Code, Status, StatusDetails};
     use pyo3::prelude::*;

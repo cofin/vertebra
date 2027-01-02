@@ -4,7 +4,7 @@ flow_id: vdp-stacked-prs
 title: "Vertebra Data Platform Stacked PRs (#718-#737)"
 description: "Master stacked-PR roadmap resolving all 20 open Vertebra issues across pure-Rust drivers, Arrow streaming and C ABI, IPC, HTTP/2, storage signing, vertebra-wire, Snowflake, vertebra-lake, Oracle, BigQuery, MSSQL, CDC, ORDS, and DataFusion."
 status: stable
-state: planned
+state: active
 planning_quality: standard
 planning_degraded_reason: null
 has_chapters: true
@@ -25,8 +25,8 @@ chapters:
   - ch14-cdc-durable-checkpoints
   - ch15-ords-clean-break-and-api
   - ch16-datafusion-federation
-current_chapter: ch01-optional-pyo3-and-upgrades
-current_task: "ch01:t01"
+current_chapter: ch02-arrow-stream-and-c-abi
+current_task: "ch02:t01"
 parent_flow: null
 chapter_id: null
 planning_status: complete
@@ -34,13 +34,16 @@ depends_on_chapters: []
 replan_trigger: null
 plan_revision: 2
 plan_commit: "9e85026a8"
-last_verified_checkpoint: null
-last_reviewed_chapter: null
-last_reviewed_commit: null
+last_verified_checkpoint: "b28f0f11b"
+last_reviewed_chapter: ch01-optional-pyo3-and-upgrades
+last_reviewed_commit: "b28f0f11b"
 generated:
   by: "flow/0.30.1"
   at: "2027-01-01T22:28:00Z"
 verified:
+  - by: "agent:code-reviewer"
+    at: "2027-01-02T00:43:00Z"
+    commit: "b28f0f11b"
   - by: "agent:spec-reviewer"
     at: "2027-01-01T23:21:01Z"
     commit: "9e85026a8"
@@ -55,8 +58,8 @@ sources:
     resource: repo:Cargo.toml
     title: "Rust workspace members, Arrow 60.3.0 pins, and shared dependencies"
   - id: core-runtime
-    resource: repo:crates/vertebra-core/src/py_async/runtime.rs::RuntimeConfig
-    title: "Pure-Rust Tokio runtime holder currently nested under py_async"
+    resource: repo:crates/vertebra-core/src/runtime.rs::RuntimeConfig
+    title: "Pure-Rust Tokio runtime holder under feature = runtime"
   - id: core-broker-attach
     resource: repo:crates/vertebra-core/src/broker_attach/unix.rs::verify_peer_uid
     title: "Unix UDS SCM_RIGHTS broker attachment and peer credential checks"
@@ -164,7 +167,7 @@ This master roadmap organizes all 20 issues plus a baseline dependency refresh i
 
 | Track / Area | Files Examined (`path::Symbol`) | Public Interface & Dependency Category | Affected Docs & OKF Chapters |
 | --- | --- | --- | --- |
-| **Core Runtime, PyO3 & Arrow ABI** (`ch01`–`ch03`) | `crates/vertebra-core/src/py_async/runtime.rs::RuntimeConfig`, `crates/vertebra-db/src/{arrow_ffi.rs::ArrowFfiInput,arrow_shm.rs::ThresholdArrowBatchWriter,connection.rs::CancelHandle,wire_encode.rs::RowWireEncoder}`, `crates/vertebra-py/src/{response.rs::snapshot_or_share,db/arrow_wire.rs::ArrowRows}`, `crates/vertebra-core/src/transport/ring_pair/tiered.rs::TieredRingSet`, `python/vertebra/extensions/broker/engines.py::BrokerEngineDiscovery` | In-process (`vertebra_core::runtime`, `ArrowStreamSource`, `ArrowWireTranscoder`, `FFI_ArrowArrayStream`); Local-substitutable (`TieredRingSet`, `ShmRegion`, `GenericBrokerEngine`). | `knowledge/domains/data/database-drivers-and-dialers.md`, `broker-and-shm-leases.md`, `decisions/adr-010-direct-db-to-http-data-plane.md`, `product/tech-stack.md` |
+| **Core Runtime, PyO3 & Arrow ABI** (`ch01`–`ch03`) | `crates/vertebra-core/src/runtime.rs::RuntimeConfig`, `crates/vertebra-db/src/{arrow_ffi.rs::ArrowFfiInput,arrow_shm.rs::ThresholdArrowBatchWriter,connection.rs::CancelHandle,wire_encode.rs::RowWireEncoder}`, `crates/vertebra-py/src/{response.rs::snapshot_or_share,db/arrow_wire.rs::ArrowRows}`, `crates/vertebra-core/src/transport/ring_pair/tiered.rs::TieredRingSet`, `python/vertebra/extensions/broker/engines.py::BrokerEngineDiscovery` | In-process (`vertebra_core::runtime`, `ArrowStreamSource`, `ArrowWireTranscoder`, `FFI_ArrowArrayStream`); Local-substitutable (`TieredRingSet`, `ShmRegion`, `GenericBrokerEngine`). | `knowledge/domains/data/database-drivers-and-dialers.md`, `broker-and-shm-leases.md`, `decisions/adr-010-direct-db-to-http-data-plane.md`, `product/tech-stack.md` |
 | **IPC & HTTP Runtime** (`ch04`, `ch05`) | `crates/vertebra-core/src/{broker_attach/unix.rs::verify_peer_uid,shm/unix.rs,dbrpc/mod.rs}`, `crates/vertebra-http/src/{server.rs::ServerState,health.rs::HealthEndpoint,config/mod.rs::ServerConfig,response/mod.rs::dispatch_routed_request,tls.rs::TlsAcceptor,grpc.rs}` | Local-substitutable (Unix UDS `SCM_RIGHTS`, `memfd`, `/dev/shm` spill, loopback HTTP/2 + OTLP collector); In-process (`HealthState`, `PeerAuthPolicy`, `ResponseBody`). | `knowledge/architecture/ipc/ring-buffers-and-shm.md`, `architecture/http/ingress-and-routing.md`, `domains/telemetry/logging-tracing-and-genai.md`, `docs/usage/server-and-workers.md` |
 | **Storage Signing & `vertebra-wire`** (`ch06`–`ch08`) | `crates/vertebra-storage/src/{signing.rs::S3SignConfig,oci.rs::OciObjectStore}`, `crates/vertebra-postgres/src/{arrow/import/encoder.rs::BoundBatchEncoder,codecs/numeric.rs,codecs/temporal.rs,types.rs}`, `crates/vertebra-http/src/{tls.rs,jwks.rs}`, `tools/scripts/{verify_wheels.py,_wheel_verify.py,check_extras.py}` | External boundary (STS, Entra UDK, OCI PAR HTTP mocks); Local-substitutable (loopback PGWire, Delta Sharing REST, Arrow Flight HTTP/2). | `knowledge/domains/storage/object-storage.md`, `domains/extensions/wire-protocols.md` (new), `domains/frontend/packaging-and-pgo.md`, `docs/usage/storage.md`, `docs/usage/storage-auth-and-signing.md`, `docs/usage/wire-protocols.md` (new) |
 | **Oracle, BigQuery, MSSQL, Snowflake & Lakehouse** (`ch09`–`ch13`) | `crates/vertebra-oracle/src/{client/worker/session.rs::WorkerSession,dialer.rs,config.rs}`, `crates/vertebra-bigquery/src/{client.rs::BigQueryClient,codec.rs,arrow_ipc.rs}`, `crates/vertebra-mssql/src/{arrow_export.rs::rows_to_record_batch,bulk_load.rs}`, `crates/vertebra-databricks/`, `python/vertebra/db/registry.py` | Remote-owned (Oracle, BigQuery, MSSQL, Snowflake, Iceberg REST Catalog) tested via wire/HTTP mocks and conformance suites; Local-substitutable (DuckLake SQLite/DuckDB + local/memory object store). | `knowledge/domains/data/{database-drivers-and-dialers.md,gcp-bigquery-and-spanner-drivers.md,database-driver-limitations.md,lakehouse.md}`, `docs/usage/lakehouse.md` (new) |
@@ -300,7 +303,7 @@ Wave 4:  ├── ch08 (#737 vertebra-wire Arrow Flight + Flight SQL)        [a
 
 ## 3. Documentation & OKF Knowledge Plan
 
-Status: `[0/39 files documented]` (each owning chapter updates its corresponding user docs, skills, and OKF chapters in present tense before chapter review):
+Status: `[1/39 files documented]` (each owning chapter updates its corresponding user docs, skills, and OKF chapters in present tense before chapter review):
 
 | Target File | Kind | Owning Chapter | Summary of Update |
 | --- | --- | --- | --- |
@@ -367,7 +370,7 @@ Status: `[0/39 files documented]` (each owning chapter updates its corresponding
 
 ## 5. Implementation Plan
 
-- [ ] `ch01-optional-pyo3-and-upgrades` — Upgrade dependencies and make `pyo3` optional across all driver and storage crates (`chapters/ch01-optional-pyo3-and-upgrades/spec.md`)
+- [x] [b28f0f11b] `ch01-optional-pyo3-and-upgrades` — Upgrade dependencies and make `pyo3` optional across all driver and storage crates (`chapters/ch01-optional-pyo3-and-upgrades/spec.md`)
 - [ ] `ch02-arrow-stream-and-c-abi` — Add `ArrowStreamSource`, Arrow C Data Interface, and OLAP broker capsule parity (`chapters/ch02-arrow-stream-and-c-abi/spec.md`)
 - [ ] `ch03-streaming-arrow-wire-vre2` — Lift streaming `ArrowWireTranscoder`, zero-copy `ArrowCursor`, and >64 MiB `VRE2` streaming (`chapters/ch03-streaming-arrow-wire-vre2/spec.md`)
 - [ ] `ch04-ipc-cross-uid-slab-dbrpc` — Add cross-UID broker attach, `ArrowSlabRing` with spill fallback, and cross-process DBRPC (`chapters/ch04-ipc-cross-uid-slab-dbrpc/spec.md`)
@@ -396,14 +399,14 @@ Reserve slow release gates (full workspace tests, wheel isolation verification, 
 
 ## 6. Current State & Remaining Plan Snapshot
 
-- **State**: `planned` (`status: stable`, `plan_revision: 2`, `plan_commit: "9e85026a8"`).
-- **Progress**: `0/16` chapters completed (`0/20` GitHub issues closed).
-- **Next Active Chapter**: `ch01-optional-pyo3-and-upgrades` (`ch01:t01` — upgrade workspace dependencies and drivers, then make `pyo3` optional across all driver and storage crates).
+- **State**: `active` (`status: stable`, `plan_revision: 2`, `plan_commit: "9e85026a8"`, `last_verified_checkpoint: "b28f0f11b"`, `last_reviewed_chapter: ch01-optional-pyo3-and-upgrades`, `last_reviewed_commit: "b28f0f11b"`).
+- **Progress**: `1/16` chapters completed (`ch01-optional-pyo3-and-upgrades` `#718` implemented, verified, and independently reviewed at `b28f0f11b`); `15` chapters remain (`ch02`–`ch16`).
+- **Next Active Chapter**: `ch02-arrow-stream-and-c-abi` (Wave 2 unblocked: `ch02`, `ch05`, `ch06`, `ch09`).
 
 [^root-pyproject]: `pyproject.toml` — Root `vertebra-core` manifest, extras, and tool configuration.
 [^server-pyproject]: `crates/vertebra-http/pyproject.toml` — `vertebra-server` package manifest and wheel include/exclude boundaries.
 [^root-cargo]: `Cargo.toml` — Rust workspace members, Arrow 60.3.0 pins, and shared dependencies.
-[^core-runtime]: `crates/vertebra-core/src/py_async/runtime.rs::RuntimeConfig` — Pure-Rust Tokio runtime holder currently nested under `py_async`.
+[^core-runtime]: `crates/vertebra-core/src/runtime.rs::RuntimeConfig` — Pure-Rust Tokio runtime holder under `feature = "runtime"`.
 [^core-broker-attach]: `crates/vertebra-core/src/broker_attach/unix.rs::verify_peer_uid` — Unix UDS `SCM_RIGHTS` broker attachment and peer credential checks.
 [^core-tiered-ring]: `crates/vertebra-core/src/transport/ring_pair/tiered.rs::TieredRingSet` — Tiered `VRE2` response rings and 64 MiB overflow limit.
 [^db-arrow-ffi]: `crates/vertebra-db/src/arrow_ffi.rs::ArrowFfiInput` — Shared Arrow FFI input and IPC validation helpers.

@@ -223,6 +223,7 @@ impl ArrowPortalStream {
         self.portal.as_ref().map(Portal::session)
     }
 
+    #[cfg(feature = "pyo3")]
     pub(crate) fn portal_identity(&self) -> Option<(String, TransactionOwner)> {
         self.portal
             .as_ref()
@@ -589,7 +590,7 @@ impl Drop for ArrowPortalStream {
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(cleanup);
         } else {
-            vertebra_db::py_async::db_runtime_handle().spawn(cleanup);
+            vertebra_db::runtime::db_runtime_handle().spawn(cleanup);
         }
     }
 }

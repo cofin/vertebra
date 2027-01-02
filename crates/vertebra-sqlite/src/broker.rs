@@ -5,7 +5,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use parking_lot::Mutex;
+#[cfg(feature = "pyo3")]
 use pyo3::prelude::*;
+#[cfg(feature = "pyo3")]
 use pyo3::types::PyCapsule;
 use rusqlite::{Connection, InterruptHandle};
 use vertebra_core::broker::DIALECT_TAG_SQLITE;
@@ -15,9 +17,9 @@ use vertebra_db::broker_state::{
     BrokerArrowPage, BrokerArrowResult, BrokerDialect, BrokerExecOutcome, BrokerPinnedOp,
     BrokerRequestContext, BrokerUnpinnedOp, GenericBrokerEngine, split_ipc_into_pages,
 };
-use vertebra_db::{
-    DbRpcScalar, PlaceholderStyle, new_broker_engine_pycapsule, normalize_placeholders,
-};
+#[cfg(feature = "pyo3")]
+use vertebra_db::new_broker_engine_pycapsule;
+use vertebra_db::{DbRpcScalar, PlaceholderStyle, normalize_placeholders};
 
 use crate::arrow_bridge::ArrowResultPayload;
 use crate::config::SqliteClientConfig;
@@ -785,6 +787,7 @@ impl BrokerPoolBackend for SqliteBrokerBackend {
 }
 
 /// Return a PyCapsule wrapping a BrokerPoolBackend for SQLite.
+#[cfg(feature = "pyo3")]
 #[pyfunction]
 pub fn broker_engine_capsule(py: Python<'_>) -> PyResult<Bound<'_, PyCapsule>> {
     new_broker_engine_pycapsule(py, Arc::new(SqliteBrokerBackend::new()))
@@ -1104,6 +1107,7 @@ mod tests {
         assert!(pool.memory_tx_active.load(Ordering::Acquire));
     }
 
+    #[cfg(feature = "pyo3")]
     #[test]
     fn sqlite_fetch_structs_return_raw_on_mismatch_executes_once_and_max_rows_drains() {
         Python::initialize();

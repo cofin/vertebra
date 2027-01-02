@@ -5,7 +5,7 @@ chapter_id: ch01-optional-pyo3-and-upgrades
 title: "Upgrade workspace Python, Rust, and TypeScript packages and drivers"
 description: "Run uv, cargo, and bun upgrades plus compatible driver crate bumps, fix any API drift, and record upgraded versions and oracledb/google-cloud-bigquery capabilities for ch09 and ch10."
 status: stable
-state: pending
+state: completed
 priority: P0
 verification_strategy: static_validation
 worksheet_format: compact
@@ -47,7 +47,10 @@ plan_revision: 2
 plan_commit: "9e85026a8"
 claimed_by: null
 claimed_at: null
-commit: null
+commit: "ae5c93073"
+last_verified_at: "2027-01-02T00:20:00Z"
+last_verified_commit: "ae5c93073"
+verification_evidence: "uv.lock bumped attrs 26.2.0, fastapi 0.170.9, pycparser 3.13 (already-current pins verified: datafusion 56.0.0, pyarrow 26.0.1, sqlspec 0.78.0, msgspec 0.23.0), Cargo.lock bumped 28 crates (already-current pins verified: oracledb 26.0.0-beta.7, google-cloud-bigquery 0.21.0, google-cloud-gax 1.16.0, arrow 60.3.0), bun.lock bumped vue 3.5.49 (590 Vitest passed); cargo check --workspace exit 0; oracledb and google-cloud-bigquery capabilities probed in planner-notes.md"
 sources:
   - id: root-cargo
     resource: repo:Cargo.toml

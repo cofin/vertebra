@@ -1,25 +1,35 @@
 //! Bounded physical connection pools (`SyncOraclePool` and `AsyncOraclePool`), DRCP purity/tagging, and session reset.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+#[cfg(feature = "pyo3")]
+use std::collections::BTreeMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+#[cfg(feature = "pyo3")]
 use pyo3::prelude::*;
+#[cfg(feature = "pyo3")]
 use pyo3::types::PyDict;
 use tokio::sync::Notify;
+use vertebra_core::blocking_lane;
+#[cfg(feature = "pyo3")]
 use vertebra_db::py_async::{
-    TaskAwaitable, WireResult, blocking_lane, raw_status, spawn_blocking_completion,
-    spawn_rust_db_task_with_attr,
+    TaskAwaitable, WireResult, raw_status, spawn_blocking_completion, spawn_rust_db_task_with_attr,
 };
+#[cfg(feature = "pyo3")]
 use vertebra_db::wire_encode::{WireOutputFormat, WireQuery};
 
+#[cfg(feature = "pyo3")]
 use crate::client::{
-    AsyncOracleClient, ORACLE_COMPLETION_DRAINER_ATTR, OracleWorkerHandle, SyncOracleClient,
-    WorkerCommand, build_raw_oracle_options, encode_oracle_wire_reply,
+    AsyncOracleClient, ORACLE_COMPLETION_DRAINER_ATTR, SyncOracleClient, build_raw_oracle_options,
+    encode_oracle_wire_reply,
 };
+use crate::client::{OracleWorkerHandle, WorkerCommand};
 use crate::config::OracleClientConfig;
+#[cfg(feature = "pyo3")]
 use crate::cursor::{PreparedExecute, ReplyShape, prepare_execute, shape_reply};
 use crate::errors::OracleError;
+#[cfg(feature = "pyo3")]
 use crate::types::{OracleValueOptions, VectorReturnFormat};
 
 pub(crate) fn is_fatal_transport(err: &OracleError) -> bool {
@@ -122,7 +132,7 @@ struct PoolState {
 
 /// Checkout parameters for acquiring a connection from [`OraclePoolCore`].
 #[derive(Clone, Debug, Default)]
-pub(crate) struct OracleCheckoutRequest {
+pub struct OracleCheckoutRequest {
     pub timeout: Option<f64>,
     pub connection_tag: Option<String>,
     pub purity: Option<String>,
@@ -138,7 +148,7 @@ enum CheckoutSlot {
     Wait,
 }
 
-pub(crate) struct OraclePoolCore {
+pub struct OraclePoolCore {
     options: OraclePoolOptions,
     state: Mutex<PoolState>,
     cvar: Condvar,
@@ -597,6 +607,7 @@ impl OraclePoolCore {
     }
 }
 
+#[cfg(feature = "pyo3")]
 fn build_pool_options_from_py(
     user: Option<String>,
     password: Option<String>,
@@ -693,6 +704,7 @@ fn build_pool_options_from_py(
     )
 }
 
+#[cfg(feature = "pyo3")]
 fn build_stats_dict(py: Python<'_>, core: &OraclePoolCore) -> PyResult<Py<PyDict>> {
     let (min_size, max_size, size, idle, borrowed, opening, closed) = core.stats_snapshot();
     let dict = PyDict::new(py);
@@ -708,6 +720,7 @@ fn build_stats_dict(py: Python<'_>, core: &OraclePoolCore) -> PyResult<Py<PyDict
     Ok(dict.unbind())
 }
 
+#[cfg(feature = "pyo3")]
 struct PoolSingleCallArgs<'a, 'py> {
     sql: &'a str,
     params: Option<&'a Bound<'py, PyAny>>,
@@ -718,6 +731,7 @@ struct PoolSingleCallArgs<'a, 'py> {
     enable_lowercase_column_names: bool,
 }
 
+#[cfg(feature = "pyo3")]
 fn prepare_pool_single_call(
     py: Python<'_>,
     args: PoolSingleCallArgs<'_, '_>,
@@ -740,6 +754,7 @@ fn prepare_pool_single_call(
 }
 
 /// Bounded synchronous physical Oracle connection pool (`vertebra.db.adapters.oracle._native.SyncOraclePool`).
+#[cfg(feature = "pyo3")]
 #[pyclass(
     name = "SyncOraclePool",
     module = "vertebra.db.adapters.oracle._native",
@@ -751,6 +766,7 @@ pub struct SyncOraclePool {
     inner: Arc<OraclePoolCore>,
 }
 
+#[cfg(feature = "pyo3")]
 impl SyncOraclePool {
     fn single_call(
         &self,
@@ -838,6 +854,7 @@ impl SyncOraclePool {
     }
 }
 
+#[cfg(feature = "pyo3")]
 macro_rules! impl_oracle_pool_pymethods {
     (
         $pool:ident,
@@ -1222,6 +1239,7 @@ macro_rules! impl_oracle_pool_pymethods {
     };
 }
 
+#[cfg(feature = "pyo3")]
 impl_oracle_pool_pymethods!(
     SyncOraclePool,
     client = SyncOracleClient,
@@ -1305,11 +1323,13 @@ impl_oracle_pool_pymethods!(
     }
 );
 
+#[cfg(feature = "pyo3")]
 struct AsyncPoolReleaseGuard {
     inner: Arc<OraclePoolCore>,
     worker: Option<Arc<OracleWorkerHandle>>,
 }
 
+#[cfg(feature = "pyo3")]
 impl AsyncPoolReleaseGuard {
     fn new(inner: Arc<OraclePoolCore>, worker: Arc<OracleWorkerHandle>) -> Self {
         Self {
@@ -1330,6 +1350,7 @@ impl AsyncPoolReleaseGuard {
     }
 }
 
+#[cfg(feature = "pyo3")]
 impl Drop for AsyncPoolReleaseGuard {
     fn drop(&mut self) {
         if let Some(worker) = self.worker.take() {
@@ -1342,6 +1363,7 @@ impl Drop for AsyncPoolReleaseGuard {
 }
 
 /// Bounded asynchronous physical Oracle connection pool (`vertebra.db.adapters.oracle._native.AsyncOraclePool`).
+#[cfg(feature = "pyo3")]
 #[pyclass(
     name = "AsyncOraclePool",
     module = "vertebra.db.adapters.oracle._native",
@@ -1353,6 +1375,7 @@ pub struct AsyncOraclePool {
     inner: Arc<OraclePoolCore>,
 }
 
+#[cfg(feature = "pyo3")]
 impl AsyncOraclePool {
     fn single_call(
         &self,
@@ -1468,6 +1491,7 @@ impl AsyncOraclePool {
     }
 }
 
+#[cfg(feature = "pyo3")]
 impl_oracle_pool_pymethods!(
     AsyncOraclePool,
     client = AsyncOracleClient,

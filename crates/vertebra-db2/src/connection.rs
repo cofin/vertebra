@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use vertebra_db::py_cursor::PlanLruCache;
+use vertebra_db::plan_cache::PlanLruCache;
 use vertebra_db::temp_secret::TempSecretFile;
 
 use crate::config::Db2ClientConfig;

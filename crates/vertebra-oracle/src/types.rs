@@ -5,14 +5,20 @@ use std::io::Read;
 use std::str::FromStr;
 
 use chrono::{Datelike, Timelike};
+#[cfg(feature = "pyo3")]
 use pyo3::exceptions::PyModuleNotFoundError;
+#[cfg(feature = "pyo3")]
 use pyo3::prelude::*;
+#[cfg(feature = "pyo3")]
 use pyo3::sync::PyOnceLock;
+#[cfg(feature = "pyo3")]
 use pyo3::types::{
     PyAny, PyBool, PyByteArray, PyBytes, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple,
 };
+#[cfg(feature = "pyo3")]
+use vertebra_db::oracle::OSON_MAGIC;
 use vertebra_db::oracle::{
-    ORACLE_VECTOR_MAGIC, ORACLE_VECTOR_VERSION, OSON_MAGIC, decode_oracle_vector_binary,
+    ORACLE_VECTOR_MAGIC, ORACLE_VECTOR_VERSION, decode_oracle_vector_binary,
     decode_oracle_vector_f32, decode_oracle_vector_f64, decode_oracle_vector_i8,
     decode_oson_payload, encode_oracle_vector_binary, encode_oracle_vector_f32,
     encode_oracle_vector_f64, encode_oracle_vector_i8, encode_oson_payload,
@@ -43,7 +49,7 @@ impl OracleError {
 
 /// Metadata describing a single column in an [`OracleQueryResult`].
 #[cfg_attr(
-    not(Py_GIL_DISABLED),
+    all(feature = "pyo3", not(Py_GIL_DISABLED)),
     pyclass(
         module = "vertebra.db.adapters.oracle._native",
         frozen,
@@ -52,31 +58,96 @@ impl OracleError {
     )
 )]
 #[cfg_attr(
-    Py_GIL_DISABLED,
+    all(feature = "pyo3", Py_GIL_DISABLED),
     pyclass(module = "vertebra.db.adapters.oracle._native", frozen, immutable_type)
 )]
 #[derive(Clone, Debug)]
 pub struct OracleColumn {
-    #[pyo3(get)]
     pub name: String,
-    #[pyo3(get)]
     pub type_code: u16,
-    #[pyo3(get)]
     pub type_name: String,
-    #[pyo3(get)]
     pub db_size: Option<usize>,
-    #[pyo3(get)]
     pub precision: Option<i64>,
-    #[pyo3(get)]
     pub scale: Option<i64>,
-    #[pyo3(get)]
     pub nullable: bool,
 }
 
+#[cfg(feature = "pyo3")]
 #[pymethods]
 impl OracleColumn {
     #[new]
     #[pyo3(signature = (name, type_name, type_code=0, db_size=None, precision=None, scale=None, nullable=true))]
+    fn py_new(
+        name: String,
+        type_name: String,
+        type_code: u16,
+        db_size: Option<usize>,
+        precision: Option<i64>,
+        scale: Option<i64>,
+        nullable: bool,
+    ) -> Self {
+        Self::new(
+            name, type_name, type_code, db_size, precision, scale, nullable,
+        )
+    }
+
+    #[getter]
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    #[getter]
+    pub fn type_code(&self) -> u16 {
+        self.type_code
+    }
+
+    #[getter]
+    pub fn type_name(&self) -> &str {
+        &self.type_name
+    }
+
+    #[getter]
+    pub fn oracle_type(&self) -> &str {
+        &self.type_name
+    }
+
+    #[getter]
+    pub fn db_size(&self) -> Option<usize> {
+        self.db_size
+    }
+
+    #[getter]
+    pub fn precision(&self) -> Option<i64> {
+        self.precision
+    }
+
+    #[getter]
+    pub fn scale(&self) -> Option<i64> {
+        self.scale
+    }
+
+    #[getter]
+    pub fn nullable(&self) -> bool {
+        self.nullable
+    }
+}
+
+fn canonical_oracle_type_name(raw_name: &str) -> String {
+    let stripped = raw_name.strip_prefix("DB_TYPE_").unwrap_or(raw_name);
+    match stripped {
+        "VARCHAR" => "VARCHAR2".to_owned(),
+        "NVARCHAR" => "NVARCHAR2".to_owned(),
+        "TIMESTAMP_TZ" => "TIMESTAMP WITH TIME ZONE".to_owned(),
+        "TIMESTAMP_LTZ" => "TIMESTAMP WITH LOCAL TIME ZONE".to_owned(),
+        "INTERVAL_DS" => "INTERVAL DAY TO SECOND".to_owned(),
+        "INTERVAL_YM" => "INTERVAL YEAR TO MONTH".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
+impl OracleColumn {
+    /// Construct an [`OracleColumn`] descriptor from explicit column metadata.
+    #[must_use]
     pub fn new(
         name: String,
         type_name: String,
@@ -97,26 +168,6 @@ impl OracleColumn {
         }
     }
 
-    #[getter]
-    pub fn oracle_type(&self) -> &str {
-        &self.type_name
-    }
-}
-
-fn canonical_oracle_type_name(raw_name: &str) -> String {
-    let stripped = raw_name.strip_prefix("DB_TYPE_").unwrap_or(raw_name);
-    match stripped {
-        "VARCHAR" => "VARCHAR2".to_owned(),
-        "NVARCHAR" => "NVARCHAR2".to_owned(),
-        "TIMESTAMP_TZ" => "TIMESTAMP WITH TIME ZONE".to_owned(),
-        "TIMESTAMP_LTZ" => "TIMESTAMP WITH LOCAL TIME ZONE".to_owned(),
-        "INTERVAL_DS" => "INTERVAL DAY TO SECOND".to_owned(),
-        "INTERVAL_YM" => "INTERVAL YEAR TO MONTH".to_owned(),
-        other => other.to_owned(),
-    }
-}
-
-impl OracleColumn {
     /// Construct an [`OracleColumn`] from an `oracledb::Metadata` descriptor.
     pub fn from_metadata(meta: &oracledb::Metadata, lowercase_column_names: bool) -> Self {
         let name = if lowercase_column_names {
@@ -155,6 +206,7 @@ impl OracleColumn {
 }
 
 /// Result container returned by `SyncOracleClient` and `AsyncOracleClient` query and execute calls.
+#[cfg(feature = "pyo3")]
 #[pyclass(module = "vertebra.db.adapters.oracle._native", frozen, immutable_type)]
 #[derive(Debug)]
 pub struct OracleQueryResult {
@@ -167,6 +219,7 @@ pub struct OracleQueryResult {
     pub out_binds: Option<Py<PyAny>>,
 }
 
+#[cfg(feature = "pyo3")]
 #[pymethods]
 impl OracleQueryResult {
     #[new]
@@ -345,6 +398,7 @@ impl OracleVectorData {
     }
 
     /// Construct a `vertebra._vertebra.VectorView` (or Python fallback list/bytes) on the GIL thread.
+    #[cfg(feature = "pyo3")]
     pub fn into_py_vector_view<'py>(
         &self,
         py: Python<'py>,
@@ -467,6 +521,7 @@ pub enum OracleCellValue {
     Vector(OracleVectorData),
 }
 
+#[cfg(feature = "pyo3")]
 struct OracleTemporalTypes {
     date: Py<PyAny>,
     datetime: Py<PyAny>,
@@ -474,8 +529,10 @@ struct OracleTemporalTypes {
     timezone: Py<PyAny>,
 }
 
+#[cfg(feature = "pyo3")]
 static ORACLE_TEMPORAL_TYPES: PyOnceLock<OracleTemporalTypes> = PyOnceLock::new();
 
+#[cfg(feature = "pyo3")]
 fn cached_temporal_types(py: Python<'_>) -> Result<&'static OracleTemporalTypes, OracleError> {
     ORACLE_TEMPORAL_TYPES
         .get_or_try_init(py, || -> PyResult<OracleTemporalTypes> {
@@ -490,6 +547,7 @@ fn cached_temporal_types(py: Python<'_>) -> Result<&'static OracleTemporalTypes,
         .map_err(|e| OracleError::data_error(e.to_string()))
 }
 
+#[cfg(feature = "pyo3")]
 impl OracleCellValue {
     /// Materialize this owned cell into a Python object on the calling GIL thread.
     pub fn into_py_object<'py>(
@@ -599,6 +657,7 @@ impl OracleCellValue {
 }
 
 /// Extract a Python bind parameter into an owned [`OracleCellValue`].
+#[cfg(feature = "pyo3")]
 pub fn extract_bind_value(obj: &Bound<'_, PyAny>) -> Result<OracleCellValue, OracleError> {
     if obj.is_none() {
         return Ok(OracleCellValue::Null);
@@ -823,11 +882,13 @@ pub fn extract_bind_value(obj: &Bound<'_, PyAny>) -> Result<OracleCellValue, Ora
     )))
 }
 
+#[cfg(feature = "pyo3")]
 fn encode_json_bytes_py(obj: &Bound<'_, PyAny>) -> Result<Vec<u8>, OracleError> {
     vertebra_db::py_cursor::encode_json_bytes_param(obj)
         .map_err(|e| OracleError::data_error(e.to_string()))
 }
 
+#[cfg(feature = "pyo3")]
 fn decode_json_bytes_py<'py>(
     py: Python<'py>,
     json_slice: &[u8],
@@ -1296,15 +1357,24 @@ impl Default for OracleValueOptions {
     }
 }
 
+#[cfg(feature = "pyo3")]
 static DECODE_OSON_FN: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+#[cfg(feature = "pyo3")]
 static ENCODE_OSON_FN: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+#[cfg(feature = "pyo3")]
 static DECODE_VECTOR_FN: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+#[cfg(feature = "pyo3")]
 static ENCODE_VECTOR_FN: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+#[cfg(feature = "pyo3")]
 static UUID_CLS: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+#[cfg(feature = "pyo3")]
 static DECIMAL_CLS: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+#[cfg(feature = "pyo3")]
 static VECTOR_VIEW_CLS: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+#[cfg(feature = "pyo3")]
 static MSGSPEC_STRUCT_CLS: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 
+#[cfg(feature = "pyo3")]
 fn cached_oracle_core_callable<'py>(
     py: Python<'py>,
     slot: &'static PyOnceLock<Py<PyAny>>,
@@ -1318,22 +1388,27 @@ fn cached_oracle_core_callable<'py>(
     Ok(obj.bind(py).clone())
 }
 
+#[cfg(feature = "pyo3")]
 fn cached_decode_oson_fn<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
     cached_oracle_core_callable(py, &DECODE_OSON_FN, "decode_oson")
 }
 
+#[cfg(feature = "pyo3")]
 fn cached_encode_oson_fn<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
     cached_oracle_core_callable(py, &ENCODE_OSON_FN, "encode_oson")
 }
 
+#[cfg(feature = "pyo3")]
 fn cached_decode_vector_fn<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
     cached_oracle_core_callable(py, &DECODE_VECTOR_FN, "decode_vector")
 }
 
+#[cfg(feature = "pyo3")]
 fn cached_encode_vector_fn<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
     cached_oracle_core_callable(py, &ENCODE_VECTOR_FN, "encode_vector")
 }
 
+#[cfg(feature = "pyo3")]
 fn cached_uuid_cls<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
     let obj = UUID_CLS.get_or_try_init(py, || -> PyResult<Py<PyAny>> {
         Ok(py.import("uuid")?.getattr("UUID")?.unbind())
@@ -1341,6 +1416,7 @@ fn cached_uuid_cls<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
     Ok(obj.bind(py).clone())
 }
 
+#[cfg(feature = "pyo3")]
 fn cached_decimal_cls<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
     let obj = DECIMAL_CLS.get_or_try_init(py, || -> PyResult<Py<PyAny>> {
         Ok(py.import("decimal")?.getattr("Decimal")?.unbind())
@@ -1348,6 +1424,7 @@ fn cached_decimal_cls<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
     Ok(obj.bind(py).clone())
 }
 
+#[cfg(feature = "pyo3")]
 fn cached_vector_view_cls<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
     let obj = VECTOR_VIEW_CLS.get_or_try_init(py, || -> PyResult<Py<PyAny>> {
         Ok(py
@@ -1358,6 +1435,7 @@ fn cached_vector_view_cls<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
     Ok(obj.bind(py).clone())
 }
 
+#[cfg(feature = "pyo3")]
 fn cached_msgspec_struct_cls<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
     let obj = MSGSPEC_STRUCT_CLS.get_or_try_init(py, || -> PyResult<Py<PyAny>> {
         Ok(py.import("msgspec")?.getattr("Struct")?.unbind())
@@ -1365,6 +1443,7 @@ fn cached_msgspec_struct_cls<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyAny>
     Ok(obj.bind(py).clone())
 }
 
+#[cfg(feature = "pyo3")]
 fn column_is_raw_or_unknown(column_type: Option<&str>) -> bool {
     match column_type {
         None => true,
@@ -1373,6 +1452,7 @@ fn column_is_raw_or_unknown(column_type: Option<&str>) -> bool {
 }
 
 /// Coerce an [`OracleCellValue`] into a Python object matching `OracleCore.coerce_row_cell`.
+#[cfg(feature = "pyo3")]
 pub fn coerce_cell_to_py(
     py: Python<'_>,
     cell: OracleCellValue,
@@ -1471,6 +1551,7 @@ pub fn coerce_cell_to_py(
 }
 
 /// Coerce and extract a Python bind parameter matching `OracleCore.coerce_bind_parameter` followed by [`extract_bind_value`].
+#[cfg(feature = "pyo3")]
 pub fn coerce_bind_from_py(
     py: Python<'_>,
     value: &Bound<'_, PyAny>,
@@ -1562,10 +1643,12 @@ pub fn coerce_bind_from_py(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "pyo3")]
     use std::path::Path;
 
     use super::*;
 
+    #[cfg(feature = "pyo3")]
     fn ensure_test_python_path(py: Python<'_>) {
         let sys = py.import("sys").unwrap();
         let sys_path = sys.getattr("path").unwrap();
@@ -1656,6 +1739,7 @@ mod tests {
         assert_eq!(opts.vector_return_format, VectorReturnFormat::List);
     }
 
+    #[cfg(feature = "pyo3")]
     #[test]
     fn test_coerce_cell_to_py_uuid_and_binary_rules() {
         Python::attach(|py| {
@@ -1714,6 +1798,7 @@ mod tests {
         });
     }
 
+    #[cfg(feature = "pyo3")]
     #[test]
     fn test_coerce_cell_to_py_numbers_bool_and_null() {
         Python::attach(|py| {
@@ -1783,6 +1868,7 @@ mod tests {
         });
     }
 
+    #[cfg(feature = "pyo3")]
     #[test]
     fn test_coerce_bind_from_py_uuid_and_dict() {
         Python::attach(|py| {

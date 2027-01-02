@@ -64,6 +64,7 @@ impl From<SigningError> for StorageError {
     }
 }
 
+#[cfg(feature = "pyo3")]
 impl From<SigningError> for pyo3::PyErr {
     fn from(err: SigningError) -> Self {
         match err {

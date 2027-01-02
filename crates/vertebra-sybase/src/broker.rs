@@ -16,8 +16,8 @@ use vertebra_db::broker_state::{
     BrokerDialect, BrokerExecOutcome, BrokerPinnedOp, BrokerRequestContext, BrokerUnpinnedOp,
     GenericBrokerEngine,
 };
-use vertebra_db::py_async::block_on_db;
-use vertebra_db::py_cursor::lock_state;
+use vertebra_db::runtime::block_on_db;
+use vertebra_db::sync_util::lock_state;
 use vertebra_db::{BrokerEngineBackend, BrokerPoolBackend, DbRpcScalar, PlaceholderStyle};
 
 use crate::codecs::{SybaseCellValue, SybaseQueryResult};

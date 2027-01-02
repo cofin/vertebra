@@ -12,6 +12,6 @@ pub use handle::OracleWorkerHandle;
 pub(crate) use session::{
     PendingSessionless, ReplyChannel, WorkerEnvelope, build_out_binds_payload, command_may_open_txn,
 };
-pub(crate) use session::{
-    WorkerCommand, WorkerReply, normalize_transaction_priority, validate_sessionless_txid,
-};
+pub use session::{WorkerCommand, WorkerReply};
+#[cfg(feature = "pyo3")]
+pub(crate) use session::{normalize_transaction_priority, validate_sessionless_txid};

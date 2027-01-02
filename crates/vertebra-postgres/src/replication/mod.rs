@@ -8,6 +8,7 @@ pub mod stream;
 pub mod supervisor;
 
 mod preflight;
+#[cfg(feature = "pyo3")]
 mod py_bridge;
 
 pub use stream::{ReplicationDelivery, ReplicationSession};
@@ -23,10 +24,12 @@ pub use pgoutput::{
     PgOutputRelationSchema, PgOutputTupleValue, ReplicationDedupKey, ReplicationRecord,
 };
 
+#[cfg(feature = "pyo3")]
 pub use py_bridge::{
     AsyncPostgresReplication, pgoutput_tuple_to_python_dict, pgoutput_tuple_value_to_python,
     replication_stream_event_to_python, verified_identity_to_python,
 };
+#[cfg(feature = "pyo3")]
 pub(crate) use py_bridge::{
     extract_opt_lsn, extract_proto_version, extract_replication_queue_capacity, register_pymodule,
     spawn_open_replication, spawn_replication_identity,
@@ -41,9 +44,10 @@ use crate::protocol::{
     read_replication_message,
 };
 use crate::result::{PgValue, TransactionStatus};
+#[cfg(feature = "pyo3")]
+use crate::session::SessionHandle;
 use crate::session::{
-    CommandBudget, ExchangeState, PostgresConnection, SessionHandle,
-    establish_standalone_connection,
+    CommandBudget, ExchangeState, PostgresConnection, establish_standalone_connection,
 };
 use crate::types::TypeCatalog;
 use postgres_protocol::message::backend::Message;
@@ -230,6 +234,7 @@ impl PostgresReplicationConnection {
     }
 
     /// Create a logical PostgreSQL replication slot on a caller-owned persistent [`SessionHandle`].
+    #[cfg(feature = "pyo3")]
     pub(crate) async fn create_replication_slot_on_session(
         session: &SessionHandle,
         slot: &str,
@@ -1057,7 +1062,7 @@ async fn discard_raw_connection(conn: &mut PostgresConnection) {
     let _ = tokio::time::timeout(SOCKET_DISCARD_GRACE, conn.stream.shutdown()).await;
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "pyo3"))]
 mod tests;
 
 fn quote_sql_identifier(name: &str) -> String {
@@ -1148,6 +1153,7 @@ pub(crate) fn build_drop_publication_sql(
 
 enum SlotExecutor<'a> {
     Standalone(&'a mut PostgresConnection),
+    #[cfg(feature = "pyo3")]
     Session(&'a SessionHandle),
 }
 
@@ -1164,6 +1170,7 @@ impl SlotExecutor<'_> {
                 conn.query_with_deadline(sql, params, param_oids, budget)
                     .await
             }
+            #[cfg(feature = "pyo3")]
             Self::Session(session) => {
                 session
                     .query_with_deadline(sql, params, param_oids, budget)

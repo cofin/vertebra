@@ -20,10 +20,7 @@ use vertebra_resp::test_support::{
     assert_shared_pubsub_socket_interleaved, assert_shared_pubsub_socket_rejects_resp2_hello,
 };
 
-fn build_cfg(
-    url: &str,
-    topology: RedisTopologyMode,
-) -> Result<RespConfig, vertebra_redis::error::RespError> {
+fn build_cfg(url: &str, topology: RedisTopologyMode) -> Result<RespConfig, RespError> {
     RespConfig::build_redis(
         url,
         None,
@@ -644,6 +641,7 @@ async fn test_build_redis_with_options_forwards_sentinel_auth_and_role_check() {
     );
 }
 
+#[cfg(feature = "pyo3")]
 #[test]
 fn test_resp_error_forwards_sqlstate_and_vendor_code_to_py_err() {
     use pyo3::prelude::*;

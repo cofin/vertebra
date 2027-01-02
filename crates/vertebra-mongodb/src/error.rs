@@ -1,7 +1,9 @@
 //! MongoDB error classification and mapping to canonical `vertebra._vertebra` exceptions.
 
 use mongodb::error::{ErrorKind, TRANSIENT_TRANSACTION_ERROR, WriteFailure};
+#[cfg(feature = "pyo3")]
 use pyo3::prelude::*;
+#[cfg(feature = "pyo3")]
 use vertebra_db::py_errors::{instantiate_db_exc, resolve_db_exceptions};
 
 /// Structured native MongoDB error mapped onto Vertebra's canonical database exception hierarchy.
@@ -208,6 +210,7 @@ impl MongoError {
     }
 
     /// Instantiate the canonical `vertebra._vertebra` Python exception with metadata attributes.
+    #[cfg(feature = "pyo3")]
     pub fn to_py_err(&self, py: Python<'_>) -> PyErr {
         let types = match resolve_db_exceptions(py) {
             Ok(t) => t,
@@ -503,6 +506,7 @@ mod tests {
         assert_eq!(err.vendor_code(), Some(251));
         assert!(err.is_transient());
 
+        #[cfg(feature = "pyo3")]
         Python::attach(|py| {
             let py_err = err.to_py_err(py);
             let types = resolve_db_exceptions(py).expect("resolve db exceptions");
@@ -525,6 +529,7 @@ mod tests {
         });
     }
 
+    #[cfg(feature = "pyo3")]
     #[test]
     fn test_to_py_err_sets_canonical_type_and_attributes() {
         Python::attach(|py| {

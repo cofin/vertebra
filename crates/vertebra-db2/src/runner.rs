@@ -4,7 +4,7 @@
 use std::future::Future;
 use std::time::Duration;
 
-use vertebra_db::py_cursor::PlanLruCache;
+use vertebra_db::plan_cache::PlanLruCache;
 
 use crate::codecs::{
     Db2CellValue, Db2ColumnMeta, Db2Param, Db2SqlType, cell_from_upstream,

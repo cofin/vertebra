@@ -17,10 +17,10 @@ use arrow_array::{ArrayRef, RecordBatch};
 use arrow_schema::{DataType, Field, Schema, TimeUnit};
 use chrono::Datelike;
 use vertebra_core::shm::ShmRegion;
+use vertebra_db::arrow_shm::next_shm_name;
 use vertebra_db::arrow_shm::{
     ArrowIpcDelivery, ThresholdArrowBatchWriter, write_batches_to_shm_unregistered,
 };
-use vertebra_db::py_broker::next_shm_name;
 
 use crate::codecs::{Db2ColumnMeta, Db2SqlType, parse_db2_date, parse_db2_timestamp};
 use crate::errors::Db2Error;

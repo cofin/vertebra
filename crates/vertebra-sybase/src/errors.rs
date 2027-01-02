@@ -2,11 +2,12 @@
 
 use std::io;
 
+#[cfg(feature = "pyo3")]
 use pyo3::prelude::*;
 use vertebra_core::broker::BrokerError;
-use vertebra_db::py_errors::{
-    DbErrorClass, SqlStateCategory, classify_sqlstate, instantiate_db_exc, resolve_db_exceptions,
-};
+use vertebra_db::errors::{DbErrorClass, SqlStateCategory, classify_sqlstate};
+#[cfg(feature = "pyo3")]
+use vertebra_db::py_errors::{instantiate_db_exc, resolve_db_exceptions};
 
 /// Canonical Vertebra database exception category for a Sybase failure.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -308,6 +309,7 @@ impl From<BrokerError> for SybaseError {
 
 /// Convert a native [`SybaseError`] into a Python exception from the `vertebra._vertebra`
 /// hierarchy carrying `.sqlstate`, `.vendor_code`, and `.is_transient`.
+#[cfg(feature = "pyo3")]
 pub fn sybase_error_to_py(py: Python<'_>, err: SybaseError) -> PyErr {
     let types = match resolve_db_exceptions(py) {
         Ok(t) => t,
@@ -398,19 +400,22 @@ mod tests {
         assert!(!direct.is_transient);
         assert_eq!(direct.sqlstate.as_deref(), Some("57014"));
 
-        Python::initialize();
-        Python::attach(|py| {
-            let types = resolve_db_exceptions(py).expect("exception types");
-            let py_err = sybase_error_to_py(py, direct);
-            assert!(py_err.is_instance(py, types.query_cancelled.bind(py)));
-            let is_transient: bool = py_err
-                .value(py)
-                .getattr("is_transient")
-                .unwrap()
-                .extract()
-                .unwrap();
-            assert!(!is_transient);
-        });
+        #[cfg(feature = "pyo3")]
+        {
+            Python::initialize();
+            Python::attach(|py| {
+                let types = resolve_db_exceptions(py).expect("exception types");
+                let py_err = sybase_error_to_py(py, direct);
+                assert!(py_err.is_instance(py, types.query_cancelled.bind(py)));
+                let is_transient: bool = py_err
+                    .value(py)
+                    .getattr("is_transient")
+                    .unwrap()
+                    .extract()
+                    .unwrap();
+                assert!(!is_transient);
+            });
+        }
     }
 
     #[test]
@@ -459,6 +464,7 @@ mod tests {
         assert!(io_err.is_transient);
     }
 
+    #[cfg(feature = "pyo3")]
     #[test]
     fn sybase_error_to_py_populates_canonical_exception_attributes() {
         Python::initialize();

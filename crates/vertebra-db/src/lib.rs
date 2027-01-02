@@ -32,6 +32,7 @@ pub mod connection;
 pub mod dialer;
 #[cfg(feature = "codecs-duckdb")]
 pub mod duckdb;
+pub mod errors;
 #[cfg(feature = "gcp")]
 pub mod gcp;
 #[cfg(feature = "pyo3")]
@@ -40,6 +41,7 @@ pub mod lease_guard;
 pub mod mssql;
 #[cfg(feature = "codecs-oracle")]
 pub mod oracle;
+pub mod plan_cache;
 #[cfg(feature = "codecs-pg")]
 pub mod postgres;
 #[cfg(feature = "pyo3")]
@@ -52,7 +54,10 @@ pub mod py_bytes;
 pub mod py_cursor;
 #[cfg(feature = "pyo3")]
 pub mod py_errors;
+#[cfg(feature = "runtime")]
+pub mod runtime;
 pub mod sql_text;
+pub mod sync_util;
 pub mod temp_secret;
 pub mod wire_encode;
 

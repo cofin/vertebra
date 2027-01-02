@@ -9,8 +9,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tokio::sync::Notify;
-use vertebra_db::py_async::db_runtime_handle;
-use vertebra_db::py_cursor::lock_state;
+use vertebra_db::runtime::db_runtime_handle;
+use vertebra_db::sync_util::lock_state;
 
 use crate::config::Db2ClientConfig;
 use crate::connection::Db2Connection;

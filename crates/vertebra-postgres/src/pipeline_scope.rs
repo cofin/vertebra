@@ -1,10 +1,14 @@
 //! Retained transaction/savepoint scope across caller-side pipeline result conversion
 //! (`SessionAccess::Pipeline`, `PipelineScopeToken`, and PyO3 conversion helpers).
 
+#[cfg(feature = "pyo3")]
 use pyo3::prelude::*;
 
-use crate::errors::{PostgresError, postgres_error_to_py};
+use crate::errors::PostgresError;
+#[cfg(feature = "pyo3")]
+use crate::errors::postgres_error_to_py;
 use crate::pipeline::{PipelineBatch, PipelineOutcome};
+#[cfg(feature = "pyo3")]
 use crate::python_values::{extract_pipeline_operations, pipeline_outcomes_to_python};
 use crate::session::statements::PoolerMode;
 use crate::session::{SessionAccess, SessionHandle, TransactionStatus};
@@ -43,6 +47,7 @@ impl SessionHandle {
         self.pipeline_begin_as_with_generation(op_gen, owner).await
     }
 
+    #[cfg(feature = "pyo3")]
     pub(crate) async fn pipeline_begin_with_generation(
         &self,
         op_gen: crate::session::cancel::OperationGeneration,
@@ -333,6 +338,7 @@ pub(crate) async fn rollback_pipeline_scope(
 }
 
 /// Extract a Python `Sequence[PostgresPipelineOperation]` into an owned [`PipelineBatch`] while holding the GIL.
+#[cfg(feature = "pyo3")]
 pub fn extract_pipeline_batch(
     py: Python<'_>,
     operations: &Bound<'_, PyAny>,
@@ -342,11 +348,13 @@ pub fn extract_pipeline_batch(
 }
 
 /// Project ordered Rust [`PipelineOutcome`] items into `tuple[PostgresPipelineOutcome, ...]`.
+#[cfg(feature = "pyo3")]
 pub fn outcomes_to_python(py: Python<'_>, outcomes: &[PipelineOutcome]) -> PyResult<Py<PyAny>> {
     pipeline_outcomes_to_python(py, outcomes)
 }
 
 /// Convert a pipeline [`PostgresError`] into its canonical `vertebra._vertebra` exception with `.outcomes` and `.failing_index`.
+#[cfg(feature = "pyo3")]
 pub fn pipeline_error_to_py(py: Python<'_>, err: PostgresError) -> PyErr {
     postgres_error_to_py(py, err)
 }

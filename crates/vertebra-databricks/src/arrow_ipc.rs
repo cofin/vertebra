@@ -8,11 +8,11 @@ use arrow_ipc::{convert::try_fb_to_schema, root_as_message};
 use arrow_schema::{DataType, Field, Schema, TimeUnit};
 use lz4_flex::frame::FrameDecoder;
 use vertebra_core::shm::ShmRegion;
+use vertebra_db::arrow_shm::next_shm_name;
 use vertebra_db::arrow_shm::{
     IpcDataFrameKind, ShmArrowStreamWriter, parse_ipc_stream_frames,
     write_batches_to_shm_unregistered,
 };
-use vertebra_db::py_broker::next_shm_name;
 
 use crate::codec::DatabricksColumnSchema;
 use crate::errors::DatabricksError;

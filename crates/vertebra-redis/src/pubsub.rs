@@ -1,5 +1,11 @@
-//! PyO3 Redis Pub/Sub listener wrappers delegating to `vertebra_resp::define_redis_listener!`.
+//! Redis Pub/Sub listener re-exports and PyO3 wrappers delegating to `vertebra_resp::define_redis_listener!`.
 
+pub use vertebra_resp::pubsub::{
+    CommandDrivenListener, PendingDeliveryGuard, PubSubMessageTuple, RespListenerCore,
+    RespPubSubMessage,
+};
+
+#[cfg(feature = "pyo3")]
 vertebra_resp::define_redis_listener! {
     /// Synchronous Redis Pub/Sub listener (`SyncRedisClient.listener()`).
     SyncRedisListener,
@@ -8,6 +14,7 @@ vertebra_resp::define_redis_listener! {
     {}
 }
 
+#[cfg(feature = "pyo3")]
 vertebra_resp::define_redis_listener! {
     /// Asynchronous command-driven Redis Pub/Sub listener (`AsyncRedisClient.listener()`).
     AsyncRedisListener,

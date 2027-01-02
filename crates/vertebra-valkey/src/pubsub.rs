@@ -1,18 +1,26 @@
 //! PyO3 Valkey Pub/Sub listener wrappers (`SyncValkeyListener`, `AsyncValkeyListener`).
 
+#[cfg(feature = "pyo3")]
 use std::sync::Arc;
 
+#[cfg(feature = "pyo3")]
 use pyo3::prelude::*;
+#[cfg(feature = "pyo3")]
 use tokio::sync::Notify;
+#[cfg(feature = "pyo3")]
 use vertebra_db::py_async::{TaskAwaitable, block_on_db, spawn_rust_db_task_with_attr_and_cancel};
+#[cfg(feature = "pyo3")]
 use vertebra_resp::config::await_pending_python_token;
+#[cfg(feature = "pyo3")]
 use vertebra_resp::error::RespError;
-pub use vertebra_resp::pubsub::{
-    PendingDeliveryGuard, RespListenerCore, RespPubSubMessage, extract_string_args,
-};
+#[cfg(feature = "pyo3")]
+pub use vertebra_resp::pubsub::extract_string_args;
+pub use vertebra_resp::pubsub::{PendingDeliveryGuard, RespListenerCore, RespPubSubMessage};
 
+#[cfg(feature = "pyo3")]
 use crate::VALKEY_COMPLETION_DRAINER_ATTR;
 
+#[cfg(feature = "pyo3")]
 fn spawn_valkey_listener_unit<'py, F>(
     py: Python<'py>,
     fut: F,
@@ -30,6 +38,7 @@ where
     )
 }
 
+#[cfg(feature = "pyo3")]
 async fn dispatch_sub_op(
     core: &RespListenerCore,
     items: &[String],
@@ -45,6 +54,7 @@ async fn dispatch_sub_op(
     }
 }
 
+#[cfg(feature = "pyo3")]
 vertebra_resp::define_valkey_listener! {
     /// Synchronous Valkey Pub/Sub (`SUBSCRIBE`, `PSUBSCRIBE`, `SSUBSCRIBE`) listener.
     SyncValkeyListener,
@@ -88,6 +98,7 @@ vertebra_resp::define_valkey_listener! {
     }
 }
 
+#[cfg(feature = "pyo3")]
 impl SyncValkeyListener {
     fn run_sub(
         &self,
@@ -109,6 +120,7 @@ impl SyncValkeyListener {
     }
 }
 
+#[cfg(feature = "pyo3")]
 vertebra_resp::define_valkey_listener! {
     /// Asynchronous Valkey Pub/Sub listener backed by `DbCompletionDrainer`.
     AsyncValkeyListener,
@@ -194,6 +206,7 @@ vertebra_resp::define_valkey_listener! {
     }
 }
 
+#[cfg(feature = "pyo3")]
 impl AsyncValkeyListener {
     fn spawn_sub<'py>(
         &self,

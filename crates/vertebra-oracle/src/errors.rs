@@ -1,7 +1,10 @@
 //! Deterministic `ORA-xxxxx` to SQLSTATE and canonical `DbExceptionTypes` mapping.
 
+#[cfg(feature = "pyo3")]
 use pyo3::prelude::*;
+#[cfg(feature = "pyo3")]
 use pyo3::types::PyType;
+#[cfg(feature = "pyo3")]
 use vertebra_db::py_errors::{DbPyExceptionTypes, instantiate_db_exc, resolve_db_exceptions};
 
 /// Logical database exception category in the canonical Vertebra hierarchy.
@@ -191,6 +194,7 @@ pub fn classify_oracle_error(vendor_code: Option<i32>, message: &str) -> OracleE
     }
 }
 
+#[cfg(feature = "pyo3")]
 fn select_type_for_kind(types: &DbPyExceptionTypes, kind: OracleErrorKind) -> &Py<PyType> {
     match kind {
         OracleErrorKind::Integrity => &types.integrity,
@@ -294,6 +298,7 @@ impl OracleError {
     }
 
     /// Convert this [`OracleError`] into a canonical `vertebra._vertebra` Python exception with `.sqlstate`, `.vendor_code`, and `.is_transient` populated.
+    #[cfg(feature = "pyo3")]
     pub fn to_py_err(self, py: Python<'_>) -> PyErr {
         let types = match resolve_db_exceptions(py) {
             Ok(t) => t,
@@ -319,9 +324,12 @@ impl OracleError {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "pyo3")]
     use pyo3::prelude::*;
 
-    use super::{OracleError, OracleErrorKind, classify_oracle_error, extract_ora_code};
+    #[cfg(feature = "pyo3")]
+    use super::OracleError;
+    use super::{OracleErrorKind, classify_oracle_error, extract_ora_code};
 
     #[test]
     fn extract_ora_code_parses_standard_messages() {
@@ -383,6 +391,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "pyo3")]
     #[test]
     fn to_py_err_attaches_sqlstate_vendor_code_and_transience() {
         Python::initialize();

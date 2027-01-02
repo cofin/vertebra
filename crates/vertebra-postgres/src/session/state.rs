@@ -296,7 +296,7 @@ impl Drop for SessionShared {
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(cleanup);
         } else {
-            vertebra_db::py_async::db_runtime_handle().spawn(cleanup);
+            vertebra_db::runtime::db_runtime_handle().spawn(cleanup);
         }
     }
 }
@@ -342,7 +342,7 @@ impl Drop for InFlightDropGuard<'_> {
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
                 handle.spawn(cleanup);
             } else {
-                vertebra_db::py_async::db_runtime_handle().spawn(cleanup);
+                vertebra_db::runtime::db_runtime_handle().spawn(cleanup);
             }
         }
     }
@@ -425,7 +425,7 @@ impl Drop for SessionOperationGuard<'_> {
             if let Ok(h) = tokio::runtime::Handle::try_current() {
                 h.spawn(task);
             } else {
-                vertebra_db::py_async::db_runtime_handle().spawn(task);
+                vertebra_db::runtime::db_runtime_handle().spawn(task);
             }
         } else if !self.handle.lock_inner().portal_cleanup_inflight {
             self.handle.shared.inflight_done_notify.notify_waiters();
@@ -604,7 +604,7 @@ impl CopySessionLease {
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(task);
         } else {
-            vertebra_db::py_async::db_runtime_handle().spawn(task);
+            vertebra_db::runtime::db_runtime_handle().spawn(task);
         }
     }
 }
@@ -666,7 +666,7 @@ impl Drop for CopySessionLease {
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
                 handle.spawn(cleanup);
             } else {
-                vertebra_db::py_async::db_runtime_handle().spawn(cleanup);
+                vertebra_db::runtime::db_runtime_handle().spawn(cleanup);
             }
         } else {
             self.session.shared.inflight_done_notify.notify_waiters();
@@ -676,11 +676,13 @@ impl Drop for CopySessionLease {
 
 /// Generation-fenced RAII tracker keeping [`SessionHandle`] cleanup/close barriers engaged while a
 /// non-aborted background COPY close/abort/cancelled step finishes draining or retiring its lease.
+#[cfg(feature = "pyo3")]
 pub(crate) struct CopyTaskCleanupGuard {
     pub(super) session: Arc<SessionHandle>,
     pub(super) armed: bool,
 }
 
+#[cfg(feature = "pyo3")]
 impl CopyTaskCleanupGuard {
     pub(crate) async fn finish(mut self) {
         if !self.armed {
@@ -691,6 +693,7 @@ impl CopyTaskCleanupGuard {
     }
 }
 
+#[cfg(feature = "pyo3")]
 impl Drop for CopyTaskCleanupGuard {
     fn drop(&mut self) {
         if !self.armed {

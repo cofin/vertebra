@@ -5,6 +5,7 @@ pub mod client;
 #[cfg(any(test, feature = "test-server"))]
 pub mod codecs;
 pub mod config;
+#[cfg(feature = "pyo3")]
 mod cursor;
 pub mod errors;
 #[cfg(any(test, feature = "test-server"))]
@@ -18,19 +19,21 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use mysql_async::prelude::Queryable;
 use mysql_async::{Conn, Params, Value};
+#[cfg(feature = "pyo3")]
 use pyo3::prelude::*;
+#[cfg(feature = "pyo3")]
 use pyo3::types::PyCapsule;
 use vertebra_core::broker::DIALECT_TAG_MYSQL;
 use vertebra_db::broker_state::{
     BrokerDialect, BrokerExecOutcome, BrokerPinnedOp, BrokerRequestContext, BrokerUnpinnedOp,
     GenericBrokerEngine,
 };
-use vertebra_db::py_async::block_on_db;
+#[cfg(feature = "pyo3")]
+use vertebra_db::new_broker_engine_pycapsule;
+#[cfg(feature = "pyo3")]
 pub use vertebra_db::py_broker::FREE_THREADED;
-use vertebra_db::{
-    BrokerEngineBackend, BrokerPoolBackend, DbRpcScalar, PlaceholderStyle,
-    new_broker_engine_pycapsule,
-};
+use vertebra_db::runtime::block_on_db;
+use vertebra_db::{BrokerEngineBackend, BrokerPoolBackend, DbRpcScalar, PlaceholderStyle};
 
 use crate::client::{DecodedCell, DecodedResultSet, MySQLClientCore, execute_result_set_on_conn};
 
@@ -38,9 +41,13 @@ pub use arrow_ipc::{
     DEFAULT_MYSQL_ARROW_SHM_CAPACITY, MYSQL_ARROW_DECIMAL_SCALE, ShmArrowBatchHandle,
     decode_arrow_ipc_to_mysql_rows, encode_result_set_to_arrow, encode_result_set_to_shm_batches,
 };
-pub use client::{AsyncMySQLClient, MYSQL_COMPLETION_DRAINER_ATTR, SyncMySQLClient};
+pub use client::MYSQL_COMPLETION_DRAINER_ATTR;
+#[cfg(feature = "pyo3")]
+pub use client::{AsyncMySQLClient, SyncMySQLClient};
 pub use config::{MySQLConnectConfig, MySQLSslMode};
-pub use errors::{MySQLError, MySQLErrorKind, classify_mysql_error, map_mysql_error};
+#[cfg(feature = "pyo3")]
+pub use errors::map_mysql_error;
+pub use errors::{MySQLError, MySQLErrorKind, classify_mysql_error};
 #[cfg(feature = "test-server")]
 pub use loopback::MySQLWireTestServer;
 #[cfg(any(test, feature = "test-server"))]
@@ -523,11 +530,13 @@ impl BrokerPoolBackend for MySQLBrokerBackend {
 }
 
 /// Export the `vertebra.BrokerEngineCapsule` PyCapsule for MySQL (`DIALECT_TAG_MYSQL = 2`).
+#[cfg(feature = "pyo3")]
 #[pyfunction]
 pub fn broker_engine_capsule(py: Python<'_>) -> PyResult<Bound<'_, PyCapsule>> {
     new_broker_engine_pycapsule(py, Arc::new(MySQLBrokerBackend::new()))
 }
 
+#[cfg(feature = "pyo3")]
 #[pymodule(name = "_native", gil_used = false)]
 fn _mysql(m: &Bound<'_, PyModule>) -> PyResult<()> {
     vertebra_db::py_async::configure_runtime(vertebra_db::py_async::RuntimeConfig {

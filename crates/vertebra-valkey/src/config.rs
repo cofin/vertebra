@@ -1,16 +1,21 @@
 //! PyO3 configuration wrapper (`ValkeyClientConfig`) delegating to `vertebra_resp::config`.
 
+#[cfg(feature = "pyo3")]
 use std::sync::Arc;
 
+#[cfg(feature = "pyo3")]
 use pyo3::prelude::*;
 
 pub use vertebra_resp::config::{
-    GcpAuthSource, PendingPythonTokenRx, PythonTokenProvider, RespConfig, RespTarget,
-    await_pending_python_token, extract_gcp_auth_source, parse_tls_profile,
-    validate_sentinel_credentials,
+    GcpAuthSource, RespConfig, RespTarget, parse_tls_profile, validate_sentinel_credentials,
+};
+#[cfg(feature = "pyo3")]
+pub use vertebra_resp::config::{
+    PendingPythonTokenRx, PythonTokenProvider, await_pending_python_token, extract_gcp_auth_source,
 };
 
 /// Configuration object for `SyncValkeyClient`, `AsyncValkeyClient`, listeners, and pipelines.
+#[cfg(feature = "pyo3")]
 #[cfg_attr(
     not(Py_GIL_DISABLED),
     pyclass(
@@ -35,6 +40,7 @@ pub struct ValkeyClientConfig {
     pub inner: Arc<RespConfig>,
 }
 
+#[cfg(feature = "pyo3")]
 #[pymethods]
 impl ValkeyClientConfig {
     #[new]

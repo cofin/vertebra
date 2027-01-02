@@ -2,29 +2,42 @@
 
 pub mod arrow_export;
 pub mod arrow_schema;
+#[cfg(feature = "pyo3")]
 pub mod bson_decode;
+#[cfg(feature = "pyo3")]
 pub mod bson_encode;
+#[cfg(feature = "pyo3")]
 pub mod bson_markers;
+#[cfg(feature = "pyo3")]
 pub mod bson_types;
 pub mod config;
 pub mod cursor;
 pub mod engine;
 pub mod error;
+#[cfg(feature = "pyo3")]
 pub mod oidc;
+#[cfg(feature = "pyo3")]
 pub mod py_async_client;
+#[cfg(feature = "pyo3")]
 pub mod py_client_args;
+#[cfg(feature = "pyo3")]
 pub mod py_cursor;
+#[cfg(feature = "pyo3")]
 pub mod py_raw_cursor;
+#[cfg(feature = "pyo3")]
 pub mod py_sync_client;
 pub mod tls_ca;
 
+#[cfg(feature = "pyo3")]
 use pyo3::prelude::*;
 
+#[cfg(feature = "pyo3")]
 pub const FREE_THREADED: bool = cfg!(Py_GIL_DISABLED);
 pub const AWS_AUTH_COMPILED: bool = cfg!(feature = "aws-auth");
 pub const GSSAPI_AUTH_COMPILED: bool = cfg!(feature = "gssapi-auth");
 
 /// Sorted public exports exposed on `vertebra.db.adapters.mongodb._native.__all__`.
+#[cfg(feature = "pyo3")]
 pub const MODULE_EXPORTS: &[&str] = &[
     "AWS_AUTH_COMPILED",
     "AsyncMongoDBClient",
@@ -55,6 +68,7 @@ pub const MODULE_EXPORTS: &[&str] = &[
     "encode_bson",
 ];
 
+#[cfg(feature = "pyo3")]
 fn populate_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     vertebra_db::install_rustls_provider();
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
@@ -74,6 +88,7 @@ fn populate_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     Ok(())
 }
 
+#[cfg(feature = "pyo3")]
 #[pymodule(name = "_native", gil_used = false)]
 fn _mongodb(m: &Bound<'_, PyModule>) -> PyResult<()> {
     vertebra_db::py_async::configure_runtime(vertebra_db::py_async::RuntimeConfig {
@@ -98,6 +113,7 @@ mod tests {
         assert_eq!(GSSAPI_AUTH_COMPILED, cfg!(feature = "gssapi-auth"));
     }
 
+    #[cfg(feature = "pyo3")]
     #[test]
     fn module_exports_resolve_and_gil_used_is_false() {
         Python::attach(|py| {
@@ -126,6 +142,7 @@ mod tests {
         });
     }
 
+    #[cfg(feature = "pyo3")]
     #[test]
     fn module_all_is_sorted() {
         Python::attach(|py| {

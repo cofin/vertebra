@@ -4,10 +4,12 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+#[cfg(feature = "pyo3")]
 use pyo3::prelude::*;
 use tokio::sync::Mutex as AsyncMutex;
 use vertebra_db::arrow_shm::ArrowIpcDelivery;
-use vertebra_db::py_cursor::lock_state;
+use vertebra_db::sync_util::lock_state;
+#[cfg(feature = "pyo3")]
 use vertebra_db::{LeaseGuard, LeaseSlot};
 
 use crate::arrow_export::SybaseArrowStreamExporter;
@@ -87,6 +89,7 @@ pub struct SybaseClient {
     cancel: Arc<SybaseCancelState>,
     closed: AtomicBool,
     in_transaction: AtomicBool,
+    #[cfg(feature = "pyo3")]
     lease: LeaseSlot,
 }
 
@@ -103,6 +106,7 @@ impl SybaseClient {
             cancel: Arc::new(SybaseCancelState::new()),
             closed: AtomicBool::new(false),
             in_transaction: AtomicBool::new(false),
+            #[cfg(feature = "pyo3")]
             lease: LeaseSlot::new(),
         })
     }
@@ -137,16 +141,19 @@ impl SybaseClient {
     }
 
     /// Attach a connection-scoped broker lease guard (replacing and releasing any prior guard).
+    #[cfg(feature = "pyo3")]
     pub fn attach_lease(&self, py: Python<'_>, guard: LeaseGuard) {
         self.lease.attach(py, guard);
     }
 
     /// Release any attached broker lease guard idempotently.
+    #[cfg(feature = "pyo3")]
     pub fn release_lease(&self, py: Python<'_>) {
         self.lease.release(py);
     }
 
     /// Return `true` when a broker lease guard is currently attached.
+    #[cfg(feature = "pyo3")]
     #[must_use]
     pub fn is_lease_held(&self) -> bool {
         self.lease.is_held()
@@ -741,7 +748,7 @@ mod tests {
     use arrow_array::RecordBatch;
     use tokio::net::TcpListener;
     use vertebra_db::arrow_ffi::decode_arrow_ipc_or_vtbarrow;
-    use vertebra_db::py_cursor::lock_state;
+    use vertebra_db::sync_util::lock_state;
 
     use super::*;
     use crate::codecs::SybaseTypeId;

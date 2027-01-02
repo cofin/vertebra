@@ -273,7 +273,7 @@ fn with_values(metadata: serde_json::Value, values: &[PgValue]) -> Result<Vec<u8
     Ok(out)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "pyo3"))]
 mod tests {
     use super::*;
     use crate::codecs::json::decode_jsonb_binary;

@@ -2,6 +2,7 @@
 //! and MariaDB built on `mysql_async` (`rustls` + `aws-lc-rs`) and `vertebra_db::py_async`.
 
 use std::collections::VecDeque;
+#[cfg(any(test, feature = "pyo3"))]
 use std::fmt::Write as _;
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
@@ -9,35 +10,48 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use mysql_async::prelude::*;
 use mysql_async::{Conn, IsolationLevel, Opts, Params, Pool, Row, Statement, TxOpts, Value};
+#[cfg(feature = "pyo3")]
 use pyo3::exceptions::PyModuleNotFoundError;
+#[cfg(feature = "pyo3")]
 use pyo3::prelude::*;
+#[cfg(feature = "pyo3")]
 use pyo3::sync::PyOnceLock;
+#[cfg(feature = "pyo3")]
 use pyo3::types::{
     PyBool, PyBytes, PyDate, PyDateAccess, PyDateTime, PyDict, PyFloat, PyList, PyString, PyTime,
     PyTimeAccess, PyTzInfoAccess,
 };
 use tokio::sync::Mutex as AsyncMutex;
-use vertebra_db::arrow_ffi::{ArrowFfiInput, ArrowInputPayload, try_extract_arrow_payload};
+use vertebra_db::arrow_ffi::ArrowFfiInput;
+#[cfg(feature = "pyo3")]
+use vertebra_db::arrow_ffi::{ArrowInputPayload, try_extract_arrow_payload};
+#[cfg(feature = "pyo3")]
 use vertebra_db::lease_guard::LeaseGuard;
+#[cfg(feature = "pyo3")]
 use vertebra_db::py_async::{
-    TaskAwaitable, WireResult, block_on_db, construct_py_arrow_cursor, construct_py_arrow_delivery,
-    raw_status, spawn_rust_db_task_with_attr,
+    TaskAwaitable, construct_py_arrow_cursor, construct_py_arrow_delivery, raw_status,
+    spawn_rust_db_task_with_attr,
 };
+#[cfg(any(test, feature = "pyo3"))]
+use vertebra_db::runtime::block_on_db;
+#[cfg(any(test, feature = "pyo3"))]
 use vertebra_db::wire_encode::{
-    RowWireEncoder, WireCell, WireCellSink, WireOutputFormat, WireQuery, encode_wire_result,
-    extract_raw_json_value, write_json_cell,
+    RowWireEncoder, WireCell, WireCellSink, WireOutputFormat, WireQuery, WireResult,
+    encode_wire_result, extract_raw_json_value, write_json_cell,
 };
 
-use crate::arrow_ipc::{
-    MysqlBatchReader, ShmArrowBatchHandle, encode_result_set_to_arrow,
-    encode_result_set_to_shm_batches, resolve_mysql_column_positions,
-};
+#[cfg(feature = "pyo3")]
+use crate::arrow_ipc::ShmArrowBatchHandle;
+use crate::arrow_ipc::{MysqlBatchReader, resolve_mysql_column_positions};
+#[cfg(any(test, feature = "pyo3"))]
+use crate::arrow_ipc::{encode_result_set_to_arrow, encode_result_set_to_shm_batches};
 use crate::config::MySQLConnectConfig;
+#[cfg(feature = "pyo3")]
 use crate::cursor::{AsyncMySQLCursor, SyncMySQLCursor};
 use crate::errors::MySQLError;
-use crate::protocol::{
-    PlaceholderPlan, is_text_only_statement, normalize_mysql_placeholders, split_sql_statements,
-};
+#[cfg(feature = "pyo3")]
+use crate::protocol::{PlaceholderPlan, normalize_mysql_placeholders};
+use crate::protocol::{is_text_only_statement, split_sql_statements};
 
 pub const MYSQL_COMPLETION_DRAINER_ATTR: &str = "_vertebra_mysql_completion_drainer";
 
@@ -60,6 +74,7 @@ pub enum DecodedCell {
     Time(bool, u32, u32, u32, u32, u32),
 }
 
+#[cfg(feature = "pyo3")]
 pub(crate) struct MysqlPyTypes {
     decimal: Py<PyAny>,
     date: Py<PyAny>,
@@ -70,8 +85,10 @@ pub(crate) struct MysqlPyTypes {
     decode_json: Option<Py<PyAny>>,
 }
 
+#[cfg(feature = "pyo3")]
 static MYSQL_PY_TYPES: PyOnceLock<MysqlPyTypes> = PyOnceLock::new();
 
+#[cfg(feature = "pyo3")]
 pub(crate) fn mysql_py_types(py: Python<'_>) -> PyResult<&'static MysqlPyTypes> {
     MYSQL_PY_TYPES.get_or_try_init(py, || {
         let dec_cls = py.import("decimal")?.getattr("Decimal")?.unbind();
@@ -98,6 +115,7 @@ pub(crate) fn mysql_py_types(py: Python<'_>) -> PyResult<&'static MysqlPyTypes> 
     })
 }
 
+#[cfg(feature = "pyo3")]
 impl DecodedCell {
     pub fn into_py_any(self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let types = mysql_py_types(py)?;
@@ -165,6 +183,7 @@ pub struct DecodedResultSet {
     pub last_insert_id: Option<u64>,
 }
 
+#[cfg(feature = "pyo3")]
 impl DecodedResultSet {
     pub fn rows_to_py_dicts(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let types = mysql_py_types(py)?;
@@ -178,10 +197,12 @@ impl DecodedResultSet {
     }
 }
 
+#[cfg(any(test, feature = "pyo3"))]
 struct MysqlResultWireEncoder<'a> {
     result: &'a DecodedResultSet,
 }
 
+#[cfg(any(test, feature = "pyo3"))]
 impl MysqlResultWireEncoder<'_> {
     fn encode_row_with<S: WireCellSink + ?Sized>(
         &self,
@@ -195,6 +216,7 @@ impl MysqlResultWireEncoder<'_> {
     }
 }
 
+#[cfg(any(test, feature = "pyo3"))]
 impl RowWireEncoder for MysqlResultWireEncoder<'_> {
     fn column_names(&self) -> &[String] {
         &[]
@@ -221,6 +243,7 @@ impl RowWireEncoder for MysqlResultWireEncoder<'_> {
     }
 }
 
+#[cfg(any(test, feature = "pyo3"))]
 fn emit_mysql_cell(
     cell: &DecodedCell,
     write: impl FnOnce(WireCell<'_>) -> Result<(), String>,
@@ -266,6 +289,7 @@ fn emit_mysql_cell(
     write(wc)
 }
 
+#[cfg(any(test, feature = "pyo3"))]
 fn encode_mysql_wire(result: &DecodedResultSet, query: WireQuery) -> WireResult {
     let row_count = if result.columns.is_empty() {
         result.affected_rows
@@ -288,6 +312,7 @@ fn encode_mysql_wire(result: &DecodedResultSet, query: WireQuery) -> WireResult 
 }
 
 /// Converts a single Python parameter object into a `mysql_async::Value` while holding the GIL.
+#[cfg(feature = "pyo3")]
 pub fn py_param_to_mysql_value(val: &Bound<'_, PyAny>) -> Result<Value, MySQLError> {
     if val.is_none() {
         return Ok(Value::NULL);
@@ -453,6 +478,7 @@ pub fn py_param_to_mysql_value(val: &Bound<'_, PyAny>) -> Result<Value, MySQLErr
 
 /// Extracts Python query parameters (`None`, positional sequence, or mapping) and normalizes SQL
 /// placeholders into `?` markers and `mysql_async::Params`.
+#[cfg(feature = "pyo3")]
 pub fn prepare_sql_and_params(
     sql: &str,
     parameters: Option<&Bound<'_, PyAny>>,
@@ -842,6 +868,7 @@ impl MySQLClientCore {
         Ok(rs)
     }
 
+    #[cfg(feature = "pyo3")]
     async fn execute_dml(
         &self,
         sql: String,
@@ -1389,6 +1416,7 @@ impl MySQLClientCore {
     }
 }
 
+#[cfg(feature = "pyo3")]
 enum MysqlBulkInput {
     ArrowPayload {
         payload: ArrowInputPayload,
@@ -1414,6 +1442,7 @@ fn validate_mysql_identifier(ident: &str) -> Result<String, MySQLError> {
     Ok(trimmed.replace('.', "`.`"))
 }
 
+#[cfg(feature = "pyo3")]
 fn extract_mysql_bulk_input(
     py: Python<'_>,
     source: &Bound<'_, PyAny>,
@@ -1596,6 +1625,7 @@ fn validate_savepoint_identifier(name: &str) -> Result<String, MySQLError> {
     Ok(trimmed.to_string())
 }
 
+#[cfg(feature = "pyo3")]
 fn attach_lease_slot(slot: &StdMutex<Option<LeaseGuard>>, py: Python<'_>, release: Py<PyAny>) {
     let prev = {
         let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
@@ -1613,6 +1643,7 @@ fn attach_lease_slot(slot: &StdMutex<Option<LeaseGuard>>, py: Python<'_>, releas
     }
 }
 
+#[cfg(feature = "pyo3")]
 fn release_lease_slot(slot: &StdMutex<Option<LeaseGuard>>, py: Python<'_>) {
     let prev = {
         let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
@@ -1623,6 +1654,7 @@ fn release_lease_slot(slot: &StdMutex<Option<LeaseGuard>>, py: Python<'_>) {
     }
 }
 
+#[cfg(feature = "pyo3")]
 fn compile_many_params(
     sql: &str,
     parameter_sets: &Bound<'_, PyAny>,
@@ -1640,6 +1672,7 @@ fn compile_many_params(
     Ok((normalized_sql, compiled_sets))
 }
 
+#[cfg(feature = "pyo3")]
 fn result_sets_to_py_list(py: Python<'_>, sets: Vec<DecodedResultSet>) -> PyResult<Py<PyAny>> {
     let outer = PyList::empty(py);
     for set in sets {
@@ -1648,6 +1681,7 @@ fn result_sets_to_py_list(py: Python<'_>, sets: Vec<DecodedResultSet>) -> PyResu
     Ok(outer.into_any().unbind())
 }
 
+#[cfg(feature = "pyo3")]
 fn shm_batches_to_py_list(
     py: Python<'_>,
     batches: Vec<ShmArrowBatchHandle>,
@@ -1660,6 +1694,7 @@ fn shm_batches_to_py_list(
     Ok(out.into_any().unbind())
 }
 
+#[cfg(feature = "pyo3")]
 fn spawn_mysql_task<F, T, M>(py: Python<'_>, fut: F, map_ok: M) -> PyResult<TaskAwaitable>
 where
     F: std::future::Future<Output = Result<T, MySQLError>> + Send + 'static,
@@ -1675,6 +1710,7 @@ where
     )
 }
 
+#[cfg(feature = "pyo3")]
 macro_rules! impl_mysql_client_pymethods {
     (
         $client:ident,
@@ -1877,6 +1913,7 @@ macro_rules! impl_mysql_client_pymethods {
 }
 
 /// Synchronous MySQL 8.4/9 and MariaDB client backed by `mysql_async` on the shared Tokio runtime.
+#[cfg(feature = "pyo3")]
 #[pyclass(
     module = "vertebra.db.adapters.mysql._native",
     frozen,
@@ -1888,6 +1925,7 @@ pub struct SyncMySQLClient {
     lease: StdMutex<Option<LeaseGuard>>,
 }
 
+#[cfg(feature = "pyo3")]
 impl SyncMySQLClient {
     fn fetch_wire(
         &self,
@@ -1910,6 +1948,7 @@ impl SyncMySQLClient {
     }
 }
 
+#[cfg(feature = "pyo3")]
 impl_mysql_client_pymethods!(
     SyncMySQLClient,
     "SyncMySQLClient",
@@ -2175,6 +2214,7 @@ impl_mysql_client_pymethods!(
 
 /// Asynchronous MySQL 8.4/9 and MariaDB client backed by `mysql_async` and `vertebra_db::py_async`
 /// (`_vertebra_mysql_completion_drainer`).
+#[cfg(feature = "pyo3")]
 #[pyclass(
     module = "vertebra.db.adapters.mysql._native",
     frozen,
@@ -2186,6 +2226,7 @@ pub struct AsyncMySQLClient {
     lease: Arc<StdMutex<Option<LeaseGuard>>>,
 }
 
+#[cfg(feature = "pyo3")]
 impl AsyncMySQLClient {
     fn fetch_wire(
         &self,
@@ -2209,6 +2250,7 @@ impl AsyncMySQLClient {
     }
 }
 
+#[cfg(feature = "pyo3")]
 impl_mysql_client_pymethods!(
     AsyncMySQLClient,
     "AsyncMySQLClient",
@@ -2880,6 +2922,7 @@ mod wire_encode_tests {
         );
     }
 
+    #[cfg(feature = "pyo3")]
     #[test]
     fn extract_mysql_bulk_input_rejects_non_contiguous_and_bad_to_pylist() {
         use crate::errors::MySQLErrorKind;

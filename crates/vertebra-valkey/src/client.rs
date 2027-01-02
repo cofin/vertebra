@@ -1,13 +1,21 @@
 //! PyO3 client and pipeline bindings delegating to `vertebra_resp` macros.
 
+#[cfg(feature = "pyo3")]
 use std::sync::Arc;
 
+#[cfg(feature = "pyo3")]
 use pyo3::exceptions::PyTypeError;
+#[cfg(feature = "pyo3")]
 use pyo3::prelude::*;
+#[cfg(feature = "pyo3")]
 use tokio::sync::Notify;
+#[cfg(feature = "pyo3")]
 use vertebra_db::py_async::{TaskAwaitable, block_on_db, spawn_rust_db_task_with_attr_and_cancel};
+#[cfg(feature = "pyo3")]
 use vertebra_resp::config::{RespConfig, await_pending_python_token};
+#[cfg(feature = "pyo3")]
 use vertebra_resp::error::RespError;
+#[cfg(feature = "pyo3")]
 use vertebra_resp::py_commands::{exec_pipeline, reply_bool, reply_none, reply_pipeline};
 
 pub use vertebra_resp::client::{
@@ -15,10 +23,14 @@ pub use vertebra_resp::client::{
     build_set_cmd, classify_generic_command,
 };
 
+#[cfg(feature = "pyo3")]
 use crate::VALKEY_COMPLETION_DRAINER_ATTR;
+#[cfg(feature = "pyo3")]
 use crate::config::ValkeyClientConfig;
+#[cfg(feature = "pyo3")]
 use crate::pubsub::{AsyncValkeyListener, SyncValkeyListener};
 
+#[cfg(feature = "pyo3")]
 fn exec_sync_valkey<F, T>(py: Python<'_>, engine: &Arc<RespEngine>, fut: F) -> PyResult<T>
 where
     F: std::future::Future<Output = Result<T, RespError>> + Send,
@@ -31,6 +43,7 @@ where
     py.detach(|| block_on_db(fut)).map_err(|e| e.to_py_err(py))
 }
 
+#[cfg(feature = "pyo3")]
 fn spawn_valkey_task<'py, F, T, MapOk>(
     py: Python<'py>,
     fut: F,
@@ -59,6 +72,7 @@ where
     )
 }
 
+#[cfg(feature = "pyo3")]
 fn spawn_valkey_cmd_task<'py, F, T, MapOk>(
     py: Python<'py>,
     config: &RespConfig,
@@ -85,6 +99,7 @@ where
     )
 }
 
+#[cfg(feature = "pyo3")]
 fn resolve_engine_config(
     py: Python<'_>,
     config: Option<&Bound<'_, PyAny>>,
@@ -112,6 +127,7 @@ fn resolve_engine_config(
     }
 }
 
+#[cfg(feature = "pyo3")]
 vertebra_resp::define_valkey_client! {
     /// Synchronous native Valkey client releasing the Python GIL across blocking network calls.
     sync,
@@ -145,6 +161,7 @@ vertebra_resp::define_valkey_client! {
     }
 }
 
+#[cfg(feature = "pyo3")]
 impl SyncValkeyClient {
     fn exec<F, T>(&self, py: Python<'_>, fut: F) -> PyResult<T>
     where
@@ -155,6 +172,7 @@ impl SyncValkeyClient {
     }
 }
 
+#[cfg(feature = "pyo3")]
 vertebra_resp::define_valkey_client! {
     /// Asynchronous native Valkey client resolving Python `asyncio.Future`s via Tokio completion queue.
     async,
@@ -206,6 +224,7 @@ vertebra_resp::define_valkey_client! {
     }
 }
 
+#[cfg(feature = "pyo3")]
 impl AsyncValkeyClient {
     fn spawn_cmd<'py, F, T, MapOk>(
         &self,
@@ -222,6 +241,7 @@ impl AsyncValkeyClient {
     }
 }
 
+#[cfg(feature = "pyo3")]
 vertebra_resp::define_valkey_pipeline!(
     SyncValkeyPipeline,
     module = "vertebra.db.adapters.valkey._native",
@@ -257,6 +277,7 @@ vertebra_resp::define_valkey_pipeline!(
     }
 );
 
+#[cfg(feature = "pyo3")]
 vertebra_resp::define_valkey_pipeline!(
     AsyncValkeyPipeline,
     module = "vertebra.db.adapters.valkey._native",

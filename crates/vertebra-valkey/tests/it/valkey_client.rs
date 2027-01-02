@@ -1351,6 +1351,7 @@ async fn xreadgroup_block_extends_deadline_and_zero_is_untimed() {
     srv.abort();
 }
 
+#[cfg(feature = "pyo3")]
 #[test]
 fn resp_to_py_set_unhashable_fallback_preserves_all_elements() {
     use pyo3::prelude::*;

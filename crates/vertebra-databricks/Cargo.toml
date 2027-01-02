@@ -13,8 +13,9 @@ name = "_databricks"
 crate-type = ["cdylib", "rlib"]
 
 [features]
-default = []
-extension-module = ["pyo3/extension-module"]
+default = ["pyo3"]
+pyo3 = ["dep:pyo3", "vertebra-db/pyo3"]
+extension-module = ["pyo3", "pyo3/extension-module"]
 
 [dependencies]
 arrow-array = { workspace = true }
@@ -25,7 +26,7 @@ bytes = { workspace = true }
 chrono = { workspace = true }
 futures-util = { workspace = true }
 lz4_flex = { workspace = true }
-pyo3 = { workspace = true }
+pyo3 = { workspace = true, optional = true }
 reqwest = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -33,7 +34,7 @@ thiserror = { workspace = true }
 tokio = { workspace = true, features = ["rt", "sync", "time"] }
 url = { workspace = true }
 vertebra-core = { path = "../vertebra-core", default-features = false, features = ["tls-client"] }
-vertebra-db = { path = "../vertebra-db", default-features = false, features = ["arrow-ffi", "arrow-shm", "pyo3", "rustls-provider"] }
+vertebra-db = { path = "../vertebra-db", default-features = false, features = ["arrow-ffi", "arrow-shm", "rustls-provider"] }
 
 [build-dependencies]
 pyo3-build-config = { workspace = true }

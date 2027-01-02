@@ -13,7 +13,7 @@ use rusqlite::backup::Backup;
 use rusqlite::{Connection, InterruptHandle, OpenFlags};
 
 use vertebra_db::arrow_ffi::ArrowFfiInput;
-use vertebra_db::py_cursor::PlanLruCache;
+use vertebra_db::plan_cache::PlanLruCache;
 
 use crate::arrow_bridge::{
     ArrowResultPayload, execute_load_from_arrow, execute_load_from_arrow_input,
@@ -1242,6 +1242,7 @@ impl SqlitePool {
 
     /// Collect declared JSON types only for projections that use this metadata, and optionally
     /// cap how many rows are materialized while still stepping the statement to completion.
+    #[cfg(feature = "pyo3")]
     pub(crate) fn run_with_json_columns(
         &self,
         op: Option<&OpCancel>,

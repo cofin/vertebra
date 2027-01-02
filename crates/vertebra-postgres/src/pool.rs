@@ -128,7 +128,7 @@ pub struct PoolStats {
 /// Callers must detach via [`LoopReaderSlot::detach_async`] outside any pool lock before
 /// closing or reusing the underlying socket on Tokio.
 pub(crate) trait LoopReaderSlot: std::any::Any + Send + Sync + std::fmt::Debug {
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "pyo3"))]
     fn as_any(&self) -> &dyn std::any::Any;
 
     /// Schedule detaching this reader from its Python event loop and return a oneshot receiver
@@ -307,7 +307,7 @@ impl PostgresPool {
     ///
     /// Returns `Ok(None)` when no fresh idle connection is available so the caller can fall back
     /// to [`PostgresPool::acquire`].
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "pyo3"))]
     pub(crate) fn try_acquire_idle(
         self: &Arc<Self>,
     ) -> Result<Option<PooledConnection>, PostgresError> {
@@ -346,7 +346,7 @@ impl PostgresPool {
             }
         }
         for mut stale in expired_to_close {
-            vertebra_db::py_async::db_runtime_handle().spawn(async move {
+            vertebra_db::runtime::db_runtime_handle().spawn(async move {
                 detach_reader_slot(stale.loop_reader.take()).await;
                 let _ = stale.conn.close().await;
             });
@@ -491,7 +491,7 @@ impl OneshotCancelToken {
             if let Ok(rt) = tokio::runtime::Handle::try_current() {
                 rt.spawn(task);
             } else {
-                vertebra_db::py_async::db_runtime_handle().spawn(task);
+                vertebra_db::runtime::db_runtime_handle().spawn(task);
             }
         }
     }
@@ -1183,19 +1183,19 @@ pub struct PooledConnection {
 
 impl PooledConnection {
     /// Borrow the optional event-loop reader slot attached to this pooled connection.
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "pyo3"))]
     pub(crate) fn loop_reader(&self) -> Option<&dyn LoopReaderSlot> {
         self.loop_reader.as_deref()
     }
 
     /// Take the optional event-loop reader slot off this pooled connection.
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "pyo3"))]
     pub(crate) fn take_loop_reader(&mut self) -> Option<Box<dyn LoopReaderSlot>> {
         self.loop_reader.take()
     }
 
     /// Attach an event-loop reader slot to this pooled connection (detaching any previous one).
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "pyo3"))]
     pub(crate) fn set_loop_reader(&mut self, slot: Box<dyn LoopReaderSlot>) {
         self.loop_reader = Some(slot);
     }
@@ -1275,7 +1275,7 @@ impl PooledConnection {
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
                 handle.spawn(task);
             } else {
-                vertebra_db::py_async::db_runtime_handle().spawn(task);
+                vertebra_db::runtime::db_runtime_handle().spawn(task);
             }
         } else {
             pool.slot_notify.notify_one();
@@ -1324,7 +1324,7 @@ impl Drop for PooledConnection {
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(task);
         } else {
-            vertebra_db::py_async::db_runtime_handle().spawn(task);
+            vertebra_db::runtime::db_runtime_handle().spawn(task);
         }
     }
 }

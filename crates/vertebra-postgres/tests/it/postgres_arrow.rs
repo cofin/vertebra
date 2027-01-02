@@ -11,6 +11,7 @@ use arrow_ipc::reader::StreamReader;
 use arrow_ipc::writer::StreamWriter;
 use arrow_schema::{DataType, Field, Schema};
 use bytes::BytesMut;
+#[cfg(feature = "pyo3")]
 use pyo3::types::PyDictMethods;
 use std::io::Cursor;
 use std::sync::Arc;
@@ -22,8 +23,10 @@ use vertebra_postgres::arrow::{
     ArrowOutput, ArrowStorageMode, CID_OID, DEFAULT_ARROW_BATCH_BYTES, DEFAULT_ARROW_BATCH_ROWS,
     DEFAULT_MAX_ARROW_RESULT_BYTES, MAX_ARROW_NESTING_DEPTH, POSTGRES_ARROW_VERSION_KEY,
     PostgresArrowBatchBuilder, PostgresArrowIpcWriter, PostgresArrowSchema, REGPROC_OID,
-    UNKNOWN_OID, XID_OID, XML_OID, arrow_output_into_py_result, shm_output_into_py_cursor,
+    UNKNOWN_OID, XID_OID, XML_OID,
 };
+#[cfg(feature = "pyo3")]
+use vertebra_postgres::arrow::{arrow_output_into_py_result, shm_output_into_py_cursor};
 use vertebra_postgres::codecs::numeric::{decode_numeric_text, encode_numeric_binary};
 use vertebra_postgres::codecs::temporal::{PG_DATE_MIN_FINITE, PG_TS_MAX_FINITE, PG_TS_MIN_FINITE};
 use vertebra_postgres::codecs::{
@@ -3414,6 +3417,7 @@ fn ipc_enforces_adaptive_threshold_boundaries_max_result_bytes_and_cleans_up_shm
     assert_eq!(pid_pg_shm_entries(), baseline_shm);
 }
 
+#[cfg(feature = "pyo3")]
 #[test]
 fn ipc_transfers_shm_capsule_into_frozen_py_result_and_keeps_views_alive_past_release() {
     let _ipc_shm_guard = IPC_SHM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());

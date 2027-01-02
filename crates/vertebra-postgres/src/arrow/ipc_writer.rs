@@ -3,16 +3,21 @@ use std::sync::Arc;
 use arrow_array::RecordBatch;
 use arrow_ipc::writer::StreamWriter;
 use arrow_schema::Schema;
+#[cfg(feature = "pyo3")]
 use pyo3::prelude::*;
+#[cfg(feature = "pyo3")]
 use pyo3::sync::PyOnceLock;
+#[cfg(feature = "pyo3")]
 use pyo3::types::{PyBytes, PyTuple, PyType};
 use vertebra_core::shm::ShmRegion;
+use vertebra_db::arrow_shm::next_shm_name;
 use vertebra_db::arrow_shm::{ARROW_IPC_EOS_MARKER, ShmArrowFrameHeader, ShmArrowStreamWriter};
+#[cfg(feature = "pyo3")]
 use vertebra_db::py_async::construct_py_arrow_cursor;
-use vertebra_db::py_broker::next_shm_name;
 
 use crate::errors::PostgresError;
 
+#[cfg(feature = "pyo3")]
 static POSTGRES_ARROW_RESULT_TYPE: PyOnceLock<Py<PyType>> = PyOnceLock::new();
 
 #[inline]
@@ -27,6 +32,7 @@ fn checked_align8(len: usize) -> Result<usize, PostgresError> {
         .ok_or_else(|| PostgresError::Data("Arrow IPC 8-byte frame alignment overflow".to_string()))
 }
 
+#[cfg(feature = "pyo3")]
 fn resolve_postgres_arrow_result_type(py: Python<'_>) -> PyResult<&Bound<'_, PyType>> {
     let cls = POSTGRES_ARROW_RESULT_TYPE.get_or_try_init(py, || -> PyResult<Py<PyType>> {
         let mod_types = py.import("vertebra.db.adapters.postgres.types")?;
@@ -300,6 +306,7 @@ impl PostgresArrowIpcWriter {
 
 /// Transfer an [`ArrowOutput::Shm`] payload into a `vertebra._vertebra.ArrowCursor` via the C-ABI
 /// `c"vertebra.ShmCapsule"` producer drop callback contract on the caller's Python thread.
+#[cfg(feature = "pyo3")]
 pub fn shm_output_into_py_cursor(py: Python<'_>, output: ArrowOutput) -> PyResult<Py<PyAny>> {
     match output {
         ArrowOutput::Shm {
@@ -320,6 +327,7 @@ pub fn shm_output_into_py_cursor(py: Python<'_>, output: ArrowOutput) -> PyResul
 
 /// Convert a finished [`ArrowOutput`] into a frozen `PostgresArrowResult` (`types.py`) on the
 /// caller's Python thread, transferring SHM ownership across `.so` boundaries via `ShmCapsule`.
+#[cfg(feature = "pyo3")]
 pub fn arrow_output_into_py_result(py: Python<'_>, output: ArrowOutput) -> PyResult<Py<PyAny>> {
     let result_cls = resolve_postgres_arrow_result_type(py)?;
     match output {

@@ -10,7 +10,7 @@ use _mysql::protocol::{
     encrypt_caching_sha2_rsa,
 };
 use mysql_async::{Params, Value};
-use vertebra_db::py_async::block_on_db;
+use vertebra_db::runtime::block_on_db;
 
 fn build_config(dsn: &str, statement_cache_size: usize) -> MySQLConnectConfig {
     MySQLConnectConfig::from_dsn_and_kwargs(

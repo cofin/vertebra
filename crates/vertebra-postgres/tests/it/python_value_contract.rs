@@ -1,5 +1,7 @@
 //! Integration tests for PyO3 extraction and projection of `PgValue` / `QueryResult` (`ch14:t03`).
 
+#![cfg(feature = "pyo3")]
+
 extern crate _postgres as vertebra_postgres;
 
 use pyo3::prelude::*;

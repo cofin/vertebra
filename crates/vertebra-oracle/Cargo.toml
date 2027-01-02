@@ -13,8 +13,9 @@ name = "_oracle"
 crate-type = ["cdylib", "rlib"]
 
 [features]
-default = []
-extension-module = ["pyo3/extension-module"]
+default = ["pyo3"]
+pyo3 = ["dep:pyo3", "vertebra-db/pyo3"]
+extension-module = ["pyo3", "pyo3/extension-module"]
 
 [dependencies]
 aes = "0.9"
@@ -27,7 +28,7 @@ des = "0.9"
 hmac = { workspace = true }
 oracledb = { version = "=26.0.0-beta.7", features = ["arrow"] }
 pbkdf2 = "0.13"
-pyo3 = { workspace = true }
+pyo3 = { workspace = true, optional = true }
 serde_json = { workspace = true }
 sha1 = { workspace = true }
 sha2 = { workspace = true }
@@ -35,7 +36,7 @@ thiserror = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "time", "sync", "macros"] }
 url = { workspace = true }
 vertebra-core = { path = "../vertebra-core", default-features = false, features = ["gcp-auth", "rustls-provider"] }
-vertebra-db = { path = "../vertebra-db", default-features = false, features = ["arrow-ffi", "arrow-shm", "broker", "codecs-oracle", "pyo3"] }
+vertebra-db = { path = "../vertebra-db", default-features = false, features = ["arrow-ffi", "arrow-shm", "broker", "codecs-oracle", "runtime"] }
 zeroize = "1"
 zip = { version = "9", default-features = false, features = ["deflate"] }
 

@@ -4,7 +4,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+#[cfg(feature = "pyo3")]
 use pyo3::prelude::*;
+#[cfg(feature = "pyo3")]
 use pyo3::types::PyCapsule;
 use rustc_hash::FxHashMap;
 use url::Url;
@@ -13,11 +15,12 @@ use vertebra_db::broker_state::{
     BrokerDialect, BrokerExecOutcome, BrokerPinnedOp, BrokerRequestContext, BrokerUnpinnedOp,
     GenericBrokerEngine,
 };
-use vertebra_db::py_async::block_on_db;
-use vertebra_db::py_errors::{SqlStateCategory, classify_sqlstate};
+use vertebra_db::errors::{SqlStateCategory, classify_sqlstate};
+#[cfg(feature = "pyo3")]
+use vertebra_db::new_broker_engine_pycapsule;
+use vertebra_db::runtime::block_on_db;
 use vertebra_db::{
-    BrokerEngineBackend, BrokerPoolBackend, DbRpcScalar, PlaceholderStyle,
-    new_broker_engine_pycapsule, normalize_placeholders,
+    BrokerEngineBackend, BrokerPoolBackend, DbRpcScalar, PlaceholderStyle, normalize_placeholders,
 };
 
 use crate::config::{PostgresConfig, RawPostgresOptions};
@@ -25,6 +28,7 @@ use crate::errors::PostgresError;
 use crate::session::PostgresCancelHandle;
 
 pub mod arrow;
+#[cfg(feature = "pyo3")]
 pub mod async_client;
 pub mod auth;
 pub mod bind_plan;
@@ -34,6 +38,7 @@ pub mod codecs;
 pub mod config;
 pub mod copy;
 pub mod credentials;
+#[cfg(feature = "pyo3")]
 mod cursor;
 pub mod errors;
 pub mod extended;
@@ -44,27 +49,34 @@ mod pipeline_guard;
 pub mod pool;
 pub mod portal;
 pub mod protocol;
+#[cfg(feature = "pyo3")]
 pub mod python_pool;
+#[cfg(feature = "pyo3")]
 pub mod python_values;
 pub mod query;
 pub mod replication;
 pub mod result;
 pub mod session;
+#[cfg(feature = "pyo3")]
 pub mod sync_client;
 pub mod tls;
 pub mod transaction;
 pub mod types;
+#[cfg(feature = "pyo3")]
 pub(crate) mod wire_encode;
 
+#[cfg(feature = "pyo3")]
 pub use crate::async_client::{
     AsyncPostgresArrowStream, AsyncPostgresCopyIn, AsyncPostgresCopyOut, AsyncPostgresListener,
     AsyncPostgresPortal, SyncPostgresListener,
 };
+#[cfg(feature = "pyo3")]
 pub use crate::replication::AsyncPostgresReplication;
 pub use crate::session::statements::{
     CachedStatement, PoolerCapabilities, PoolerMode, StatementCache, StatementKey,
 };
 pub use crate::session::{CommandBudget, CommandDeadlineGuard};
+#[cfg(feature = "pyo3")]
 pub use crate::sync_client::{
     SyncPostgresArrowStream, SyncPostgresCopyIn, SyncPostgresCopyOut, SyncPostgresPortal,
 };
@@ -88,7 +100,9 @@ pub use pipeline::{
 };
 pub use pool::{PoolStats, PooledConnection, PostgresPool, PostgresPoolOptions};
 pub use portal::{ArrowPortalStream, Portal, PortalEvent};
+#[cfg(feature = "pyo3")]
 pub use python_pool::{AsyncPostgresPool, SyncPostgresPool};
+#[cfg(feature = "pyo3")]
 pub use python_values::{
     extract_parameters, extract_pg_value, extract_pipeline_operations, pg_value_to_python,
     pipeline_outcomes_to_python, query_result_to_python, server_error_to_python,
@@ -103,6 +117,7 @@ pub use transaction::{
 };
 pub use types::{CompositeField, TypeCatalog, TypeInfo, TypeKind};
 
+#[cfg(feature = "pyo3")]
 pub use vertebra_db::py_broker::FREE_THREADED;
 
 /// Whether the `vertebra.db.adapters.postgres._native` module requires the GIL on import (`false`).
@@ -661,11 +676,13 @@ impl BrokerPoolBackend for PostgresBrokerBackend {
 }
 
 /// Export the `vertebra.BrokerEngineCapsule` PyCapsule for PostgreSQL (`DIALECT_TAG_POSTGRES = 1`).
+#[cfg(feature = "pyo3")]
 #[pyfunction]
 pub fn broker_engine_capsule(py: Python<'_>) -> PyResult<Bound<'_, PyCapsule>> {
     new_broker_engine_pycapsule(py, Arc::new(PostgresBrokerBackend::new()))
 }
 
+#[cfg(feature = "pyo3")]
 #[pymodule(name = "_native", gil_used = false)]
 fn _postgres(m: &Bound<'_, PyModule>) -> PyResult<()> {
     vertebra_db::py_async::configure_runtime(vertebra_db::py_async::RuntimeConfig {

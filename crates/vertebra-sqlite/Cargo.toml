@@ -13,20 +13,21 @@ name = "_sqlite"
 crate-type = ["cdylib", "rlib"]
 
 [features]
-default = []
-extension-module = ["pyo3/extension-module"]
+default = ["pyo3"]
+pyo3 = ["dep:pyo3", "vertebra-db/pyo3"]
+extension-module = ["pyo3", "pyo3/extension-module"]
 
 [dependencies]
 arrow-array = { workspace = true }
 arrow-ipc = { workspace = true }
 arrow-schema = { workspace = true }
 parking_lot = { workspace = true }
-pyo3 = { workspace = true }
+pyo3 = { workspace = true, optional = true }
 rusqlite = { version = "=0.44.0", default-features = false, features = ["bundled", "modern_sqlite", "hooks", "serialize", "blob", "column_decltype", "backup", "cache"] }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 vertebra-core = { path = "../vertebra-core", default-features = false }
-vertebra-db = { path = "../vertebra-db", default-features = false, features = ["arrow-ffi", "arrow-shm", "broker", "pyo3"] }
+vertebra-db = { path = "../vertebra-db", default-features = false, features = ["arrow-ffi", "arrow-shm", "broker"] }
 
 [build-dependencies]
 pyo3-build-config = { workspace = true }

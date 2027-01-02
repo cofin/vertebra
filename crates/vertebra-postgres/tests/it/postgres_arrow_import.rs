@@ -22,7 +22,9 @@ use arrow_ipc::writer::StreamWriter;
 use arrow_schema::{DataType, Field, Fields, Schema, TimeUnit};
 use bytes::{BufMut, BytesMut};
 use half::f16;
+#[cfg(feature = "pyo3")]
 use pyo3::prelude::*;
+#[cfg(feature = "pyo3")]
 use pyo3::types::PyDict;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -1898,6 +1900,7 @@ async fn wire_generation_cancellation_fences_pg_catalog_lookup_and_start_copy_in
     }
 }
 
+#[cfg(feature = "pyo3")]
 struct ArrowCursorPatchGuard<'py> {
     sys: Bound<'py, PyModule>,
     orig_profile: Bound<'py, PyAny>,
@@ -1906,6 +1909,7 @@ struct ArrowCursorPatchGuard<'py> {
     orig_to_arrow_table: Bound<'py, PyAny>,
 }
 
+#[cfg(feature = "pyo3")]
 impl<'py> ArrowCursorPatchGuard<'py> {
     fn capture(py: Python<'py>) -> Self {
         let sys = py.import("sys").unwrap_or_else(|err| {
@@ -1956,6 +1960,7 @@ impl<'py> ArrowCursorPatchGuard<'py> {
     }
 }
 
+#[cfg(feature = "pyo3")]
 impl Drop for ArrowCursorPatchGuard<'_> {
     fn drop(&mut self) {
         let _ = self.sys.call_method1("setprofile", (&self.orig_profile,));
@@ -1966,6 +1971,7 @@ impl Drop for ArrowCursorPatchGuard<'_> {
     }
 }
 
+#[cfg(feature = "pyo3")]
 #[test]
 fn python_arrow_ipc_chunkers_and_loaders_stream_without_row_materialization() {
     let _py_lock = crate::support::lock_python_test();

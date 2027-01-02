@@ -93,7 +93,7 @@ pub(crate) enum ConnectionStream {
 }
 
 impl ConnectionStream {
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "pyo3"))]
     pub(crate) fn raw_fd_if_plain(&self) -> Option<std::os::fd::RawFd> {
         match self {
             Self::Transport(s) => s.raw_fd_if_plain(),
@@ -101,7 +101,7 @@ impl ConnectionStream {
         }
     }
 
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "pyo3"))]
     pub(crate) fn try_write_plain(&self, buf: &[u8]) -> Option<std::io::Result<usize>> {
         match self {
             Self::Transport(s) => s.try_write_plain(buf),
@@ -109,7 +109,7 @@ impl ConnectionStream {
         }
     }
 
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "pyo3"))]
     pub(crate) fn try_read_buf_plain(&self, buf: &mut BytesMut) -> Option<std::io::Result<usize>> {
         match self {
             Self::Transport(s) => s.try_read_buf_plain(buf),

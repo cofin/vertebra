@@ -3,18 +3,22 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+#[cfg(feature = "pyo3")]
 use pyo3::prelude::*;
+#[cfg(feature = "pyo3")]
 use pyo3::types::PyAny;
 use tokio::sync::oneshot;
 use vertebra_core::notify::SyncCompletionQueue;
 use vertebra_db::oracle::OracleSessionAttrs;
+#[cfg(feature = "pyo3")]
 use vertebra_db::py_async::{TaskAwaitable, spawn_rust_db_task_with_attr};
-use vertebra_db::py_cursor::lock_state;
+use vertebra_db::sync_util::lock_state;
 
 use super::break_handle::OracleBreakHandle;
 use super::session::{
     NEXT_WORKER_ID, ReplyChannel, WorkerCommand, WorkerEnvelope, WorkerReply, WorkerSession,
 };
+#[cfg(feature = "pyo3")]
 use crate::client::ORACLE_COMPLETION_DRAINER_ATTR;
 use crate::config::OracleClientConfig;
 use crate::errors::OracleError;
@@ -435,7 +439,7 @@ impl OracleWorkerHandle {
         }
     }
 
-    pub(crate) fn ensure_open(&self) -> Result<(), OracleError> {
+    pub fn ensure_open(&self) -> Result<(), OracleError> {
         if self.is_closed() {
             return Err(OracleError::Interface("Oracle client is closed".to_owned()));
         }
@@ -460,7 +464,7 @@ impl OracleWorkerHandle {
         Ok(())
     }
 
-    pub(crate) fn dispatch_sync(&self, cmd: WorkerCommand) -> Result<WorkerReply, OracleError> {
+    pub fn dispatch_sync(&self, cmd: WorkerCommand) -> Result<WorkerReply, OracleError> {
         if matches!(cmd, WorkerCommand::Close) {
             self.close_sync()?;
             return Ok(WorkerReply::Unit);
@@ -472,6 +476,7 @@ impl OracleWorkerHandle {
         outcome
     }
 
+    #[cfg(feature = "pyo3")]
     pub(crate) fn dispatch_async<M>(
         &self,
         py: Python<'_>,
@@ -595,10 +600,7 @@ impl OracleWorkerHandle {
         )
     }
 
-    pub(crate) async fn dispatch_async_raw(
-        &self,
-        cmd: WorkerCommand,
-    ) -> Result<WorkerReply, OracleError> {
+    pub async fn dispatch_async_raw(&self, cmd: WorkerCommand) -> Result<WorkerReply, OracleError> {
         if matches!(cmd, WorkerCommand::Close) {
             let (already_closed, taken) = {
                 let mut guard = lock_state(&self.worker_thread);

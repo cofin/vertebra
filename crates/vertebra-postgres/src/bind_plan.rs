@@ -4,14 +4,19 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::sync::{Arc, OnceLock};
 
+#[cfg(feature = "pyo3")]
 use pyo3::prelude::*;
+#[cfg(feature = "pyo3")]
 use pyo3::sync::PyOnceLock;
+#[cfg(feature = "pyo3")]
 use pyo3::types::{
     PyByteArray, PyBytes, PyDict, PyList, PyMemoryView, PySequence, PyString, PyTuple, PyType,
 };
-use vertebra_db::py_cursor::ShardedPlanCache;
+use vertebra_db::plan_cache::ShardedPlanCache;
 
-use crate::errors::{PostgresError, postgres_error_to_py};
+use crate::errors::PostgresError;
+#[cfg(feature = "pyo3")]
+use crate::errors::postgres_error_to_py;
 
 /// Maximum number of distinct SQL bind plans retained in the process-wide LRU cache.
 pub const BIND_PLAN_CACHE_CAPACITY: usize = 1024;
@@ -438,18 +443,22 @@ pub fn plan_for(sql: &str) -> Result<Arc<BindPlan>, PostgresError> {
     global_cache().get_or_try_insert(sql, || scan(sql).map(Arc::new))
 }
 
+#[cfg(feature = "pyo3")]
 pub(crate) fn abc_mapping_type<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyType>> {
     Ok(resolve_py_types(py)?.abc_mapping.bind(py).clone())
 }
 
+#[cfg(feature = "pyo3")]
 struct BindPlanPyTypes {
     programming_error: Py<PyType>,
     abc_mapping: Py<PyType>,
     abc_sequence: Py<PyType>,
 }
 
+#[cfg(feature = "pyo3")]
 static BIND_PLAN_PY_TYPES: PyOnceLock<BindPlanPyTypes> = PyOnceLock::new();
 
+#[cfg(feature = "pyo3")]
 fn resolve_py_types(py: Python<'_>) -> PyResult<&'static BindPlanPyTypes> {
     BIND_PLAN_PY_TYPES.get_or_try_init(py, || {
         let programming_error = match py
@@ -480,6 +489,7 @@ fn resolve_py_types(py: Python<'_>) -> PyResult<&'static BindPlanPyTypes> {
     })
 }
 
+#[cfg(feature = "pyo3")]
 fn programming_err(py: Python<'_>, message: &str) -> PyErr {
     let types = match resolve_py_types(py) {
         Ok(t) => t,
@@ -497,6 +507,7 @@ fn programming_err(py: Python<'_>, message: &str) -> PyErr {
     }
 }
 
+#[cfg(feature = "pyo3")]
 fn sequence_to_tuple<'py>(
     py: Python<'py>,
     parameters: &Bound<'py, PyAny>,
@@ -522,6 +533,7 @@ fn sequence_to_tuple<'py>(
 /// `None` and empty inputs return an empty tuple. A mapping with [`BindStyle::Named`] returns
 /// a tuple ordered by `plan.names`. A sequence is returned unchanged when it is already an
 /// exact `tuple` and converted to a `tuple` otherwise.
+#[cfg(feature = "pyo3")]
 pub fn order_parameters<'py>(
     py: Python<'py>,
     plan: &BindPlan,
@@ -677,6 +689,7 @@ pub fn order_parameters<'py>(
 }
 
 /// Compile PostgreSQL SQL placeholders and order parameters in a single cached Rust pass.
+#[cfg(feature = "pyo3")]
 #[pyfunction]
 #[pyo3(signature = (sql, parameters = None))]
 pub fn compile_binds(
@@ -701,6 +714,7 @@ pub fn compile_binds(
 }
 
 /// Return the expected parameter count for `sql` using the cached PostgreSQL bind plan compiler.
+#[cfg(feature = "pyo3")]
 #[pyfunction]
 #[pyo3(signature = (sql,))]
 pub fn plan_param_count(py: Python<'_>, sql: &str) -> PyResult<usize> {
@@ -714,6 +728,7 @@ pub fn plan_param_count(py: Python<'_>, sql: &str) -> PyResult<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "pyo3")]
     use std::ffi::CString;
 
     #[test]
@@ -883,6 +898,7 @@ mod tests {
         assert!(len > 0 && len <= BIND_PLAN_CACHE_CAPACITY);
     }
 
+    #[cfg(feature = "pyo3")]
     #[test]
     fn bind_plan_order_parameters_and_compile_binds() {
         Python::attach(|py| {

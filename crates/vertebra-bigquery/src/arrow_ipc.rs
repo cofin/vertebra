@@ -10,11 +10,11 @@ use vertebra_db::arrow_ffi::{
     ArrowFfiInput, decode_arrow_ipc_stream_guarded, project_record_batch,
     record_batch_logical_memory_size, resolve_column_indices, unpack_dictionary_batch,
 };
+use vertebra_db::arrow_shm::next_shm_name;
 use vertebra_db::arrow_shm::{
     ARROW_IPC_EOS_MARKER, IpcDataFrameKind, SHM_ARROW_MAGIC, ShmArrowFrameHeader,
     ShmArrowStreamWriter, parse_ipc_stream_frames,
 };
-use vertebra_db::py_broker::next_shm_name;
 
 use crate::client::BigQueryError;
 use crate::codec::BigQueryWriteMode;

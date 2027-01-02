@@ -3,13 +3,20 @@
 //! Resolves `GoogleCloudAuthError`, `BigQueryError`, and `BigQueryRowError` via
 //! `vertebra_db::py_errors` so Python callers catch the exact shared exception hierarchy.
 
+#[cfg(feature = "pyo3")]
 use pyo3::prelude::*;
+#[cfg(feature = "pyo3")]
 use pyo3::types::{PyDict, PyList};
+#[cfg(feature = "pyo3")]
 use vertebra_db::gcp::{GcpErrorInfo, code_number, gax_error_info, http_code};
+#[cfg(feature = "pyo3")]
 use vertebra_db::py_errors::{DbPyExceptionTypes, instantiate_gcp_exc, resolve_db_exceptions};
 
-use crate::client::{BigQueryError, BigQueryRowError};
+use crate::client::BigQueryError;
+#[cfg(feature = "pyo3")]
+use crate::client::BigQueryRowError;
 
+#[cfg(feature = "pyo3")]
 fn row_errors_to_py(
     py: Python<'_>,
     types: &DbPyExceptionTypes,
@@ -35,6 +42,7 @@ fn row_errors_to_py(
     err
 }
 
+#[cfg(feature = "pyo3")]
 fn bigquery_error_with(py: Python<'_>, types: &DbPyExceptionTypes, err: BigQueryError) -> PyErr {
     match err {
         BigQueryError::Auth(message) => instantiate_gcp_exc(
@@ -112,6 +120,7 @@ impl From<vertebra_db::gcp::StrictTlsConfigError> for BigQueryError {
 }
 
 /// Convert a native [`BigQueryError`] into a typed Python `BigQueryError` / `GoogleCloudAuthError`.
+#[cfg(feature = "pyo3")]
 pub fn bigquery_error_to_py(py: Python<'_>, err: BigQueryError) -> PyErr {
     match resolve_db_exceptions(py) {
         Ok(types) => bigquery_error_with(py, types, err),
@@ -119,7 +128,7 @@ pub fn bigquery_error_to_py(py: Python<'_>, err: BigQueryError) -> PyErr {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "pyo3"))]
 mod tests {
     use pyo3::prelude::*;
     use pyo3::types::{PyDict, PyList};

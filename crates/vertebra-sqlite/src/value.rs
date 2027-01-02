@@ -1,12 +1,17 @@
 //! SQLite parameter binding and result value conversions.
 
+#[cfg(feature = "pyo3")]
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+#[cfg(feature = "pyo3")]
 use pyo3::exceptions::PyValueError;
+#[cfg(feature = "pyo3")]
 use pyo3::prelude::*;
+#[cfg(feature = "pyo3")]
 use pyo3::sync::PyOnceLock;
+#[cfg(feature = "pyo3")]
 use pyo3::types::{
     PyBool, PyByteArray, PyBytes, PyDict, PyFloat, PyInt, PyList, PyMapping, PySequence, PyString,
     PyTuple,
@@ -14,7 +19,9 @@ use pyo3::types::{
 use rusqlite::ToSql;
 use rusqlite::types::{Assign, ValueRef};
 
+#[cfg(feature = "pyo3")]
 use vertebra_db::py_cursor::{encode_json_param, rows_to_structs_or_raw};
+#[cfg(feature = "pyo3")]
 use vertebra_db::wire_encode::{
     RowWireEncoder, WireCell, WireCellSink, validate_json, write_json_cell,
 };
@@ -60,6 +67,7 @@ impl From<ValueRef<'_>> for SqliteValue {
     }
 }
 
+#[cfg(feature = "pyo3")]
 impl SqliteValue {
     /// Convert this `SqliteValue` into a Python object.
     pub fn into_py(self, py: Python<'_>) -> Py<PyAny> {
@@ -204,6 +212,7 @@ impl BoundParams {
     }
 
     /// Extract `BoundParams` from an optional Python parameter collection.
+    #[cfg(feature = "pyo3")]
     pub fn from_py(parameters: Option<&Bound<'_, PyAny>>) -> Result<Self, SqliteClientError> {
         let Some(param_obj) = parameters else {
             return Ok(Self::Empty);
@@ -412,6 +421,7 @@ impl JsonColumn {
         Self::Plain
     }
 
+    #[cfg(feature = "pyo3")]
     fn contains_json(self, text: &str) -> bool {
         match self {
             Self::Plain => false,
@@ -421,11 +431,13 @@ impl JsonColumn {
     }
 }
 
+#[cfg(feature = "pyo3")]
 pub(crate) struct SqliteRowsWireEncoder {
     pub outcome: StatementOutcome,
     pub json_columns: Vec<JsonColumn>,
 }
 
+#[cfg(feature = "pyo3")]
 impl SqliteRowsWireEncoder {
     fn json_column(&self, col: usize) -> JsonColumn {
         self.json_columns
@@ -484,6 +496,7 @@ impl SqliteRowsWireEncoder {
     }
 }
 
+#[cfg(feature = "pyo3")]
 impl SqliteRowsWireEncoder {
     fn encode_row_with<S: WireCellSink + ?Sized>(
         &self,
@@ -497,6 +510,7 @@ impl SqliteRowsWireEncoder {
     }
 }
 
+#[cfg(feature = "pyo3")]
 impl RowWireEncoder for SqliteRowsWireEncoder {
     fn column_names(&self) -> &[String] {
         self.outcome.columns.as_deref().unwrap_or_default()
@@ -515,6 +529,7 @@ impl RowWireEncoder for SqliteRowsWireEncoder {
     }
 }
 
+#[cfg(feature = "pyo3")]
 impl QueryResult {
     /// Convert this `QueryResult` into a Python `(columns, rows)` tuple.
     pub fn into_py(self, py: Python<'_>) -> PyResult<Py<PyAny>> {
@@ -561,6 +576,7 @@ pub enum PipelineResultItem {
     Query(QueryResult),
 }
 
+#[cfg(feature = "pyo3")]
 impl PipelineResultItem {
     /// Convert this pipeline item into a Python object.
     pub fn into_py(self, py: Python<'_>) -> PyResult<Py<PyAny>> {

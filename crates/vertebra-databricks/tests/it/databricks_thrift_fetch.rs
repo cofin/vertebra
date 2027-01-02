@@ -6,7 +6,9 @@ use std::time::Duration;
 
 use _databricks::arrow_rows::arrow_streams_to_rows;
 use _databricks::codec::{DatabricksCellValue, DatabricksQueryOptions};
-use _databricks::errors::{DatabricksError, databricks_error_to_py};
+use _databricks::errors::DatabricksError;
+#[cfg(feature = "pyo3")]
+use _databricks::errors::databricks_error_to_py;
 use _databricks::thrift_client::{DEFAULT_THRIFT_FETCH_ROWS, ThriftClientConfig, ThriftHttpClient};
 use _databricks::thrift_fetch::{ThriftArrowShmOutcome, ThriftExecutionOutcome};
 use _databricks::thrift_proto::{BinaryReader, BinaryWriter, TMessageType, TType};
@@ -19,10 +21,13 @@ use arrow_ipc::reader::StreamReader;
 use arrow_ipc::writer::StreamWriter;
 use arrow_schema::{DataType, Field, Schema};
 use lz4_flex::frame::FrameEncoder;
+#[cfg(feature = "pyo3")]
 use pyo3::Python;
+#[cfg(feature = "pyo3")]
 use pyo3::types::PyAnyMethods as _;
 use url::Url;
 use vertebra_db::arrow_shm::ShmArrowFrameHeader;
+#[cfg(feature = "pyo3")]
 use vertebra_db::py_errors::resolve_db_exceptions;
 
 use crate::common::{MockResponse, spawn_loopback, spawn_loopback_async};
@@ -1207,32 +1212,35 @@ async fn thrift_network_and_operation_timeouts_map_to_transient_python_exception
         "expected Timeout, got {reqwest_timeout_err:?}"
     );
 
-    Python::initialize();
-    Python::attach(|py| {
-        let types = resolve_db_exceptions(py).expect("exception types");
-        for err in [
-            op_timeout_err,
-            reqwest_timeout_err,
-            DatabricksError::Thrift {
-                message: "sqlstate timeout".into(),
-                sqlstate: Some("HYT00".into()),
-                error_code: None,
-            },
-            DatabricksError::Thrift {
-                message: "sqlstate timeout 57014".into(),
-                sqlstate: Some("57014".into()),
-                error_code: None,
-            },
-        ] {
-            let py_err = databricks_error_to_py(py, err);
-            assert!(py_err.is_instance(py, types.operational.bind(py)));
-            let is_transient = py_err
-                .value(py)
-                .getattr("is_transient")
-                .expect("is_transient")
-                .extract::<bool>()
-                .expect("bool");
-            assert!(is_transient, "expected is_transient=True for {py_err:?}");
-        }
-    });
+    #[cfg(feature = "pyo3")]
+    {
+        Python::initialize();
+        Python::attach(|py| {
+            let types = resolve_db_exceptions(py).expect("exception types");
+            for err in [
+                op_timeout_err,
+                reqwest_timeout_err,
+                DatabricksError::Thrift {
+                    message: "sqlstate timeout".into(),
+                    sqlstate: Some("HYT00".into()),
+                    error_code: None,
+                },
+                DatabricksError::Thrift {
+                    message: "sqlstate timeout 57014".into(),
+                    sqlstate: Some("57014".into()),
+                    error_code: None,
+                },
+            ] {
+                let py_err = databricks_error_to_py(py, err);
+                assert!(py_err.is_instance(py, types.operational.bind(py)));
+                let is_transient = py_err
+                    .value(py)
+                    .getattr("is_transient")
+                    .expect("is_transient")
+                    .extract::<bool>()
+                    .expect("bool");
+                assert!(is_transient, "expected is_transient=True for {py_err:?}");
+            }
+        });
+    }
 }

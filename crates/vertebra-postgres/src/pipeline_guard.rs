@@ -177,7 +177,7 @@ pub(crate) fn validate_pipeline_commands<'a>(
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "pyo3"))]
 mod tests {
     use pyo3::prelude::*;
 

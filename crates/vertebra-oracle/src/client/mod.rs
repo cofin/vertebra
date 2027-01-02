@@ -1,28 +1,38 @@
 //! Per-connection Rust worker thread, completion bridge, and out-of-band `break_execution()` cancellation.
 
+#[cfg(feature = "pyo3")]
 mod extract;
+#[cfg(feature = "pyo3")]
 mod py;
 mod sql_facts;
 mod worker;
 
+#[cfg(feature = "pyo3")]
 use pyo3::prelude::*;
+#[cfg(feature = "pyo3")]
 use pyo3::types::{PyAny, PyDict, PyTuple};
 
+#[cfg(feature = "pyo3")]
 pub(crate) use extract::{
     build_raw_oracle_options, extract_bind_args, extract_bind_seq, extract_oracle_arrow_input,
     extract_out_bind_spec, extract_pipeline_ops,
 };
+#[cfg(feature = "pyo3")]
 pub(crate) use py::encode_oracle_wire_reply;
+#[cfg(feature = "pyo3")]
 pub use py::{AsyncOracleClient, OraclePipelineOutcome, SyncOracleClient};
 pub use sql_facts::validate_savepoint_identifier;
+#[cfg(feature = "pyo3")]
 pub(crate) use sql_facts::{StatementFacts, StatementKind, statement_facts};
-pub use worker::{OracleBreakHandle, OracleWorkerHandle};
-pub(crate) use worker::{WorkerCommand, WorkerReply};
+pub use worker::{OracleBreakHandle, OracleWorkerHandle, WorkerCommand, WorkerReply};
 
 use crate::errors::OracleError;
-use crate::types::{OracleCellValue, OracleColumn, OracleQueryResult};
+#[cfg(feature = "pyo3")]
+use crate::types::OracleQueryResult;
+use crate::types::{OracleCellValue, OracleColumn};
 
 /// Attribute name used to attach `vertebra.db.adapters.oracle._native`'s `AsyncCompletionQueue` drainer to an `asyncio` event loop.
+#[cfg(feature = "pyo3")]
 pub const ORACLE_COMPLETION_DRAINER_ATTR: &str = "_vertebra_oracle_completion_drainer";
 
 /// Capability constant indicating whether `oracledb` exposes non-blocking TTC wire pipelining (`false` on `=26.0.0-beta.5`).
@@ -59,6 +69,7 @@ pub enum OutBindsPayload {
     Named(Vec<(String, OracleCellValue)>),
 }
 
+#[cfg(feature = "pyo3")]
 impl OutBindsPayload {
     fn into_py_object(
         self,
@@ -100,6 +111,7 @@ pub struct WorkerQueryOutcome {
     pub fetch_decimals: bool,
 }
 
+#[cfg(feature = "pyo3")]
 impl WorkerQueryOutcome {
     fn into_py_query_result(self, py: Python<'_>) -> PyResult<OracleQueryResult> {
         let mut py_cols = Vec::with_capacity(self.columns.len());
@@ -133,7 +145,7 @@ impl WorkerQueryOutcome {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct PipelineOpSpec {
+pub struct PipelineOpSpec {
     pub sql: String,
     pub params: BindArgs,
     pub returns_rows: Option<bool>,
@@ -142,12 +154,13 @@ pub(crate) struct PipelineOpSpec {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) enum WorkerPipelineStepOutcome {
+pub enum WorkerPipelineStepOutcome {
     Completed(WorkerQueryOutcome),
     Error(OracleError),
     Skipped,
 }
 
+#[cfg(feature = "pyo3")]
 impl WorkerPipelineStepOutcome {
     fn into_py_outcome(self, py: Python<'_>) -> PyResult<OraclePipelineOutcome> {
         match self {

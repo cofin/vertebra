@@ -9,7 +9,6 @@
 
 mod awaitable;
 mod drainer;
-mod runtime;
 #[cfg(test)]
 mod tests;
 
@@ -33,21 +32,16 @@ use pyo3::types::PyWeakrefReference;
 use awaitable::AwaitableOutcome;
 use awaitable::{AwaitableCore, CancelAction, ProducerToken};
 use drainer::{CompletionRing, ensure_completion_ring};
-#[cfg(test)]
-use runtime::{
-    EMBEDDED_RUNTIME_HANDLE, format_runtime_thread_name, resolve_max_blocking_threads,
-    resolve_runtime_worker_threads,
-};
 
+pub use crate::runtime::{
+    RuntimeConfig, block_on_runtime, configure_runtime, runtime_handle, set_embedded_runtime_handle,
+};
 pub use awaitable::{
     CompletedTask, ManualTaskCompletion, OutcomeProducer, ReadyAwaitable, TaskAwaitIter,
     TaskAwaitable, TaskHandle, create_manual_task_awaitable, ensure_gc_tracked, new_gc_tracked,
     ready_err, ready_ok,
 };
 pub use drainer::CompletionDrainer;
-pub use runtime::{
-    RuntimeConfig, block_on_runtime, configure_runtime, runtime_handle, set_embedded_runtime_handle,
-};
 
 static GET_RUNNING_LOOP: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 static COPY_CONTEXT: PyOnceLock<Py<PyAny>> = PyOnceLock::new();

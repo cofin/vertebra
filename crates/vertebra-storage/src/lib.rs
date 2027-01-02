@@ -5,44 +5,66 @@ pub mod oci;
 pub mod signing;
 pub mod store;
 
+#[cfg(feature = "pyo3")]
 use std::collections::HashMap;
+#[cfg(feature = "pyo3")]
 use std::future::Future;
+#[cfg(feature = "pyo3")]
 use std::sync::{Arc, Mutex};
 
+#[cfg(feature = "pyo3")]
 use bytes::Bytes;
+#[cfg(feature = "pyo3")]
 use futures_util::StreamExt;
+#[cfg(feature = "pyo3")]
 use futures_util::stream::BoxStream;
+#[cfg(feature = "pyo3")]
 use pyo3::IntoPyObjectExt;
+#[cfg(feature = "pyo3")]
 use pyo3::buffer::PyBuffer;
+#[cfg(feature = "pyo3")]
 use pyo3::exceptions::{
     PyBufferError, PyFileExistsError, PyFileNotFoundError, PyNotADirectoryError,
     PyNotImplementedError, PyOSError, PyPermissionError, PyRuntimeError, PyStopAsyncIteration,
     PyStopIteration, PyValueError,
 };
+#[cfg(feature = "pyo3")]
 use pyo3::prelude::*;
+#[cfg(feature = "pyo3")]
 use pyo3::pybacked::PyBackedBytes;
+#[cfg(feature = "pyo3")]
 use pyo3::sync::PyOnceLock;
+#[cfg(feature = "pyo3")]
 use pyo3::types::{PyBytes, PyCapsule, PyDict, PyType};
+#[cfg(feature = "pyo3")]
 use vertebra_core::gcp_auth::SharedGcpTokenCacheHandle;
+#[cfg(feature = "pyo3")]
 pub use vertebra_core::py_async::TaskAwaitable;
+#[cfg(feature = "pyo3")]
 use vertebra_core::py_async::{ready_err, ready_ok, spawn_rust_task_with_attr};
 
+#[cfg(feature = "pyo3")]
 use crate::oci::{
     OciCavageCredentials, OciParConfig, build_oci_par_url, extract_oci_par_object_key,
     sign_oci_cavage_request,
 };
+#[cfg(feature = "pyo3")]
 use crate::signing::{
     AwsSigV4HeaderConfig, AzureSasConfig, GcsSignConfig, GcsV4CanonicalRequest, GcsVerifyConfig,
     HmacSigner, S3SignConfig, resolve_gcs_endpoint_origin,
 };
+#[cfg(feature = "pyo3")]
 use crate::store::{
     MultipartUploadSession, ObjectStoreEngine, PutConditionalOptions, StorageError,
     StoredObjectMeta, block_on_storage, chunk_uniform_parts, runtime_handle, validate_expected_hex,
 };
 
+#[cfg(feature = "pyo3")]
 static PRECONDITION_ERROR_TYPE: PyOnceLock<Py<PyType>> = PyOnceLock::new();
+#[cfg(feature = "pyo3")]
 static INTEGRITY_ERROR_TYPE: PyOnceLock<Py<PyType>> = PyOnceLock::new();
 
+#[cfg(feature = "pyo3")]
 fn make_typing_err(class_name: &'static str, message: String) -> PyErr {
     let cached_slot = match class_name {
         "PreconditionError" => Some(&PRECONDITION_ERROR_TYPE),
@@ -72,6 +94,7 @@ fn make_typing_err(class_name: &'static str, message: String) -> PyErr {
     })
 }
 
+#[cfg(feature = "pyo3")]
 fn has_not_a_directory_source(source: &(dyn std::error::Error + 'static)) -> bool {
     let mut current: Option<&(dyn std::error::Error + 'static)> = Some(source);
     while let Some(err) = current {
@@ -85,6 +108,7 @@ fn has_not_a_directory_source(source: &(dyn std::error::Error + 'static)) -> boo
     false
 }
 
+#[cfg(feature = "pyo3")]
 fn to_py_err(err: StorageError) -> PyErr {
     match err {
         StorageError::InvalidUrl(u, msg) => PyValueError::new_err(format!("{u}: {msg}")),
@@ -126,6 +150,7 @@ fn to_py_err(err: StorageError) -> PyErr {
     }
 }
 
+#[cfg(feature = "pyo3")]
 fn run_sync<T: Send>(
     py: Python<'_>,
     fut: impl Future<Output = Result<T, StorageError>> + Send,
@@ -133,6 +158,7 @@ fn run_sync<T: Send>(
     py.detach(|| block_on_storage(fut)).map_err(to_py_err)
 }
 
+#[cfg(feature = "pyo3")]
 fn validate_chunk_size(chunk_size: Option<usize>) -> PyResult<Option<usize>> {
     if chunk_size == Some(0) {
         return Err(PyValueError::new_err("chunk_size must be >= 1"));
@@ -140,6 +166,7 @@ fn validate_chunk_size(chunk_size: Option<usize>) -> PyResult<Option<usize>> {
     Ok(chunk_size)
 }
 
+#[cfg(feature = "pyo3")]
 fn validate_positive_i64(name: &str, value: i64) -> PyResult<usize> {
     if value < 1 {
         return Err(PyValueError::new_err(format!("{name} must be >= 1")));
@@ -147,6 +174,7 @@ fn validate_positive_i64(name: &str, value: i64) -> PyResult<usize> {
     usize::try_from(value).map_err(|_| PyValueError::new_err(format!("{name} is too large")))
 }
 
+#[cfg(feature = "pyo3")]
 fn validate_limit(limit: usize) -> PyResult<usize> {
     if limit == 0 {
         return Err(PyValueError::new_err("limit must be >= 1"));
@@ -154,6 +182,7 @@ fn validate_limit(limit: usize) -> PyResult<usize> {
     Ok(limit)
 }
 
+#[cfg(feature = "pyo3")]
 fn build_put_opts(
     content_type: Option<String>,
     attributes: Option<HashMap<String, String>>,
@@ -180,6 +209,7 @@ fn build_put_opts(
     }
 }
 
+#[cfg(feature = "pyo3")]
 fn build_put_file_opts(
     checksum: bool,
     expected_sha256: Option<String>,
@@ -197,56 +227,66 @@ fn build_put_file_opts(
     }
 }
 
+#[cfg(feature = "pyo3")]
 fn metas_into_py(metas: Vec<StoredObjectMeta>) -> Vec<PyObjectMeta> {
     metas.into_iter().map(PyObjectMeta::from).collect()
 }
 
+#[cfg(feature = "pyo3")]
 trait IntoAsyncPy: Send + 'static {
     fn into_async_py(self, py: Python<'_>) -> PyResult<Py<PyAny>>;
 }
 
+#[cfg(feature = "pyo3")]
 impl IntoAsyncPy for () {
     fn into_async_py(self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         Ok(py.None())
     }
 }
 
+#[cfg(feature = "pyo3")]
 impl IntoAsyncPy for bool {
     fn into_async_py(self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         self.into_py_any(py)
     }
 }
 
+#[cfg(feature = "pyo3")]
 impl IntoAsyncPy for usize {
     fn into_async_py(self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         self.into_py_any(py)
     }
 }
 
+#[cfg(feature = "pyo3")]
 impl IntoAsyncPy for Bytes {
     fn into_async_py(self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         Ok(PyBytes::new(py, &self).into_any().unbind())
     }
 }
 
+#[cfg(feature = "pyo3")]
 impl IntoAsyncPy for StorageBuffer {
     fn into_async_py(self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         Ok(Py::new(py, self)?.into_any())
     }
 }
 
+#[cfg(feature = "pyo3")]
 impl IntoAsyncPy for StoredObjectMeta {
     fn into_async_py(self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         Ok(Py::new(py, PyObjectMeta::from(self))?.into_any())
     }
 }
 
+#[cfg(feature = "pyo3")]
 impl IntoAsyncPy for Vec<StoredObjectMeta> {
     fn into_async_py(self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         metas_into_py(self).into_py_any(py)
     }
 }
 
+#[cfg(feature = "pyo3")]
 impl<U: Send + 'static> IntoAsyncPy for (Vec<StoredObjectMeta>, U)
 where
     for<'py> U: IntoPyObject<'py>,
@@ -256,6 +296,7 @@ where
     }
 }
 
+#[cfg(feature = "pyo3")]
 impl IntoAsyncPy for MultipartUploadSession {
     fn into_async_py(self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let session = Arc::new(tokio::sync::Mutex::new(self));
@@ -263,6 +304,7 @@ impl IntoAsyncPy for MultipartUploadSession {
     }
 }
 
+#[cfg(feature = "pyo3")]
 fn build_store_engine(
     py: Python<'_>,
     url: &str,
@@ -276,6 +318,7 @@ fn build_store_engine(
         .map_err(to_py_err)
 }
 
+#[cfg(feature = "pyo3")]
 async fn fetch_bytes(
     engine: &ObjectStoreEngine,
     path: &str,
@@ -287,6 +330,7 @@ async fn fetch_bytes(
     }
 }
 
+#[cfg(feature = "pyo3")]
 async fn fetch_range(
     engine: &ObjectStoreEngine,
     path: &str,
@@ -304,6 +348,7 @@ async fn fetch_range(
     }
 }
 
+#[cfg(feature = "pyo3")]
 async fn fetch_file(
     engine: &ObjectStoreEngine,
     path: &str,
@@ -316,6 +361,7 @@ async fn fetch_file(
     }
 }
 
+#[cfg(feature = "pyo3")]
 async fn open_stream(
     engine: &ObjectStoreEngine,
     path: &str,
@@ -327,6 +373,7 @@ async fn open_stream(
     }
 }
 
+#[cfg(feature = "pyo3")]
 fn extract_token_cache_capsule(
     capsule_any: &Bound<'_, PyAny>,
 ) -> PyResult<SharedGcpTokenCacheHandle> {
@@ -336,6 +383,7 @@ fn extract_token_cache_capsule(
     vertebra_core::gcp_auth::extract_token_cache_capsule_py(capsule).map_err(PyValueError::new_err)
 }
 
+#[cfg(feature = "pyo3")]
 async fn pull_next_from_stream(
     stream_opt: &mut Option<BoxStream<'static, Result<Bytes, StorageError>>>,
     pending: &mut Bytes,
@@ -378,8 +426,10 @@ async fn pull_next_from_stream(
     }
 }
 
+#[cfg(feature = "pyo3")]
 const PYBYTES_INLINE_COPY_THRESHOLD: usize = 64 * 1024;
 
+#[cfg(feature = "pyo3")]
 fn extract_buffer_bytes(py: Python<'_>, data: &Bound<'_, PyAny>) -> PyResult<Bytes> {
     if let Ok(storage_buf) = data.cast::<StorageBuffer>() {
         return Ok(storage_buf.borrow().data.clone());
@@ -402,11 +452,13 @@ fn extract_buffer_bytes(py: Python<'_>, data: &Bound<'_, PyAny>) -> PyResult<Byt
     Ok(Bytes::from(copied))
 }
 
+#[cfg(feature = "pyo3")]
 fn extract_buffer_parts(py: Python<'_>, parts: &[Bound<'_, PyAny>]) -> PyResult<Vec<Bytes>> {
     parts.iter().map(|p| extract_buffer_bytes(py, p)).collect()
 }
 
 /// Zero-copy read-only Python buffer wrapping Rust `bytes::Bytes`.
+#[cfg(feature = "pyo3")]
 #[pyclass(
     name = "StorageBuffer",
     module = "vertebra.storage._native",
@@ -419,6 +471,7 @@ pub struct StorageBuffer {
     pub data: Bytes,
 }
 
+#[cfg(feature = "pyo3")]
 #[pymethods]
 impl StorageBuffer {
     pub fn __len__(&self) -> usize {
@@ -466,8 +519,10 @@ impl StorageBuffer {
     unsafe fn __releasebuffer__(&self, _view: *mut pyo3::ffi::Py_buffer) {}
 }
 
+#[cfg(feature = "pyo3")]
 const STORAGE_COMPLETION_DRAINER_ATTR: &str = "_vertebra_storage_drainer";
 
+#[cfg(feature = "pyo3")]
 fn spawn_rust_task<F, T, M>(py: Python<'_>, fut: F, map_fn: M) -> PyResult<TaskAwaitable>
 where
     F: Future<Output = Result<T, StorageError>> + Send + 'static,
@@ -484,8 +539,10 @@ where
 }
 
 /// Payload size above which in-memory SHA-256 verification detaches from Python.
+#[cfg(feature = "pyo3")]
 const MEMORY_SHA256_DETACH_BYTES: usize = 64 * 1024;
 
+#[cfg(feature = "pyo3")]
 fn ready_result<T: IntoAsyncPy>(
     py: Python<'_>,
     result: Result<T, StorageError>,
@@ -496,6 +553,7 @@ fn ready_result<T: IntoAsyncPy>(
     }
 }
 
+#[cfg(feature = "pyo3")]
 fn spawn_async<F, T>(py: Python<'_>, fut: F) -> PyResult<TaskAwaitable>
 where
     F: Future<Output = Result<T, StorageError>> + Send + 'static,
@@ -504,6 +562,7 @@ where
     spawn_rust_task(py, fut, |py, value| value.into_async_py(py))
 }
 
+#[cfg(feature = "pyo3")]
 #[pyclass(
     name = "ObjectMeta",
     module = "vertebra.storage._native",
@@ -535,6 +594,7 @@ pub struct PyObjectMeta {
     pub md5: Option<String>,
 }
 
+#[cfg(feature = "pyo3")]
 impl From<StoredObjectMeta> for PyObjectMeta {
     fn from(value: StoredObjectMeta) -> Self {
         Self {
@@ -552,6 +612,7 @@ impl From<StoredObjectMeta> for PyObjectMeta {
     }
 }
 
+#[cfg(feature = "pyo3")]
 #[pymethods]
 impl PyObjectMeta {
     fn __repr__(&self) -> String {
@@ -597,12 +658,14 @@ impl PyObjectMeta {
     }
 }
 
+#[cfg(feature = "pyo3")]
 struct SyncStreamState {
     stream: Option<BoxStream<'static, Result<Bytes, StorageError>>>,
     pending: Bytes,
     chunk_size: Option<usize>,
 }
 
+#[cfg(feature = "pyo3")]
 #[pyclass(
     name = "SyncStreamReader",
     module = "vertebra.storage._native",
@@ -613,6 +676,7 @@ pub struct PySyncStreamReader {
     state: Mutex<SyncStreamState>,
 }
 
+#[cfg(feature = "pyo3")]
 #[pymethods]
 impl PySyncStreamReader {
     fn __iter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
@@ -650,6 +714,7 @@ impl PySyncStreamReader {
     }
 }
 
+#[cfg(feature = "pyo3")]
 enum AsyncStreamInit {
     Pending {
         engine: ObjectStoreEngine,
@@ -659,12 +724,14 @@ enum AsyncStreamInit {
     Open(Option<BoxStream<'static, Result<Bytes, StorageError>>>),
 }
 
+#[cfg(feature = "pyo3")]
 struct AsyncStreamState {
     init: AsyncStreamInit,
     pending: Bytes,
     chunk_size: Option<usize>,
 }
 
+#[cfg(feature = "pyo3")]
 impl AsyncStreamState {
     fn clear(&mut self) {
         self.init = AsyncStreamInit::Open(None);
@@ -689,6 +756,7 @@ impl AsyncStreamState {
     }
 }
 
+#[cfg(feature = "pyo3")]
 #[pyclass(
     name = "AsyncStreamReader",
     module = "vertebra.storage._native",
@@ -699,6 +767,7 @@ pub struct PyAsyncStreamReader {
     state: Arc<tokio::sync::Mutex<AsyncStreamState>>,
 }
 
+#[cfg(feature = "pyo3")]
 impl PyAsyncStreamReader {
     fn spawn_next(
         &self,
@@ -717,6 +786,7 @@ impl PyAsyncStreamReader {
     }
 }
 
+#[cfg(feature = "pyo3")]
 #[pymethods]
 impl PyAsyncStreamReader {
     fn __aiter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
@@ -753,6 +823,7 @@ impl PyAsyncStreamReader {
     }
 }
 
+#[cfg(feature = "pyo3")]
 #[pyclass(
     name = "SyncMultipartUpload",
     module = "vertebra.storage._native",
@@ -763,6 +834,7 @@ pub struct PySyncMultipartUpload {
     session: Mutex<MultipartUploadSession>,
 }
 
+#[cfg(feature = "pyo3")]
 #[pymethods]
 impl PySyncMultipartUpload {
     fn write_part(&self, py: Python<'_>, data: &Bound<'_, PyAny>) -> PyResult<()> {
@@ -793,6 +865,7 @@ impl PySyncMultipartUpload {
     }
 }
 
+#[cfg(feature = "pyo3")]
 #[pyclass(
     name = "AsyncMultipartUpload",
     module = "vertebra.storage._native",
@@ -803,6 +876,7 @@ pub struct PyAsyncMultipartUpload {
     session: Arc<tokio::sync::Mutex<MultipartUploadSession>>,
 }
 
+#[cfg(feature = "pyo3")]
 #[pymethods]
 impl PyAsyncMultipartUpload {
     fn write_part(&self, py: Python<'_>, data: &Bound<'_, PyAny>) -> PyResult<TaskAwaitable> {
@@ -827,6 +901,7 @@ impl PyAsyncMultipartUpload {
     }
 }
 
+#[cfg(feature = "pyo3")]
 #[pyclass(
     name = "SyncObjectStore",
     module = "vertebra.storage._native",
@@ -838,6 +913,7 @@ pub struct PySyncObjectStore {
     engine: ObjectStoreEngine,
 }
 
+#[cfg(feature = "pyo3")]
 #[pymethods]
 impl PySyncObjectStore {
     #[new]
@@ -1222,6 +1298,7 @@ impl PySyncObjectStore {
     }
 }
 
+#[cfg(feature = "pyo3")]
 #[pyclass(
     name = "AsyncObjectStore",
     module = "vertebra.storage._native",
@@ -1233,6 +1310,7 @@ pub struct PyAsyncObjectStore {
     engine: ObjectStoreEngine,
 }
 
+#[cfg(feature = "pyo3")]
 impl PyAsyncObjectStore {
     fn spawn<F, Fut, T>(&self, py: Python<'_>, op: F) -> PyResult<TaskAwaitable>
     where
@@ -1258,6 +1336,7 @@ impl PyAsyncObjectStore {
     }
 }
 
+#[cfg(feature = "pyo3")]
 #[pymethods]
 impl PyAsyncObjectStore {
     #[new]
@@ -1663,6 +1742,7 @@ impl PyAsyncObjectStore {
     }
 }
 
+#[cfg(feature = "pyo3")]
 #[pyfunction]
 #[pyo3(signature = (base_url, secret, method, expires_in_secs=3600, timestamp=None))]
 fn sign_hmac_url(
@@ -1681,6 +1761,7 @@ fn sign_hmac_url(
     .map_err(PyErr::from)
 }
 
+#[cfg(feature = "pyo3")]
 #[pyfunction]
 fn verify_hmac_url(
     py: Python<'_>,
@@ -1696,6 +1777,7 @@ fn verify_hmac_url(
     .map_err(PyErr::from)
 }
 
+#[cfg(feature = "pyo3")]
 #[pyfunction]
 #[pyo3(signature = (bucket, region, access_key_id, secret_access_key, method, object_path, expires_in_secs=3600, timestamp=None, endpoint=None, virtual_hosted_style=false))]
 fn sign_s3_v4_url(
@@ -1726,6 +1808,7 @@ fn sign_s3_v4_url(
     .map_err(PyErr::from)
 }
 
+#[cfg(feature = "pyo3")]
 #[pyfunction]
 #[pyo3(signature = (bucket, region, access_key_id, secret_access_key, method, signed_url, timestamp, endpoint=None, virtual_hosted_style=false))]
 fn verify_s3_v4_url(
@@ -1754,6 +1837,7 @@ fn verify_s3_v4_url(
     .map_err(PyErr::from)
 }
 
+#[cfg(feature = "pyo3")]
 #[pyfunction]
 #[pyo3(signature = (bucket, service_account_email, method, object_path, expires_in_secs=3600, timestamp=None, iam_endpoint="https://iamcredentials.googleapis.com", access_token=None, private_key_pem=None, endpoint=None, token_cache_capsule=None, kms_key_name=None))]
 fn sign_gcs_v4_iam_url(
@@ -1799,6 +1883,7 @@ fn sign_gcs_v4_iam_url(
     })
 }
 
+#[cfg(feature = "pyo3")]
 #[pyfunction]
 #[pyo3(signature = (tenancy_ocid, user_ocid, fingerprint, private_key_pem, method, url, body=None, content_type=None, timestamp=None))]
 fn sign_oci_cavage_headers(
@@ -1839,6 +1924,7 @@ fn sign_oci_cavage_headers(
     Ok(headers)
 }
 
+#[cfg(feature = "pyo3")]
 #[pyfunction]
 #[pyo3(signature = (account, container, access_key, method, blob_path, expires_in_secs=3600, timestamp=None, endpoint=None))]
 fn sign_azure_sas_url(
@@ -1862,6 +1948,7 @@ fn sign_azure_sas_url(
         .map_err(PyErr::from)
 }
 
+#[cfg(feature = "pyo3")]
 #[pyfunction]
 #[pyo3(signature = (bucket, service_account_email, method, signed_url, timestamp=None, verify_key_pem=None, access_key_id=None, secret_access_key=None, endpoint=None, kms_key_name=None))]
 fn verify_gcs_v4_url(
@@ -1891,6 +1978,7 @@ fn verify_gcs_v4_url(
         .map_err(PyErr::from)
 }
 
+#[cfg(feature = "pyo3")]
 #[pyfunction]
 #[pyo3(signature = (account, container, access_key, method, signed_url, timestamp=None, endpoint=None))]
 fn verify_azure_sas_url(
@@ -1912,6 +2000,7 @@ fn verify_azure_sas_url(
     crate::signing::verify_azure_sas_url(&cfg, method, signed_url, now_ts).map_err(PyErr::from)
 }
 
+#[cfg(feature = "pyo3")]
 #[pyfunction]
 #[pyo3(signature = (bucket, namespace, region, par_token, signed_url, object_path=None, expires_at=None, timestamp=None, endpoint=None))]
 fn verify_oci_par_url(
@@ -1944,6 +2033,7 @@ fn verify_oci_par_url(
         .map_err(PyErr::from)
 }
 
+#[cfg(feature = "pyo3")]
 #[pyfunction]
 #[pyo3(signature = (data, part_size=8388608))]
 fn chunk_r2_uniform_parts(
@@ -1959,6 +2049,7 @@ fn chunk_r2_uniform_parts(
         .collect())
 }
 
+#[cfg(feature = "pyo3")]
 #[pyfunction]
 #[pyo3(signature = (service, region, access_key_id, secret_access_key, method, url, payload, content_type="application/json", timestamp=None, session_token=None))]
 fn sign_aws_sigv4_headers(
@@ -1988,6 +2079,7 @@ fn sign_aws_sigv4_headers(
     .map_err(to_py_err)
 }
 
+#[cfg(feature = "pyo3")]
 #[pyfunction]
 #[pyo3(signature = (bucket, service_account_email, method, object_path, expires_in_secs=3600, timestamp=None, iam_endpoint="https://iamcredentials.googleapis.com", access_token=None, private_key_pem=None, endpoint=None, token_cache_capsule=None, kms_key_name=None))]
 fn sign_gcs_v4_iam_url_async(
@@ -2038,6 +2130,7 @@ fn sign_gcs_v4_iam_url_async(
     )
 }
 
+#[cfg(feature = "pyo3")]
 #[pyfunction]
 #[pyo3(signature = (bucket, namespace, region, par_token, object_path, expires_in_secs=3600, endpoint=None))]
 fn sign_oci_par_url(
@@ -2059,6 +2152,7 @@ fn sign_oci_par_url(
     build_oci_par_url(&cfg, object_path, expires_in_secs).map_err(PyErr::from)
 }
 
+#[cfg(feature = "pyo3")]
 #[pyfunction]
 #[pyo3(signature = (bucket, service_account_email, method, object_path, expires_in_secs=3600, timestamp=None, endpoint=None, kms_key_name=None))]
 fn build_gcs_v4_canonical_request(
@@ -2091,6 +2185,7 @@ fn build_gcs_v4_canonical_request(
     ))
 }
 
+#[cfg(feature = "pyo3")]
 #[pyfunction]
 #[pyo3(signature = (canonical_uri, canonical_querystring, signature_hex, endpoint=None))]
 fn assemble_gcs_iam_v4_url(
@@ -2118,6 +2213,7 @@ fn assemble_gcs_iam_v4_url(
     crate::signing::assemble_gcs_iam_v4_url(&canonical, signature_hex).map_err(PyErr::from)
 }
 
+#[cfg(feature = "pyo3")]
 #[pymodule(name = "_native", gil_used = false)]
 pub fn _storage(m: &Bound<'_, PyModule>) -> PyResult<()> {
     vertebra_core::py_async::configure_runtime(vertebra_core::py_async::RuntimeConfig {
@@ -2155,7 +2251,7 @@ pub fn _storage(m: &Bound<'_, PyModule>) -> PyResult<()> {
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "pyo3"))]
 mod tests {
     use std::ffi::CString;
     use std::sync::Arc;
