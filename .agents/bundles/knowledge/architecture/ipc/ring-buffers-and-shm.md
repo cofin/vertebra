@@ -65,13 +65,22 @@ sources:
   - id: src-vertebra-core-src-broker-statement-cache-rs
     resource: repo:crates/vertebra-core/src/broker/statement_cache.rs
     title: "Rust implementation module (crates/vertebra-core/src/broker/statement_cache.rs)"
+  - id: src-vertebra-core-src-dbrpc-endpoint-rs
+    resource: repo:crates/vertebra-core/src/dbrpc/endpoint.rs::DbRpcEndpointServer
+    title: "Cross-process UDS SCM_RIGHTS DBRPC endpoint server and client"
+  - id: src-vertebra-db-src-arrow-slab-ring
+    resource: repo:crates/vertebra-db/src/arrow_shm.rs::ArrowSlabRing
+    title: "Fixed-memory bounded shared-memory Arrow IPC slab ring"
 ---
 
 # Lock-Free Ring Buffers & Shared Memory
 
 <!-- truth: start -->
-- `ShmRegion` maps page-aligned shared memory via sealed `memfd_create` on Linux, `shm_open` on POSIX fallbacks, and pagefile-backed sections on Windows, initialized with `ShmHeader` (`ABI_VERSION = 3`).
+- `ShmRegion` maps page-aligned shared memory via sealed `memfd_create` on Linux, `shm_open` on POSIX fallbacks, and pagefile-backed sections on Windows, initialized with `ShmHeader` (`ABI_VERSION = 3`). `ShmRegion::create_anonymous_or_spill` selects `ShmBackingKind::{Memfd, PosixShm, SpillFile, WindowsSection}`, spilling to an immediately unlinked `/tmp/vtb-slab-*` file-backed mmap when `/dev/shm` headroom is constrained [^src-vertebra-core-src-shm-rs].
+- Unix named SHM (`create_named_with_policy` / `open_named_with_policy`) enforces opt-in `PeerAuthPolicy::{SameUid, AllowGid, AllowUids}` ownership and mode predicates, keeping `SameUid` (`0o600`) as the default and rejecting `AllowUids` on named `/dev/shm` creation in favor of `SCM_RIGHTS` FD transfer [^src-vertebra-core-src-shm-rs].
 - `SpscRing` and `MpmcRing` exchange frames via cache-line-padded sequence cursors, zero-copy `SlotView` borrows, and Dekker `Ordering::SeqCst` sleep/wake handshakes over `futex`, `ulock`, or pipes.
+- `ArrowSlabRing` (`ArrowSlabProducer` / `ArrowSlabConsumer`) streams bounded fixed-memory Arrow IPC batches over `VTBSLAB1` shared-memory rings with `CacheLine<T>`-isolated header atomics, `RT-03` wait/wake ordering, multi-slot `FramePart`/`FrameEnd` framing, and `ArrowStreamSource` + `RecordBatchReader` support [^src-vertebra-db-src-arrow-slab-ring].
+- `DbRpcEndpointServer` and `DbRpcEndpointClient` authenticate peers via `PeerAuthPolicy` + constant-time shared secret over Unix domain sockets and transfer per-session command and stream `SpscRing` FDs atomically over `SCM_RIGHTS` [^src-vertebra-core-src-dbrpc-endpoint-rs].
 - Unary and streaming responses share a 24-byte `VRE2` header. The little-endian fields are magic (`u32`), correlation ID (`u64`), status and flags (`u16` each), then header and body lengths (`u32` each) [^wire-frame].
 - A 64-byte `TransportNode` uses `METHOD_TAG_CUSTOM = 255` for extension methods. The slab stores path parameters, the compact peer address and finally `custom_method_len: u8` bytes of method data after the body. A method can occupy up to 64 bytes [^wire-node].
 - On `__vtb_discovery__` the opcode selects withdrawal (`0x01`), inline publication (`0x02`) or publication via overflow storage (`0x03`). A one-byte path length precedes the path [^wire-events].
@@ -87,7 +96,13 @@ sources:
 2. **Unix fallback** (macOS, or Linux when memfd fails): `shm_open` with a generated name `/vtb-{pid:x}-{seq:x}-{attempt:x}` from a process-wide `AtomicU64` counter.
 3. **Windows**: a pagefile-backed section.
 
-`ShmRegion::map(handle, size)` and `from_fd(handle, size)` attach to an inherited FD. `create_named`, `open_named`, and `open_or_create_named` (backed by a trailer `ShmOwnerHeader` for owner-PID liveness and `NamedAttach::{Created, Attached}` handoff) manage explicit POSIX names, while `ShmCapsule` transfers `Arc<ShmRegion>` ownership across C-ABI extension boundaries.
+`ShmRegion::map(handle, size)` and `from_fd(handle, size)` attach to an inherited FD. `create_named`, `open_named`, and `open_or_create_named` (backed by a trailer `ShmOwnerHeader` for owner-PID liveness and `NamedAttach::{Created, Attached}` handoff) manage explicit POSIX names under strict `PeerAuthPolicy::SameUid`, while `create_named_with_policy`, `open_named_with_policy`, and `open_named_full_with_policy` support opt-in Unix `PeerAuthPolicy`: `SameUid` enforces `0o600` and `st_uid == euid`; `AllowGid(gid)` creates `0o660` (applying `fchmod`/`fchown` and verifying `fstat` fail-closed if macOS returns `EINVAL`/`ENOTSUP`), rejects world bits (`mode & 0o007 != 0`), and requires `st_gid == gid`; `AllowUids(uids)` validates non-empty allowlists on open and fails closed on `create_named_with_policy` with `ShmError::UnsupportedPolicy` so `/dev/shm` names are never created world-writable. `ShmCapsule` transfers `Arc<ShmRegion>` ownership across C-ABI extension boundaries.
+
+`ShmRegion::create_anonymous_or_spill(size, headroom_margin)` (and `create_anonymous_or_spill_with_headroom`) allocates an anonymous, `SCM_RIGHTS`-transferable region and returns `(ShmRegion, ShmBackingKind)`:
+
+- **Headroom available** (`dev_shm_has_headroom(size + headroom_margin)` and `VERTEBRA_OVERFLOW_BACKEND != "tmp"`): uses sealed `memfd_create` (`ShmBackingKind::Memfd`) on Linux, falling back to an immediately unlinked `<= 30`-byte `shm_open` segment (`ShmBackingKind::PosixShm`) on macOS or when `memfd` is unavailable.
+- **Constrained `/dev/shm` headroom or SHM allocation error (`ENOSPC`/`ENOMEM`/permission)**: creates an exclusive `0o600` `/tmp/vtb-slab-*` (or `$TMPDIR` fallback) spill file with `O_CREAT | O_EXCL | O_RDWR | O_NOFOLLOW | O_CLOEXEC`, maps it, and calls `unlink` immediately with `unlink_name = None` (`ShmBackingKind::SpillFile`) so the open FD transfers over `SCM_RIGHTS` with zero leaked temp files on drop or crash.
+- **Windows**: allocates an anonymous pagefile-backed section (`ShmBackingKind::WindowsSection`).
 
 ## `ShmHeader` Layout (`buffer.rs`)
 
@@ -133,6 +148,15 @@ sources:
 
 `sync.rs` also defines `WaitWord` (`#[repr(transparent)]` over `AtomicU32`) and falls back to bounded thread sleeps when platform wait syscalls return `Unsupported` / `ENOSYS`.
 
+## Bounded `ArrowSlabRing` & Cross-Process DBRPC Endpoint
+
+[`ArrowSlabRing`](../../../../../crates/vertebra-db/src/arrow_shm.rs)[^src-vertebra-db-src-arrow-slab-ring] (`ArrowSlabProducer` / `ArrowSlabConsumer`) streams arbitrarily large Arrow IPC datasets through a fixed-memory `ShmRegion` allocated once via `ShmRegion::create_anonymous_or_spill`, without resizing or copying previously written data:
+
+- **Header & Slot Layout**: `#[repr(C)] ArrowSlabRingHeader` (`magic = *b"VTBSLAB1"`, `version = 1`) isolates `write_seq`, `read_seq`, `state` (`OPEN = 0`, `EOS = 1`, `ERROR = 2`, `CANCELLED = 3`), `wait_read` / `wait_write` (`WaitWord`), and `send_waiters` / `recv_waiters` in `CacheLine<T>` (`RT-07`). Each 64-byte-strided slot carries a 16-byte `ArrowSlabSlotHeader { payload_len, kind, row_count }` supporting `Schema`, `RecordBatch`, `DictionaryBatch`, multi-slot `FramePart`/`FrameEnd` spanning for batches larger than `slot_capacity`, and `Error` frames.
+- **Ordering & Traits**: Cursor updates and terminal state transitions follow `RT-03` (`Release` + `fence(SeqCst)` on `x86_64`, `SeqCst` elsewhere), and terminal transitions wake both `wait_read` and `wait_write` via `WaitWord::fetch_add_seqcst(1)` + `wake_all()`. `ArrowSlabConsumer` implements `RecordBatchReader` and `ArrowStreamSource` (including an out-of-band `CancelHandle`) directly under `all(feature = "arrow-shm", feature = "arrow-ffi")`.
+
+[`DbRpcEndpointServer` and `DbRpcEndpointClient`](../../../../../crates/vertebra-core/src/dbrpc/endpoint.rs)[^src-vertebra-core-src-dbrpc-endpoint-rs] run a cross-process `VTDR` v1 UDS handshake over `PeerAuthPolicy` (`SO_PEERCRED` / `getpeereid`) and constant-time secret verification before provisioning per-session `(cmd_ring, stream_ring)` `SpscRing` pairs via `ShmRegion::create_anonymous_or_spill` and transferring both FDs atomically in one `SCM_RIGHTS` `sendmsg` (`MSG_CMSG_CLOEXEC` / `FD_CLOEXEC`). `DbRpcServerSession` and `DbRpcClientSession` exchange 23-byte `DbRpcHeader` commands and 24-byte little-endian `DbRpcStreamFrameHeader` (`request_id`, `seq`, `flags`, `payload_len`) Arrow IPC stream frames with futex/ulock backpressure; non-Unix targets return `DbRpcEndpointError::UnsupportedPlatform`.
+
 ## Cross-Process Wakeup FDs (`notify.rs`)
 
 [`Notifier`](../../../../../crates/vertebra-core/src/notify.rs)[^src-vertebra-core-src-notify-rs] is the wakeup primitive that asyncio watches with `add_reader` on Unix. On Linux it is `eventfd(0, EFD_NONBLOCK)`, on non-Linux Unix a non-blocking `pipe(2)`, and on Windows an inheritable manual-reset Win32 Event (`CreateEventW`). Unix descriptors omit `CLOEXEC` so children inherit them. API: `new`, `notify`, `clear`, `wait`, `as_raw_fd`, `from_raw_fd` (Linux), `from_raw_fds(read, write)` and `write_fd` (Unix). `notify.rs` also provides `AsyncCompletionQueue` and `SyncCompletionQueue` for coalesced completion wakeups.
@@ -152,3 +176,5 @@ Batch-level LZ4/Zstd compression is applied by `BatchBridge`, not by the rings; 
 [^wire-frame]: `crates/vertebra-core/src/transport/ring_pair/tiered.rs::RESPONSE_FRAME_MAGIC` — Response encoding and overflow handling.
 [^wire-node]: `crates/vertebra-core/src/transport/node.rs::TransportNode` — Request descriptor and method tags.
 [^wire-events]: `crates/vertebra-core/src/bridge/mod.rs::BatchBridge` — Embedded sinks and SHM discovery events.
+[^src-vertebra-core-src-dbrpc-endpoint-rs]: `crates/vertebra-core/src/dbrpc/endpoint.rs::DbRpcEndpointServer` — Cross-process UDS `SCM_RIGHTS` DBRPC endpoint server and client.
+[^src-vertebra-db-src-arrow-slab-ring]: `crates/vertebra-db/src/arrow_shm.rs::ArrowSlabRing` — Fixed-memory bounded shared-memory Arrow IPC slab ring.

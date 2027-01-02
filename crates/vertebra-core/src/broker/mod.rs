@@ -207,6 +207,7 @@ fn map_shm_error(err: ShmError, name: &str) -> BrokerError {
             }
             BrokerError::InvalidCapacity
         }
+        ShmError::UnsupportedPolicy(_) => BrokerError::PermissionDenied,
         ShmError::Sys(io_err) => match io_err.kind() {
             std::io::ErrorKind::NotFound => BrokerError::NotFound,
             std::io::ErrorKind::PermissionDenied => BrokerError::PermissionDenied,

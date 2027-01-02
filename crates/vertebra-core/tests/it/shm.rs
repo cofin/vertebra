@@ -842,3 +842,110 @@ fn uds_broker_attach_passes_shm_fd_and_rejects_bad_secret_perms_and_truncated_fr
     let _ = handle.socket_path().as_os_str();
     let _ = shm_fd.as_raw_fd();
 }
+
+#[cfg(unix)]
+#[test]
+fn shm_named_with_policy_and_anonymous_or_spill_integration() {
+    use vertebra_core::shm::{PeerAuthPolicy, ShmBackingKind};
+
+    // SAFETY: `geteuid` and `getegid` have no preconditions and always succeed on Unix.
+    let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+
+    // AllowUids is rejected fail-closed for named SHM creation.
+    let allow_uids_err = ShmRegion::create_named_with_policy(
+        "/vtb-it-nouids",
+        4096,
+        &PeerAuthPolicy::AllowUids(vec![uid]),
+    )
+    .unwrap_err();
+    assert!(matches!(allow_uids_err, ShmError::UnsupportedPolicy(_)));
+
+    let empty_uids_err = ShmRegion::open_named_with_policy(
+        "/vtb-it-empty",
+        4096,
+        &PeerAuthPolicy::AllowUids(vec![]),
+    )
+    .unwrap_err();
+    assert!(matches!(
+        empty_uids_err,
+        ShmError::Sys(ref e) if e.raw_os_error() == Some(libc::EACCES)
+    ));
+
+    // File-backed segment verifies wrong-GID rejection even when POSIX shm_open returns EPERM.
+    let fb_path = format!("/tmp/vtb-itgid-{:x}", std::process::id());
+    let _ = std::fs::remove_file(&fb_path);
+    let fb_reg = ShmRegion::create_file_backed(&fb_path, 4096).expect("create_file_backed");
+    let wrong_gid_fb_err = ShmRegion::open_named_with_policy(
+        &fb_path,
+        4096,
+        &PeerAuthPolicy::AllowGid(gid.wrapping_add(1)),
+    )
+    .unwrap_err();
+    assert!(matches!(
+        wrong_gid_fb_err,
+        ShmError::Sys(ref e) if e.raw_os_error() == Some(libc::EACCES)
+    ));
+    drop(fb_reg);
+
+    // AllowGid named SHM creation/open (skip strictly on sandbox EPERM; never swallow EACCES).
+    let seg_name = crate::unique_shm_name("/vtb-igid");
+    match ShmRegion::create_named_with_policy(&seg_name, 4096, &PeerAuthPolicy::AllowGid(gid)) {
+        Ok(mut reg) => {
+            let fd = reg.handle().expect("named SHM handle");
+            // SAFETY: Zeroed `libc::stat` is plain-old-data valid for `fstat` on open `fd`.
+            let mut st: libc::stat = unsafe { core::mem::zeroed() };
+            // SAFETY: `fd` is owned by `reg` for the duration of `fstat`.
+            assert_eq!(unsafe { libc::fstat(fd, &mut st) }, 0);
+            assert_eq!(st.st_mode & 0o777, 0o660);
+            assert_eq!(st.st_gid, gid);
+
+            // SAFETY: `reg` is exclusively owned prior to opening `opened`.
+            unsafe {
+                reg.as_mut_slice()[..4].copy_from_slice(b"PGID");
+            }
+            let opened =
+                ShmRegion::open_named_with_policy(&seg_name, 4096, &PeerAuthPolicy::AllowGid(gid))
+                    .expect("open_named_with_policy AllowGid");
+            // SAFETY: `reg` is quiescent while `opened` reads.
+            unsafe {
+                assert_eq!(&opened.as_slice()[..4], b"PGID");
+            }
+            let wrong_gid_err = ShmRegion::open_named_with_policy(
+                &seg_name,
+                4096,
+                &PeerAuthPolicy::AllowGid(gid.wrapping_add(1)),
+            )
+            .unwrap_err();
+            assert!(matches!(
+                wrong_gid_err,
+                ShmError::Sys(ref e) if e.raw_os_error() == Some(libc::EACCES)
+            ));
+            let empty_uids_open_err = ShmRegion::open_named_with_policy(
+                &seg_name,
+                4096,
+                &PeerAuthPolicy::AllowUids(vec![]),
+            )
+            .unwrap_err();
+            assert!(matches!(
+                empty_uids_open_err,
+                ShmError::Sys(ref e) if e.raw_os_error() == Some(libc::EACCES)
+            ));
+            drop(opened);
+            drop(reg);
+        }
+        Err(ShmError::Sys(err)) if err.raw_os_error() == Some(libc::EPERM) => {}
+        Err(err) => panic!("create_named_with_policy AllowGid failed: {err:?}"),
+    }
+
+    // Spill path produces immediately unlinked transferable FD.
+    let (mut spill, kind) =
+        ShmRegion::create_anonymous_or_spill_with_headroom(8192, false).expect("spill");
+    assert_eq!(kind, ShmBackingKind::SpillFile);
+    assert!(spill.handle().is_some());
+    // SAFETY: Exclusively owned in test.
+    unsafe {
+        spill.as_mut_slice()[..6].copy_from_slice(b"SLABOK");
+        assert_eq!(&spill.as_slice()[..6], b"SLABOK");
+    }
+    assert!(!spill.unlink_now());
+}

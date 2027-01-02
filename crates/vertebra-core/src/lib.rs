@@ -65,6 +65,7 @@ pub use broker_attach::{AttachError, AttachServerHandle, BrokerAttachClient, Bro
 pub use buffer::CacheLine;
 pub use channel::{MpmcSlotView, SlotView};
 pub use notify::{AsyncCompletionQueue, Notifier, SyncCompletionQueue};
+pub use shm::{PeerAuthPolicy, ShmBackingKind};
 pub use tls::{TlsProfile, TlsProfileParseError};
 pub use transport::ring_pair::{RingPair, TieredRingSet};
 pub use transport::{BatchSnapshot, InProcessRequest, TransportError, TransportNode};

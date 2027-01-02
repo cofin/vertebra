@@ -6,9 +6,9 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 
 use super::{
-    INIT_WAIT_TIMEOUT_MS, NamedAttach, SHM_INIT_PENDING, SHM_INIT_READY, SHM_INIT_REAPING,
-    SHM_NAME_MAX_LEN, SHM_OWNER_MAGIC, ShmError, ShmOwnerPage, ShmRegion, align_to_page,
-    os_page_size,
+    INIT_WAIT_TIMEOUT_MS, NamedAttach, PeerAuthPolicy, SHM_INIT_PENDING, SHM_INIT_READY,
+    SHM_INIT_REAPING, SHM_NAME_MAX_LEN, SHM_OWNER_MAGIC, ShmError, ShmOwnerPage, ShmRegion,
+    align_to_page, os_page_size,
 };
 
 #[derive(Debug)]
@@ -210,6 +210,21 @@ impl ShmRegion {
             counted_peer: false,
             unlink_state: Mutex::new(None),
         })
+    }
+
+    /// Open an existing named region or temp-backed overflow segment on Windows while enforcing
+    /// `policy`. Only [`PeerAuthPolicy::SameUid`] is supported on Windows.
+    pub fn open_named_with_policy(
+        name: &str,
+        size: usize,
+        policy: &PeerAuthPolicy,
+    ) -> Result<Self, ShmError> {
+        match policy {
+            PeerAuthPolicy::SameUid => Self::open_named(name, size),
+            PeerAuthPolicy::AllowGid(_) | PeerAuthPolicy::AllowUids(_) => Err(
+                ShmError::UnsupportedPolicy("Unix-only peer auth policy is unsupported on Windows"),
+            ),
+        }
     }
 
     /// Open an existing named region or temp-backed overflow segment on Windows.
@@ -743,6 +758,21 @@ impl ShmRegion {
     /// Create a named shared-memory region on Windows.
     pub fn create_named(name: &str, size: usize) -> Result<Self, ShmError> {
         Self::create_named_with(name, size, |_| Ok(()))
+    }
+
+    /// Create a named shared-memory region on Windows enforcing `policy`.
+    /// Only [`PeerAuthPolicy::SameUid`] is supported on Windows.
+    pub fn create_named_with_policy(
+        name: &str,
+        size: usize,
+        policy: &PeerAuthPolicy,
+    ) -> Result<Self, ShmError> {
+        match policy {
+            PeerAuthPolicy::SameUid => Self::create_named(name, size),
+            PeerAuthPolicy::AllowGid(_) | PeerAuthPolicy::AllowUids(_) => Err(
+                ShmError::UnsupportedPolicy("Unix-only peer auth policy is unsupported on Windows"),
+            ),
+        }
     }
 
     /// Atomically open an existing initialized named segment or create and initialize it once on Windows.

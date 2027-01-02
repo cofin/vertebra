@@ -99,6 +99,39 @@ const _: () = assert!(
     core::mem::size_of::<ShmOwnerPage>() <= 4096 && core::mem::align_of::<ShmOwnerPage>() <= 4096
 );
 
+/// Opt-in Unix peer authentication policy for local UDS broker attachment and named SHM.
+///
+/// Defaults to [`PeerAuthPolicy::SameUid`], preserving strict single-user (`0o700`/`0o600`)
+/// ownership. On Windows, only [`PeerAuthPolicy::SameUid`] (current-user-SID Named Pipes) is
+/// supported; Unix-only [`PeerAuthPolicy::AllowGid`] and [`PeerAuthPolicy::AllowUids`] fail
+/// closed.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum PeerAuthPolicy {
+    /// Strict same-UID ownership (`0o700` parent directory, `0o600` socket and SHM).
+    #[default]
+    SameUid,
+    /// Allow peers whose primary effective GID (`egid` reported by `SO_PEERCRED`/`getpeereid`;
+    /// supplementary groups are not queried) matches the configured group ID (`0o750` parent
+    /// directory, `0o660` socket and SHM).
+    AllowGid(u32),
+    /// Allow peers whose effective UID appears in the non-empty allowlist, verified via kernel
+    /// `SO_PEERCRED`/`getpeereid` before secret verification.
+    AllowUids(Vec<u32>),
+}
+
+/// Backing storage kind selected by [`ShmRegion::create_anonymous_or_spill`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShmBackingKind {
+    /// Linux sealed anonymous `memfd_create` descriptor.
+    Memfd,
+    /// Immediately unlinked POSIX `shm_open` descriptor (`<= 30`-byte name).
+    PosixShm,
+    /// Immediately unlinked file-backed `mmap` spill descriptor under `/tmp` (or `$TMPDIR`).
+    SpillFile,
+    /// Windows anonymous pagefile-backed section handle.
+    WindowsSection,
+}
+
 /// Outcome of [`ShmRegion::open_or_create_named`].
 #[derive(Debug)]
 pub enum NamedAttach {
@@ -116,6 +149,8 @@ pub enum ShmError {
     InUse { owner_pid: u32 },
     #[error("timed out waiting for shared memory initialization")]
     InitTimeout,
+    #[error("unsupported shared memory peer auth policy: {0}")]
+    UnsupportedPolicy(&'static str),
     #[error("system call failed: {0}")]
     Sys(#[from] io::Error),
     #[error("invalid shared memory name: {0}")]
@@ -282,6 +317,73 @@ impl ShmRegion {
         #[cfg(windows)]
         {
             return windows::create_windows_region(size);
+        }
+        #[allow(
+            unreachable_code,
+            reason = "fallback return for targets that are neither unix nor windows"
+        )]
+        Err(ShmError::InvalidSize)
+    }
+
+    /// Create an anonymous, `SCM_RIGHTS`-transferable shared-memory region, spilling to an
+    /// immediately unlinked file-backed `mmap` when `/dev/shm` headroom is constrained.
+    ///
+    /// On Linux, prefers sealed `memfd_create` (`ShmBackingKind::Memfd`) and falls back to
+    /// unlinked `<= 30`-byte `shm_open` (`ShmBackingKind::PosixShm`) when
+    /// `dev_shm_has_headroom(size + headroom_margin)` succeeds and `VERTEBRA_OVERFLOW_BACKEND` is
+    /// not `"tmp"`. When headroom is insufficient (or SHM creation fails with `ENOSPC`, `ENOMEM`,
+    /// or a permission error), creates and immediately unlinks a `/tmp/vtb-slab-*` spill file
+    /// (`ShmBackingKind::SpillFile`) with `unlink_name = None` so `Drop` never re-unlinks the path.
+    /// On Windows, allocates an anonymous pagefile-backed section (`ShmBackingKind::WindowsSection`).
+    pub fn create_anonymous_or_spill(
+        size: usize,
+        headroom_margin: usize,
+    ) -> Result<(Self, ShmBackingKind), ShmError> {
+        if size == 0 {
+            return Err(ShmError::InvalidSize);
+        }
+        let aligned = align_to_page(size)?;
+        #[cfg(unix)]
+        {
+            let prefer_tmp = std::env::var("VERTEBRA_OVERFLOW_BACKEND")
+                .ok()
+                .is_some_and(|v| v.trim().eq_ignore_ascii_case("tmp"));
+            let has_headroom =
+                !prefer_tmp && dev_shm_has_headroom(aligned.saturating_add(headroom_margin));
+            return unix::create_anonymous_or_spill_with_headroom(aligned, has_headroom);
+        }
+        #[cfg(windows)]
+        {
+            let _ = headroom_margin;
+            return windows::create_windows_region(aligned)
+                .map(|region| (region, ShmBackingKind::WindowsSection));
+        }
+        #[allow(
+            unreachable_code,
+            reason = "fallback return for targets that are neither unix nor windows"
+        )]
+        Err(ShmError::InvalidSize)
+    }
+
+    /// Create an anonymous or spilled shared-memory region using an explicit `has_headroom` probe
+    /// result so callers and tests can deterministically exercise both SHM and spill paths.
+    pub fn create_anonymous_or_spill_with_headroom(
+        size: usize,
+        has_headroom: bool,
+    ) -> Result<(Self, ShmBackingKind), ShmError> {
+        if size == 0 {
+            return Err(ShmError::InvalidSize);
+        }
+        let aligned = align_to_page(size)?;
+        #[cfg(unix)]
+        {
+            return unix::create_anonymous_or_spill_with_headroom(aligned, has_headroom);
+        }
+        #[cfg(windows)]
+        {
+            let _ = has_headroom;
+            return windows::create_windows_region(aligned)
+                .map(|region| (region, ShmBackingKind::WindowsSection));
         }
         #[allow(
             unreachable_code,
