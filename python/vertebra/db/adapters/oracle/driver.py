@@ -12,6 +12,7 @@ import msgspec
 
 from vertebra.db.adapters.oracle.change_stream import (
     AsyncOracleChangeStreamSource,
+    AsyncOracleCheckpointStore,
     OracleChangeConfig,
     OracleCheckpointStore,
     SyncOracleChangeStreamSource,
@@ -2614,7 +2615,7 @@ class AsyncOracleDriver(
     def open_change_stream(
         self,
         config: OracleChangeConfig,
-        checkpoint_store: OracleCheckpointStore | None = None,
+        checkpoint_store: OracleCheckpointStore | AsyncOracleCheckpointStore | None = None,
         *,
         feed: "ChangeFeed | None" = None,
         store: "SyncObjectStore | None" = None,
