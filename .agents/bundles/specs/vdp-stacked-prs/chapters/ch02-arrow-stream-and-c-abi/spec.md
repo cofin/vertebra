@@ -46,7 +46,7 @@ sources:
     title: "Centralized broker dialect tag constants"
   - id: duckdb-broker
     resource: repo:crates/vertebra-duckdb/src/broker.rs
-    title: "DuckDB BrokerDialect currently writing monolithic SHM without select_arrow_ipc"
+    title: "DuckDB BrokerDialect with paged select_arrow_ipc"
   - id: bq-client
     resource: repo:crates/vertebra-bigquery/src/client.rs::BigQueryClient
     title: "BigQuery REST v2 and Storage Read/Write client"
@@ -132,7 +132,7 @@ pub trait ArrowStreamSource: Send + Unpin {
 
 #### Pure-Rust Arrow C Data Interface & IPC `Bytes` Contract (`crates/vertebra-db/src/arrow_c_abi.rs`)
 - `pub fn export_record_batch_ffi(batch: &RecordBatch) -> Result<(FFI_ArrowArray, FFI_ArrowSchema), TransportError>` (preserving top-level schema metadata on `FFI_ArrowSchema`).
-- `pub fn import_record_batch_ffi(array: FFI_ArrowArray, schema: &FFI_ArrowSchema) -> Result<RecordBatch, TransportError>` (rejecting released pointers or non-Struct schemas; preserving schema metadata and zero-column row counts).
+- `pub unsafe fn import_record_batch_ffi(array: FFI_ArrowArray, schema: &FFI_ArrowSchema) -> Result<RecordBatch, TransportError>` (validating released pointers, non-Struct schemas, and top-level null counts; preserving schema metadata and zero-column row counts).
 - `pub fn export_stream_ffi(source: Box<dyn ArrowStreamSource>) -> FFI_ArrowArrayStream` (wrapping `ArrowStreamBlockingReader` so C-side `release` drops the producer cleanly).
 - `pub fn import_stream_ffi(stream: FFI_ArrowArrayStream) -> Result<Box<dyn ArrowStreamSource>, TransportError>` (wrapping `RecordBatchStreamReader::try_new(stream)`).
 - Raw IPC `Bytes` boundaries: `encode_batches_to_ipc_bytes(&Schema, &[RecordBatch]) -> Result<Bytes, TransportError>`, `collect_stream_to_ipc_bytes(&mut dyn ArrowStreamSource) -> impl Future<Output = Result<Bytes, TransportError>>`, and `decode_ipc_bytes_to_stream(Bytes) -> Result<Box<dyn ArrowStreamSource>, TransportError>`.
@@ -204,7 +204,7 @@ Reserve full workspace lint/stubtest, companion wheel isolation checks, and live
 [^db-arrow-ffi]: `crates/vertebra-db/src/arrow_ffi.rs::ArrowFfiInput` — Existing Arrow FFI input and IPC stream validator.
 [^db-broker-state]: `crates/vertebra-db/src/broker_state.rs::BrokerDialect` — `GenericBrokerEngine`, `BrokerDialect`, and `split_ipc_into_pages`.
 [^core-broker]: `crates/vertebra-core/src/broker/mod.rs::DIALECT_TAG_BIGQUERY` — Centralized broker dialect tag constants.
-[^duckdb-broker]: `crates/vertebra-duckdb/src/broker.rs` — DuckDB `BrokerDialect` currently writing monolithic SHM without `select_arrow_ipc`.
+[^duckdb-broker]: `crates/vertebra-duckdb/src/broker.rs` — DuckDB `BrokerDialect` with paged `select_arrow_ipc`.
 [^bq-client]: `crates/vertebra-bigquery/src/client.rs::BigQueryClient` — BigQuery REST v2 and Storage Read/Write client.
 [^dbx-client]: `crates/vertebra-databricks/src/client.rs::DatabricksClientConfig` — Databricks REST v2.0 and Thrift SQL client.
 [^py-broker-engines]: `python/vertebra/extensions/broker/engines.py::BrokerEngineDiscovery` — `BrokerEngineDiscovery` `ENGINE_MODULES` registry.

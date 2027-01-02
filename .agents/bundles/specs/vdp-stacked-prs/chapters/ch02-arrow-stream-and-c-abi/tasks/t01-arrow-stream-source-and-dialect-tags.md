@@ -47,7 +47,7 @@ sources:
     title: "vertebra-db root module exports"
   - id: db-connection
     resource: repo:crates/vertebra-db/src/connection.rs::CancelHandle
-    title: "Current BoxFuture, CancelHandle, and TransportError definitions"
+    title: "Re-exported BoxFuture, CancelHandle, and TransportError definitions"
   - id: core-broker
     resource: repo:crates/vertebra-core/src/broker/mod.rs::DIALECT_TAG_BIGQUERY
     title: "Broker dialect tag constants"
@@ -131,6 +131,6 @@ cargo check -p vertebra-db --no-default-features && cargo check -p vertebra-db -
 
 [^db-cargo]: `crates/vertebra-db/Cargo.toml` — `vertebra-db` feature definitions.
 [^db-lib]: `crates/vertebra-db/src/lib.rs` — `vertebra-db` root module exports.
-[^db-connection]: `crates/vertebra-db/src/connection.rs::CancelHandle` — Current `BoxFuture`, `CancelHandle`, and `TransportError` definitions.
+[^db-connection]: `crates/vertebra-db/src/connection.rs::CancelHandle` — Re-exported `BoxFuture`, `CancelHandle`, and `TransportError` definitions.
 [^core-broker]: `crates/vertebra-core/src/broker/mod.rs::DIALECT_TAG_BIGQUERY` — Broker dialect tag constants.
 [^core-broker-it]: `crates/vertebra-core/tests/it/broker.rs` — Broker dialect tag integration assertions.

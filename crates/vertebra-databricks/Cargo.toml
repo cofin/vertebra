@@ -46,6 +46,7 @@ hyper = { workspace = true }
 hyper-util = { workspace = true }
 pyo3 = { workspace = true, features = ["auto-initialize"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "net", "macros"] }
+vertebra-test-support = { path = "../vertebra-test-support", features = ["broker"] }
 
 [lints]
 workspace = true

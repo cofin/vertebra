@@ -104,8 +104,9 @@ pub use arrow_shm::{
 };
 #[cfg(feature = "arrow-ffi")]
 pub use arrow_stream::{
-    ArrowStreamBlockingReader, ArrowStreamSource, ArrowStreamSourceExt, ChannelArrowStreamSource,
-    NextBatchFuture, VecArrowStreamSource,
+    ArrowStreamBlockingReader, ArrowStreamSource, ArrowStreamSourceExt, BlockingBatchQueue,
+    BlockingProducerCloseGuard, ChannelArrowStreamSource, NextBatchFuture, VecArrowStreamSource,
+    poll_channel_with_cancel,
 };
 #[cfg(all(feature = "broker", feature = "pyo3"))]
 pub use broker_capsule::new_broker_engine_pycapsule;
@@ -126,7 +127,10 @@ pub use broker_state::{
     BrokerArrowPage, BrokerArrowResult, BrokerDialect, BrokerExecOutcome, BrokerPinnedOp,
     BrokerUnpinnedOp, GenericBrokerEngine,
 };
-pub use cancel::{BoxFuture, CancelHandle, TransportError};
+pub use cancel::{
+    BoxFuture, CancelHandle, CancelSignal, FlaggedCancelHandle, TransportError,
+    wrap_cancel_with_signal,
+};
 #[cfg(feature = "transport")]
 pub use connection::{
     ConnectOptions, Connection, EndpointTarget, TlsMode, TlsProfile, TransportStream,

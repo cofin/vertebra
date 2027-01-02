@@ -4,16 +4,21 @@
 //! Compiles under `--no-default-features --features arrow-ffi` with zero `pyo3` or TLS
 //! dependencies.
 
+use std::collections::VecDeque;
 use std::future::Future;
+use std::io;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::Pin;
-use std::sync::Arc;
-use std::task::{Context, Poll};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::task::{Context, Poll, Waker};
 
 use arrow_array::{RecordBatch, RecordBatchReader};
 use arrow_schema::{ArrowError, SchemaRef};
 use tokio::sync::mpsc;
 
-use crate::cancel::{CancelHandle, TransportError};
+use crate::arrow_ffi::ipc_panic_message;
+use crate::cancel::{CancelHandle, CancelSignal, TransportError};
 
 /// Engine-neutral pure-Rust streaming source of Arrow [`RecordBatch`] values.
 ///
@@ -186,15 +191,200 @@ impl ArrowStreamSource for ChannelArrowStreamSource {
     }
 }
 
+/// Bounded blocking-producer-to-async-consumer [`RecordBatch`] queue shared by synchronous-worker
+/// drivers (such as DuckDB and SQLite) without coupling producer threads to a Tokio runtime.
+///
+/// Backpressure blocks the producer via [`Condvar`] once `capacity` batches are queued and wakes
+/// both sides promptly on cancellation, producer completion, or consumer drop.
+pub struct BlockingBatchQueue {
+    state: Mutex<BlockingBatchQueueState>,
+    space_available: Condvar,
+}
+
+struct BlockingBatchQueueState {
+    buf: VecDeque<Result<RecordBatch, TransportError>>,
+    capacity: usize,
+    closed_by_producer: bool,
+    closed_by_consumer: bool,
+    consumer_waker: Option<Waker>,
+}
+
+impl BlockingBatchQueue {
+    /// Create a bounded batch queue holding at most `capacity.max(1)` items.
+    #[must_use]
+    pub fn new(capacity: usize) -> Self {
+        let cap = capacity.max(1);
+        Self {
+            state: Mutex::new(BlockingBatchQueueState {
+                buf: VecDeque::with_capacity(cap),
+                capacity: cap,
+                closed_by_producer: false,
+                closed_by_consumer: false,
+                consumer_waker: None,
+            }),
+            space_available: Condvar::new(),
+        }
+    }
+
+    /// Push one batch or error from a blocking producer thread, blocking while the queue is full
+    /// until space frees up, the consumer drops, or `cancelled` becomes `true`.
+    ///
+    /// Returns `false` if the consumer dropped or an `Ok` batch was suppressed by cancellation.
+    pub fn push(&self, item: Result<RecordBatch, TransportError>, cancelled: &AtomicBool) -> bool {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while !guard.closed_by_consumer
+            && !cancelled.load(Ordering::Acquire)
+            && guard.buf.len() >= guard.capacity
+        {
+            guard = self
+                .space_available
+                .wait(guard)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        if guard.closed_by_consumer {
+            return false;
+        }
+        if cancelled.load(Ordering::Acquire) && item.is_ok() {
+            return false;
+        }
+        guard.buf.push_back(item);
+        let waker = guard.consumer_waker.take();
+        drop(guard);
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+        true
+    }
+
+    /// Signal end-of-stream from the producer side and wake any parked consumer task.
+    pub fn close_producer(&self) {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.closed_by_producer = true;
+        let waker = guard.consumer_waker.take();
+        drop(guard);
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+
+    /// Wake both blocked producers and any parked async consumer after cancellation is flagged.
+    pub fn notify_cancelled(&self) {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let waker = guard.consumer_waker.take();
+        self.space_available.notify_all();
+        drop(guard);
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+
+    /// Close the consumer side on stream drop, discarding queued batches and unblocking producers.
+    pub fn close_consumer(&self) {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.closed_by_consumer = true;
+        guard.buf.clear();
+        guard.consumer_waker = None;
+        self.space_available.notify_all();
+    }
+
+    /// Poll for the next queued item from an async consumer task.
+    pub fn poll_pop(
+        &self,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<RecordBatch, TransportError>>> {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(item) = guard.buf.pop_front() {
+            self.space_available.notify_one();
+            return Poll::Ready(Some(item));
+        }
+        if guard.closed_by_producer {
+            return Poll::Ready(None);
+        }
+        match &mut guard.consumer_waker {
+            Some(existing) if existing.will_wake(cx.waker()) => {}
+            slot => *slot = Some(cx.waker().clone()),
+        }
+        Poll::Pending
+    }
+}
+
+/// RAII guard invoking [`BlockingBatchQueue::close_producer`] on every exit path, including panic.
+pub struct BlockingProducerCloseGuard {
+    queue: Arc<BlockingBatchQueue>,
+}
+
+impl BlockingProducerCloseGuard {
+    /// Arm a producer close guard for `queue`.
+    #[must_use]
+    pub fn new(queue: Arc<BlockingBatchQueue>) -> Self {
+        Self { queue }
+    }
+}
+
+impl Drop for BlockingProducerCloseGuard {
+    fn drop(&mut self) {
+        self.queue.close_producer();
+    }
+}
+
+/// Poll `channel` while also observing `signal` without losing wakeups when cancellation fires
+/// while a consumer is parked on an idle open channel.
+pub fn poll_channel_with_cancel(
+    channel: &mut ChannelArrowStreamSource,
+    signal: &CancelSignal,
+    exhausted: &mut bool,
+    cx: &mut Context<'_>,
+) -> Poll<Option<Result<RecordBatch, TransportError>>> {
+    if signal.is_cancelled() {
+        *exhausted = true;
+        return Poll::Ready(Some(Err(TransportError::Cancelled)));
+    }
+    match Pin::new(channel).poll_next_batch(cx) {
+        Poll::Ready(Some(Ok(batch))) => Poll::Ready(Some(Ok(batch))),
+        Poll::Ready(Some(Err(err))) => {
+            *exhausted = true;
+            Poll::Ready(Some(Err(err)))
+        }
+        Poll::Ready(None) => {
+            *exhausted = true;
+            Poll::Ready(None)
+        }
+        Poll::Pending => {
+            if signal.register_and_check(cx) {
+                *exhausted = true;
+                Poll::Ready(Some(Err(TransportError::Cancelled)))
+            } else {
+                Poll::Pending
+            }
+        }
+    }
+}
+
 /// Synchronous [`RecordBatchReader`] adapter driving an async [`ArrowStreamSource`] via
 /// [`crate::runtime::block_on_runtime`].
 ///
 /// Safe to poll both outside and inside active Tokio runtimes (`current_thread` or
-/// `multi_thread`), and maps [`TransportError`] into [`ArrowError::ExternalError`] so callers can
-/// downcast back to [`TransportError`].
+/// `multi_thread`), maps [`TransportError`] into [`ArrowError::ExternalError`] so callers can
+/// downcast back to [`TransportError`], and traps Rust panics inside `next()` and `Drop` so no
+/// unwind can cross `extern "C"` Arrow C Stream Interface callbacks.
 pub struct ArrowStreamBlockingReader {
     schema: SchemaRef,
-    source: Box<dyn ArrowStreamSource>,
+    source: Option<Box<dyn ArrowStreamSource>>,
     exhausted: bool,
 }
 
@@ -205,7 +395,7 @@ impl ArrowStreamBlockingReader {
         let schema = source.schema();
         Self {
             schema,
-            source,
+            source: Some(source),
             exhausted: false,
         }
     }
@@ -213,7 +403,15 @@ impl ArrowStreamBlockingReader {
     /// Return the underlying stream's optional [`CancelHandle`].
     #[must_use]
     pub fn cancel_handle(&self) -> Option<Arc<dyn CancelHandle>> {
-        self.source.cancel_handle()
+        self.source.as_ref().and_then(|s| s.cancel_handle())
+    }
+}
+
+impl Drop for ArrowStreamBlockingReader {
+    fn drop(&mut self) {
+        if let Some(source) = self.source.take() {
+            let _ = catch_unwind(AssertUnwindSafe(move || drop(source)));
+        }
     }
 }
 
@@ -224,12 +422,30 @@ impl Iterator for ArrowStreamBlockingReader {
         if self.exhausted {
             return None;
         }
-        match crate::runtime::block_on_runtime(self.source.next_batch()) {
-            Some(Ok(batch)) => Some(Ok(batch)),
-            Some(Err(err)) => Some(Err(ArrowError::ExternalError(Box::new(err)))),
-            None => {
+        let Some(source) = self.source.as_mut() else {
+            self.exhausted = true;
+            return None;
+        };
+        match catch_unwind(AssertUnwindSafe(|| {
+            crate::runtime::block_on_runtime(source.next_batch())
+        })) {
+            Ok(Some(Ok(batch))) => Some(Ok(batch)),
+            Ok(Some(Err(err))) => {
+                self.exhausted = true;
+                Some(Err(ArrowError::ExternalError(Box::new(err))))
+            }
+            Ok(None) => {
                 self.exhausted = true;
                 None
+            }
+            Err(payload) => {
+                self.exhausted = true;
+                let msg = ipc_panic_message(payload.as_ref());
+                Some(Err(ArrowError::ExternalError(Box::new(
+                    TransportError::Io(io::Error::other(format!(
+                        "ArrowStreamSource panicked: {msg}"
+                    ))),
+                ))))
             }
         }
     }
@@ -408,5 +624,42 @@ mod tests {
             reader.map(|r| r.unwrap().num_rows()).sum()
         });
         assert_eq!(mt_rows, 2);
+    }
+
+    #[tokio::test]
+    async fn poll_channel_with_cancel_wakes_parked_consumer() {
+        use crate::cancel::wrap_cancel_with_signal;
+
+        struct NoopCancel;
+        impl CancelHandle for NoopCancel {
+            fn cancel(&self) -> BoxFuture<'_, Result<(), TransportError>> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        let schema = sample_schema();
+        let (_tx, rx) = mpsc::channel::<Result<RecordBatch, TransportError>>(1);
+        let signal = Arc::new(CancelSignal::new());
+        let handle = wrap_cancel_with_signal(&signal, Some(Arc::new(NoopCancel))).unwrap();
+        let mut channel = ChannelArrowStreamSource::new(schema, rx, None);
+        let mut exhausted = false;
+
+        let consumer = tokio::spawn(async move {
+            std::future::poll_fn(|cx| {
+                poll_channel_with_cancel(&mut channel, &signal, &mut exhausted, cx)
+            })
+            .await
+        });
+        tokio::task::yield_now().await;
+        handle.cancel().await.unwrap();
+
+        let err = tokio::time::timeout(std::time::Duration::from_secs(2), consumer)
+            .await
+            .expect("parked consumer must wake immediately on cancel")
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert!(matches!(err, TransportError::Cancelled));
+        assert_eq!(err.sqlstate(), Some("57014"));
     }
 }

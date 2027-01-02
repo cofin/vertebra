@@ -111,7 +111,7 @@ sources:
     title: "Spanner Arrow IPC exporter"
   - id: mongo-cargo
     resource: repo:crates/vertebra-mongodb/Cargo.toml
-    title: "MongoDB crate manifest needing vertebra-db/arrow-ffi"
+    title: "MongoDB crate manifest enabling vertebra-db/arrow-ffi"
 tags:
   - arrow
   - streaming
@@ -188,4 +188,4 @@ for c in postgres oracle mssql mysql duckdb sqlite db2 sybase bigquery databrick
 [^bq-arrow]: `crates/vertebra-bigquery/src/arrow_ipc.rs` — BigQuery Arrow IPC stream planner.
 [^dbx-arrow]: `crates/vertebra-databricks/src/arrow_ipc.rs` — Databricks `LZ4_FRAME` and Arrow IPC stream bridge.
 [^spanner-arrow]: `crates/vertebra-spanner/src/arrow_ipc.rs` — Spanner Arrow IPC exporter.
-[^mongo-cargo]: `crates/vertebra-mongodb/Cargo.toml` — MongoDB crate manifest needing `vertebra-db/arrow-ffi`.
+[^mongo-cargo]: `crates/vertebra-mongodb/Cargo.toml` — MongoDB crate manifest enabling `vertebra-db/arrow-ffi`.

@@ -17,6 +17,7 @@ use pyo3::prelude::*;
 #[cfg(feature = "pyo3")]
 use pyo3::types::PyCapsule;
 use serde_json::{Map as JsonMap, Value as JsonValue};
+use url::Url;
 use vertebra_core::broker::DIALECT_TAG_BIGQUERY;
 use vertebra_db::broker_state::{
     BrokerArrowResult, BrokerDialect, BrokerExecOutcome, BrokerPinnedOp, BrokerRequestContext,
@@ -26,7 +27,7 @@ use vertebra_db::gcp::{code_number, gax_error_info, http_code};
 #[cfg(feature = "pyo3")]
 use vertebra_db::new_broker_engine_pycapsule;
 use vertebra_db::runtime::block_on_runtime;
-use vertebra_db::sql_text::strip_leading_sql_comments;
+use vertebra_db::sql_text::sql_returns_rows;
 use vertebra_db::{
     BrokerEngineBackend, BrokerPoolBackend, DbRpcDecodedRequest, DbRpcScalar, PlaceholderStyle,
     normalize_placeholders,
@@ -40,9 +41,142 @@ use crate::codec::{
 
 const BIGQUERY_MAX_ACTIVE_SHM: usize = 64;
 
+const BIGQUERY_SECRET_QUERY_KEYS: &[&str] = &[
+    "access_token",
+    "auth_token",
+    "bearer_token",
+    "x-goog-signature",
+    "x-amz-signature",
+    "x-amz-security-token",
+    "x-amz-credential",
+    "sig",
+    "se",
+];
+
+#[inline]
+fn is_bq_token_delimiter(b: u8) -> bool {
+    b.is_ascii_whitespace() || matches!(b, b'"' | b'\'' | b',' | b';' | b')' | b']' | b'}')
+}
+
+#[inline]
+fn is_bq_query_delimiter(b: u8) -> bool {
+    b == b'&' || b == b'#' || is_bq_token_delimiter(b)
+}
+
+fn redact_bearer_tokens(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let word_boundary =
+            i == 0 || (!bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_');
+        if word_boundary && i + 6 <= bytes.len() && bytes[i..i + 6].eq_ignore_ascii_case(b"bearer")
+        {
+            let mut ws = i + 6;
+            while ws < bytes.len() && (bytes[ws] == b' ' || bytes[ws] == b'\t') {
+                ws += 1;
+            }
+            if ws > i + 6 && ws < bytes.len() && !is_bq_token_delimiter(bytes[ws]) {
+                let mut end = ws;
+                while end < bytes.len() && !is_bq_token_delimiter(bytes[end]) {
+                    end += 1;
+                }
+                out.push_str("Bearer [REDACTED]");
+                i = end;
+                continue;
+            }
+        }
+        let ch = input[i..].chars().next().expect("valid UTF-8 boundary");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn redact_url_userinfo(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if i + 3 <= bytes.len() && &bytes[i..i + 3] == b"://" {
+            out.push_str("://");
+            i += 3;
+            let auth_start = i;
+            let mut at_pos = None;
+            let mut j = i;
+            while j < bytes.len()
+                && !matches!(bytes[j], b'/' | b'?' | b'#')
+                && !is_bq_token_delimiter(bytes[j])
+            {
+                if bytes[j] == b'@' {
+                    at_pos = Some(j);
+                }
+                j += 1;
+            }
+            if let Some(at) = at_pos
+                && at > auth_start
+            {
+                out.push_str("[REDACTED]@");
+                i = at + 1;
+                continue;
+            }
+            continue;
+        }
+        let ch = input[i..].chars().next().expect("valid UTF-8 boundary");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn redact_secret_query_params(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if (bytes[i] == b'?' || bytes[i] == b'&') && i + 1 < bytes.len() {
+            let key_start = i + 1;
+            let mut eq_pos = key_start;
+            while eq_pos < bytes.len()
+                && bytes[eq_pos] != b'='
+                && !is_bq_query_delimiter(bytes[eq_pos])
+            {
+                eq_pos += 1;
+            }
+            if eq_pos > key_start && eq_pos < bytes.len() && bytes[eq_pos] == b'=' {
+                let key = &input[key_start..eq_pos];
+                if BIGQUERY_SECRET_QUERY_KEYS
+                    .iter()
+                    .any(|secret| key.eq_ignore_ascii_case(secret))
+                {
+                    let mut val_end = eq_pos + 1;
+                    while val_end < bytes.len() && !is_bq_query_delimiter(bytes[val_end]) {
+                        val_end += 1;
+                    }
+                    out.push(bytes[i] as char);
+                    out.push_str(key);
+                    out.push_str("=[REDACTED]");
+                    i = val_end;
+                    continue;
+                }
+            }
+        }
+        let ch = input[i..].chars().next().expect("valid UTF-8 boundary");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+pub(crate) fn sanitize_bigquery_error_text(input: &str) -> String {
+    let no_bearer = redact_bearer_tokens(input);
+    let no_userinfo = redact_url_userinfo(&no_bearer);
+    redact_secret_query_params(&no_userinfo)
+}
+
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum BigQueryBrokerError {
-    #[error(transparent)]
+    #[error("{}", sanitize_bigquery_error_text(&.0.to_string()))]
     Client(#[from] BigQueryError),
     #[error("{0}")]
     NotSupported(String),
@@ -53,6 +187,34 @@ struct BigQueryBrokerPool {
 }
 
 struct BigQueryPinnedConn;
+
+fn validate_bigquery_project_id(raw: &str) -> Result<(), String> {
+    if raw.is_empty() || raw == "." || raw == ".." {
+        return Err("BigQuery DSN must specify a valid project ID".to_string());
+    }
+    if raw.bytes().any(|b| {
+        b.is_ascii_control()
+            || b.is_ascii_whitespace()
+            || matches!(b, b'@' | b'%' | b'/' | b'\\' | b'?' | b'#')
+    }) || raw.contains("..")
+    {
+        return Err("BigQuery DSN project ID contains invalid characters".to_string());
+    }
+    Ok(())
+}
+
+fn validate_bigquery_dataset_id(raw: &str) -> Result<(), String> {
+    if raw.is_empty() || raw == "." || raw == ".." {
+        return Err("BigQuery DSN dataset ID must not be empty or relative".to_string());
+    }
+    if raw
+        .bytes()
+        .any(|b| !(b.is_ascii_alphanumeric() || b == b'_' || b == b'-'))
+    {
+        return Err("BigQuery DSN dataset ID contains invalid characters".to_string());
+    }
+    Ok(())
+}
 
 fn parse_bigquery_broker_dsn(dsn: &str, max_size: u32) -> Result<BigQueryClientConfig, String> {
     if max_size == 0 {
@@ -78,12 +240,7 @@ fn parse_bigquery_broker_dsn(dsn: &str, max_size: u32) -> Result<BigQueryClientC
 
     let mut path_parts = target.split('/');
     let raw_project = path_parts.next().unwrap_or("").trim();
-    if raw_project.is_empty() {
-        return Err("BigQuery DSN must specify a non-empty project ID".to_string());
-    }
-    if raw_project.contains(char::is_whitespace) || raw_project.contains('@') {
-        return Err("BigQuery DSN project ID contains invalid characters".to_string());
-    }
+    validate_bigquery_project_id(raw_project)?;
 
     let remaining_segments: Vec<&str> = path_parts
         .map(str::trim)
@@ -99,6 +256,7 @@ fn parse_bigquery_broker_dsn(dsn: &str, max_size: u32) -> Result<BigQueryClientC
     let mut cfg = BigQueryClientConfig::new(raw_project);
     cfg.pool_size = (max_size as usize).max(1);
     if let Some(dataset) = remaining_segments.first() {
+        validate_bigquery_dataset_id(dataset)?;
         cfg.dataset_id = Some((*dataset).to_string());
     }
 
@@ -111,6 +269,7 @@ fn parse_bigquery_broker_dsn(dsn: &str, max_size: u32) -> Result<BigQueryClientC
             }
             match key.as_str() {
                 "dataset" | "dataset_id" => {
+                    validate_bigquery_dataset_id(val)?;
                     cfg.dataset_id = Some(val.to_string());
                 }
                 "location" => {
@@ -143,7 +302,8 @@ fn parse_bigquery_broker_dsn(dsn: &str, max_size: u32) -> Result<BigQueryClientC
                     cfg.auth_options.insert(key, val.to_string());
                 }
                 "tls_profile" => {
-                    cfg.tls_profile = parse_tls_profile(val).map_err(|e| e.to_string())?;
+                    cfg.tls_profile = parse_tls_profile(val)
+                        .map_err(|e| sanitize_bigquery_error_text(&e.to_string()))?;
                 }
                 "maximum_bytes_billed" => {
                     let parsed = val.parse::<i64>().map_err(|_| {
@@ -169,28 +329,30 @@ fn parse_bigquery_broker_dsn(dsn: &str, max_size: u32) -> Result<BigQueryClientC
 }
 
 fn validate_endpoint_url(raw: &str, label: &str) -> Result<(), String> {
-    if let Some((scheme, _)) = raw.split_once("://")
-        && !scheme.eq_ignore_ascii_case("http")
-        && !scheme.eq_ignore_ascii_case("https")
-    {
+    let parsed = Url::parse(raw)
+        .map_err(|_| format!("invalid BigQuery DSN `{label}` URL (expected http or https)"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
         return Err(format!(
-            "invalid BigQuery DSN `{label}` scheme `{scheme}` (expected http or https)"
+            "invalid BigQuery DSN `{label}` scheme `{}` (expected http or https)",
+            parsed.scheme()
+        ));
+    }
+    if parsed.host_str().is_none_or(str::is_empty) {
+        return Err(format!(
+            "invalid BigQuery DSN `{label}` URL: missing non-empty host"
+        ));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(format!(
+            "BigQuery DSN `{label}` URL must not embed credentials"
+        ));
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(format!(
+            "BigQuery DSN `{label}` URL must not contain query or fragment components"
         ));
     }
     Ok(())
-}
-
-fn sql_returns_rows(sql: &str) -> bool {
-    let trimmed = strip_leading_sql_comments(sql).trim_start();
-    let unparen = trimmed.trim_start_matches('(').trim_start();
-    let keyword: String = unparen
-        .chars()
-        .take_while(|c| c.is_ascii_alphabetic() || *c == '_')
-        .collect();
-    matches!(
-        keyword.to_ascii_uppercase().as_str(),
-        "SELECT" | "WITH" | "TABLE" | "VALUES" | "SHOW" | "DESCRIBE" | "DESC" | "EXPLAIN" | "FROM"
-    )
 }
 
 fn scalar_to_bigquery_param(scalar: &DbRpcScalar) -> BigQueryParamValue {
@@ -605,7 +767,8 @@ impl BrokerDialect for BigQueryBrokerDialect {
 
     fn open_pool(&self, dsn: &str, max_size: u32) -> Result<Arc<Self::Pool>, String> {
         let cfg = parse_bigquery_broker_dsn(dsn, max_size)?;
-        let client = BigQueryClient::new(cfg).map_err(|e| e.to_string())?;
+        let client =
+            BigQueryClient::new(cfg).map_err(|e| sanitize_bigquery_error_text(&e.to_string()))?;
         Ok(Arc::new(BigQueryBrokerPool {
             client: Arc::new(client),
         }))
@@ -814,10 +977,12 @@ mod tests {
     use serde_json::{Value, json};
     use tokio::net::TcpListener;
     use vertebra_core::TlsProfile;
-    use vertebra_core::dbrpc::{DBRPC_VERSION, DbRpcHeader, DbRpcOp};
+    use vertebra_core::dbrpc::{DBRPC_VERSION, DbRpcOp};
     use vertebra_db::arrow_shm::read_shm_arrow_frame;
-    use vertebra_db::wire_encode::{write_mp_str, write_mp_u64};
     use vertebra_db::{ForeignEngineCapsule, new_broker_engine_capsule};
+    use vertebra_test_support::broker::{
+        decode_response as decode_test_response, encode_request_frame_with_chunk_rows,
+    };
 
     use super::*;
     use crate::codec::BigQueryRowError;
@@ -831,241 +996,16 @@ mod tests {
         savepoint: Option<&str>,
         chunk_rows: u64,
     ) -> Vec<u8> {
-        let mut out = DbRpcHeader::new(op, request_id, lease_slot, lease_generation)
-            .encode()
-            .to_vec();
-        out.push(0x9a);
-        write_mp_u64(&mut out, u64::from(DBRPC_VERSION));
-        write_mp_u64(&mut out, u64::from(op as u8));
-        write_mp_u64(&mut out, request_id);
-        write_mp_u64(&mut out, u64::from(lease_slot));
-        write_mp_u64(&mut out, lease_generation);
-        match sql {
-            Some(s) => write_mp_str(&mut out, s),
-            None => out.push(0xc0),
-        }
-        out.push(0xc0);
-        match savepoint {
-            Some(sp) => write_mp_str(&mut out, sp),
-            None => out.push(0xc0),
-        }
-        write_mp_u64(&mut out, chunk_rows);
-        out.push(0xc0);
-        out
-    }
-
-    fn decode_mp_u64(src: &[u8], pos: &mut usize) -> u64 {
-        let tag = src[*pos];
-        *pos += 1;
-        match tag {
-            0x00..=0x7f => u64::from(tag),
-            0xcc => {
-                let v = src[*pos];
-                *pos += 1;
-                u64::from(v)
-            }
-            0xcd => {
-                let v = u16::from_be_bytes([src[*pos], src[*pos + 1]]);
-                *pos += 2;
-                u64::from(v)
-            }
-            0xce => {
-                let v =
-                    u32::from_be_bytes([src[*pos], src[*pos + 1], src[*pos + 2], src[*pos + 3]]);
-                *pos += 4;
-                u64::from(v)
-            }
-            0xcf => {
-                let v = u64::from_be_bytes(src[*pos..*pos + 8].try_into().unwrap());
-                *pos += 8;
-                v
-            }
-            other => panic!("unexpected u64 msgpack tag 0x{other:02x}"),
-        }
-    }
-
-    fn decode_mp_i64(src: &[u8], pos: &mut usize) -> i64 {
-        let tag = src[*pos];
-        *pos += 1;
-        match tag {
-            0x00..=0x7f => i64::from(tag),
-            0xe0..=0xff => i64::from(tag as i8),
-            0xcc => {
-                let v = src[*pos];
-                *pos += 1;
-                i64::from(v)
-            }
-            0xd0 => {
-                let v = src[*pos] as i8;
-                *pos += 1;
-                i64::from(v)
-            }
-            0xd1 => {
-                let v = i16::from_be_bytes([src[*pos], src[*pos + 1]]);
-                *pos += 2;
-                i64::from(v)
-            }
-            0xd2 => {
-                let v =
-                    i32::from_be_bytes([src[*pos], src[*pos + 1], src[*pos + 2], src[*pos + 3]]);
-                *pos += 4;
-                i64::from(v)
-            }
-            0xd3 => {
-                let v = i64::from_be_bytes(src[*pos..*pos + 8].try_into().unwrap());
-                *pos += 8;
-                v
-            }
-            other => panic!("unexpected i64 msgpack tag 0x{other:02x}"),
-        }
-    }
-
-    fn decode_mp_opt_str(src: &[u8], pos: &mut usize) -> Option<String> {
-        let tag = src[*pos];
-        *pos += 1;
-        match tag {
-            0xc0 => None,
-            0xa0..=0xbf => {
-                let len = usize::from(tag & 0x1f);
-                let s = String::from_utf8(src[*pos..*pos + len].to_vec()).unwrap();
-                *pos += len;
-                Some(s)
-            }
-            0xd9 => {
-                let len = usize::from(src[*pos]);
-                *pos += 1;
-                let s = String::from_utf8(src[*pos..*pos + len].to_vec()).unwrap();
-                *pos += len;
-                Some(s)
-            }
-            0xda => {
-                let len = usize::from(u16::from_be_bytes([src[*pos], src[*pos + 1]]));
-                *pos += 2;
-                let s = String::from_utf8(src[*pos..*pos + len].to_vec()).unwrap();
-                *pos += len;
-                Some(s)
-            }
-            other => panic!("unexpected str msgpack tag 0x{other:02x}"),
-        }
-    }
-
-    fn decode_mp_opt_str_vec(src: &[u8], pos: &mut usize) -> Option<Vec<String>> {
-        let tag = src[*pos];
-        *pos += 1;
-        let len = match tag {
-            0xc0 => return None,
-            0x90..=0x9f => usize::from(tag & 0x0f),
-            0xdc => {
-                let n = usize::from(u16::from_be_bytes([src[*pos], src[*pos + 1]]));
-                *pos += 2;
-                n
-            }
-            other => panic!("unexpected array msgpack tag 0x{other:02x}"),
-        };
-        let mut out = Vec::with_capacity(len);
-        for _ in 0..len {
-            out.push(decode_mp_opt_str(src, pos).expect("column name string"));
-        }
-        Some(out)
-    }
-
-    fn skip_mp_val(src: &[u8], pos: &mut usize) {
-        let tag = src[*pos];
-        *pos += 1;
-        match tag {
-            0x00..=0x7f | 0xc0 | 0xc2 | 0xc3 | 0xe0..=0xff => {}
-            0x80..=0x8f => {
-                for _ in 0..(tag & 0x0f) {
-                    skip_mp_val(src, pos);
-                    skip_mp_val(src, pos);
-                }
-            }
-            0x90..=0x9f => {
-                for _ in 0..(tag & 0x0f) {
-                    skip_mp_val(src, pos);
-                }
-            }
-            0xa0..=0xbf => *pos += usize::from(tag & 0x1f),
-            0xc4 => {
-                let len = usize::from(src[*pos]);
-                *pos += 1 + len;
-            }
-            0xc5 => {
-                let len = usize::from(u16::from_be_bytes([src[*pos], src[*pos + 1]]));
-                *pos += 2 + len;
-            }
-            0xca => *pos += 4,
-            0xcb => *pos += 8,
-            0xcc | 0xd0 => *pos += 1,
-            0xcd | 0xd1 => *pos += 2,
-            0xce | 0xd2 => *pos += 4,
-            0xcf | 0xd3 => *pos += 8,
-            0xd9 => {
-                let len = usize::from(src[*pos]);
-                *pos += 1 + len;
-            }
-            0xda => {
-                let len = usize::from(u16::from_be_bytes([src[*pos], src[*pos + 1]]));
-                *pos += 2 + len;
-            }
-            0xdc => {
-                let count = usize::from(u16::from_be_bytes([src[*pos], src[*pos + 1]]));
-                *pos += 2;
-                for _ in 0..count {
-                    skip_mp_val(src, pos);
-                }
-            }
-            other => panic!("unexpected msgpack tag 0x{other:02x}"),
-        }
-    }
-
-    #[derive(Debug)]
-    struct TestResponse {
-        request_id: u64,
-        status: u64,
-        rowcount: i64,
-        columns: Option<Vec<String>>,
-        arrow_shm: Option<String>,
-        err_class: Option<String>,
-        err_msg: Option<String>,
-        version: u16,
-        has_more: bool,
-        sqlstate: Option<String>,
-    }
-
-    fn decode_test_response(frame: &[u8]) -> TestResponse {
-        assert_eq!(frame[0], 0x9c);
-        let mut pos = 1;
-        let request_id = decode_mp_u64(frame, &mut pos);
-        let status = decode_mp_u64(frame, &mut pos);
-        let rowcount = decode_mp_i64(frame, &mut pos);
-        let columns = decode_mp_opt_str_vec(frame, &mut pos);
-        skip_mp_val(frame, &mut pos);
-        let arrow_shm = decode_mp_opt_str(frame, &mut pos);
-        skip_mp_val(frame, &mut pos);
-        let err_class = decode_mp_opt_str(frame, &mut pos);
-        let err_msg = decode_mp_opt_str(frame, &mut pos);
-        let version = u16::try_from(decode_mp_u64(frame, &mut pos)).unwrap();
-        let has_more = match frame[pos] {
-            0xc2 => false,
-            0xc3 => true,
-            other => panic!("unexpected bool tag 0x{other:02x}"),
-        };
-        pos += 1;
-        let sqlstate = decode_mp_opt_str(frame, &mut pos);
-        assert_eq!(pos, frame.len());
-        TestResponse {
+        encode_request_frame_with_chunk_rows(
+            op,
             request_id,
-            status,
-            rowcount,
-            columns,
-            arrow_shm,
-            err_class,
-            err_msg,
-            version,
-            has_more,
-            sqlstate,
-        }
+            lease_slot,
+            lease_generation,
+            sql,
+            None,
+            savepoint,
+            chunk_rows,
+        )
     }
 
     #[test]
@@ -1080,8 +1020,13 @@ mod tests {
             PlaceholderStyle::QuestionMark
         );
         assert_eq!(
-            backend.normalize_statement("SELECT * FROM t WHERE a = $1 AND b = $2"),
-            ("SELECT * FROM t WHERE a = ? AND b = ?".to_string(), 2)
+            backend.normalize_statement(
+                "SELECT * FROM `google.com:my-proj.ds.tbl` WHERE a = $1 AND b = $2"
+            ),
+            (
+                "SELECT * FROM `google.com:my-proj.ds.tbl` WHERE a = ? AND b = ?".to_string(),
+                2
+            )
         );
 
         let raw_capsule = new_broker_engine_capsule(Arc::new(BigQueryBrokerBackend::new()));
@@ -1152,10 +1097,25 @@ mod tests {
             ("bigquery://", 1),
             ("bigquery:///dataset_only", 1),
             ("bigquery://proj/ds/extra", 1),
+            ("bigquery://../etc", 1),
+            ("bigquery://.", 1),
+            ("bigquery://proj%2fbad", 1),
+            ("bigquery://proj/bad..ds", 1),
+            ("bigquery://proj?dataset=bad/ds", 1),
             ("bigquery://proj?tls_profile=invalid", 1),
             ("bigquery://proj?maximum_bytes_billed=abc", 1),
             ("bigquery://proj?job_timeout_ms=abc", 1),
             ("bigquery://proj?rest_endpoint=ftp://bad.example", 1),
+            ("bigquery://proj?rest_endpoint=javascript:alert(1)", 1),
+            ("bigquery://proj?rest_endpoint=http://", 1),
+            (
+                "bigquery://proj?rest_endpoint=http://user:secret@127.0.0.1:9000",
+                1,
+            ),
+            (
+                "bigquery://proj?rest_endpoint=http://127.0.0.1:9000?access_token=secret",
+                1,
+            ),
             (
                 "bigquery://proj?rest_endpoint=http://127.0.0.1:9&tls_profile=strict",
                 1,
@@ -1258,6 +1218,19 @@ mod tests {
 
     #[test]
     fn error_classification_maps_every_variant_to_canonical_classes() {
+        let secret_err = BigQueryBrokerError::Client(BigQueryError::Http(
+            "failed Bearer ya29_secret_tok on https://user:pw_secret@host.example/path?access_token=tok_q&X-Goog-Signature=sig_hex".into(),
+        ));
+        let rendered = secret_err.to_string();
+        assert!(!rendered.contains("ya29_secret_tok"));
+        assert!(!rendered.contains("pw_secret"));
+        assert!(!rendered.contains("tok_q"));
+        assert!(!rendered.contains("sig_hex"));
+        assert!(rendered.contains("Bearer [REDACTED]"));
+        assert!(rendered.contains("https://[REDACTED]@host.example/path"));
+        assert!(rendered.contains("access_token=[REDACTED]"));
+        assert!(rendered.contains("X-Goog-Signature=[REDACTED]"));
+
         let cases = [
             (
                 BigQueryBrokerError::NotSupported("no savepoints".into()),

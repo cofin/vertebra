@@ -67,9 +67,16 @@ pub fn export_record_batch_ffi(
 }
 
 /// Import a [`RecordBatch`] from an Arrow C Data Interface `(FFI_ArrowArray, &FFI_ArrowSchema)`
-/// pair, rejecting already-released structs and non-`Struct` top-level schemas while preserving
-/// top-level schema metadata and zero-column row counts.
-pub fn import_record_batch_ffi(
+/// pair, rejecting already-released structs, non-`Struct` top-level schemas, and nullable
+/// top-level struct arrays while preserving top-level schema metadata and zero-column row counts.
+///
+/// # Safety
+///
+/// The caller must guarantee that `array` was exported under a schema whose layout matches
+/// `schema` (identical to the safety contract of [`arrow_array::ffi::from_ffi`]). Passing an
+/// `FFI_ArrowArray` whose buffers were allocated for a different Arrow data type than `schema`
+/// causes out-of-bounds reads in Arrow buffer reconstruction.
+pub unsafe fn import_record_batch_ffi(
     array: FFI_ArrowArray,
     schema: &FFI_ArrowSchema,
 ) -> Result<RecordBatch, TransportError> {
@@ -98,12 +105,18 @@ pub fn import_record_batch_ffi(
         root_field.metadata().clone(),
     ));
 
-    // SAFETY: `array` is verified unreleased and `fields` was parsed directly from its paired
-    // unreleased `FFI_ArrowSchema`. Ownership of `array` transfers into `from_ffi_and_data_type`.
+    // SAFETY: Caller guarantees `array` matches `schema`; both are verified unreleased above and
+    // ownership of `array` transfers into `from_ffi_and_data_type`.
     let array_data =
         unsafe { from_ffi_and_data_type(array, DataType::Struct(fields)) }.map_err(|err| {
             TransportError::InvalidConfig(format!("failed to import Arrow C array: {err}"))
         })?;
+    if array_data.null_count() > 0 {
+        return Err(TransportError::InvalidConfig(
+            "Arrow C StructArray with top-level nulls cannot be imported as a RecordBatch"
+                .to_string(),
+        ));
+    }
     let row_count = array_data.len();
     let columns = StructArray::from(array_data).into_parts().1;
 
@@ -122,17 +135,28 @@ pub fn import_record_batch_ffi(
 /// Export a boxed [`ArrowStreamSource`] across the Arrow C Stream Interface (`FFI_ArrowArrayStream`).
 ///
 /// Dropping the returned `FFI_ArrowArrayStream` (even before exhaustion) invokes its C `release`
-/// callback and drops the underlying [`ArrowStreamSource`].
+/// callback and drops the underlying [`ArrowStreamSource`]. Panics inside `poll_next_batch` or
+/// `Drop` are trapped inside [`ArrowStreamBlockingReader`] so no unwind crosses `extern "C"`.
 #[must_use]
 pub fn export_stream_ffi(source: Box<dyn ArrowStreamSource>) -> FFI_ArrowArrayStream {
     let reader = ArrowStreamBlockingReader::new(source);
     FFI_ArrowArrayStream::new(Box::new(reader))
 }
 
+type FfiPullOutcome = (
+    RecordBatchStreamReader,
+    Result<Option<Result<RecordBatch, ArrowError>>, String>,
+);
+
+enum FfiPullState {
+    Idle(Option<RecordBatchStreamReader>),
+    Pulling(tokio::task::JoinHandle<FfiPullOutcome>),
+    Exhausted,
+}
+
 struct FfiArrowStreamSource {
     schema: SchemaRef,
-    reader: RecordBatchStreamReader,
-    exhausted: bool,
+    state: FfiPullState,
 }
 
 impl ArrowStreamSource for FfiArrowStreamSource {
@@ -142,17 +166,52 @@ impl ArrowStreamSource for FfiArrowStreamSource {
 
     fn poll_next_batch(
         mut self: Pin<&mut Self>,
-        _cx: &mut Context<'_>,
+        cx: &mut Context<'_>,
     ) -> Poll<Option<Result<RecordBatch, TransportError>>> {
-        if self.exhausted {
-            return Poll::Ready(None);
-        }
-        match self.reader.next() {
-            Some(Ok(batch)) => Poll::Ready(Some(Ok(batch))),
-            Some(Err(err)) => Poll::Ready(Some(Err(map_arrow_stream_error(err)))),
-            None => {
-                self.exhausted = true;
-                Poll::Ready(None)
+        loop {
+            match &mut self.state {
+                FfiPullState::Exhausted => return Poll::Ready(None),
+                FfiPullState::Idle(reader_slot) => {
+                    let Some(mut reader) = reader_slot.take() else {
+                        self.state = FfiPullState::Exhausted;
+                        return Poll::Ready(None);
+                    };
+                    let handle = crate::runtime::runtime_handle().spawn_blocking(move || {
+                        let item = catch_unwind(AssertUnwindSafe(|| reader.next()))
+                            .map_err(|payload| ipc_panic_message(payload.as_ref()).to_owned());
+                        (reader, item)
+                    });
+                    self.state = FfiPullState::Pulling(handle);
+                }
+                FfiPullState::Pulling(handle) => {
+                    match std::future::Future::poll(Pin::new(handle), cx) {
+                        Poll::Pending => return Poll::Pending,
+                        Poll::Ready(Ok((reader, Ok(Some(Ok(batch)))))) => {
+                            self.state = FfiPullState::Idle(Some(reader));
+                            return Poll::Ready(Some(Ok(batch)));
+                        }
+                        Poll::Ready(Ok((_reader, Ok(Some(Err(err)))))) => {
+                            self.state = FfiPullState::Exhausted;
+                            return Poll::Ready(Some(Err(map_arrow_stream_error(err))));
+                        }
+                        Poll::Ready(Ok((_reader, Ok(None)))) => {
+                            self.state = FfiPullState::Exhausted;
+                            return Poll::Ready(None);
+                        }
+                        Poll::Ready(Ok((_reader, Err(panic_msg)))) => {
+                            self.state = FfiPullState::Exhausted;
+                            return Poll::Ready(Some(Err(TransportError::Io(io::Error::other(
+                                format!("Arrow C stream panicked: {panic_msg}"),
+                            )))));
+                        }
+                        Poll::Ready(Err(join_err)) => {
+                            self.state = FfiPullState::Exhausted;
+                            return Poll::Ready(Some(Err(TransportError::Io(io::Error::other(
+                                format!("Arrow C stream worker failed: {join_err}"),
+                            )))));
+                        }
+                    }
+                }
             }
         }
     }
@@ -160,7 +219,10 @@ impl ArrowStreamSource for FfiArrowStreamSource {
 
 /// Import an [`FFI_ArrowArrayStream`] into a boxed pure-Rust [`ArrowStreamSource`].
 ///
-/// Rejects empty/released C stream structs cleanly with [`TransportError::InvalidConfig`].
+/// Blocking C `get_next` calls execute on `vertebra-db`'s blocking pool so polling never blocks
+/// the caller's Tokio runtime, and dropping the stream between batches invokes C `release`
+/// synchronously. Rejects empty/released C stream structs cleanly with
+/// [`TransportError::InvalidConfig`].
 pub fn import_stream_ffi(
     stream: FFI_ArrowArrayStream,
 ) -> Result<Box<dyn ArrowStreamSource>, TransportError> {
@@ -170,8 +232,7 @@ pub fn import_stream_ffi(
     let schema = reader.schema();
     Ok(Box::new(FfiArrowStreamSource {
         schema,
-        reader,
-        exhausted: false,
+        state: FfiPullState::Idle(Some(reader)),
     }))
 }
 
@@ -438,7 +499,8 @@ mod tests {
     fn roundtrip_record_batch_ffi_primitives_nested_and_metadata() {
         let original = rich_batch();
         let (ffi_array, ffi_schema) = export_record_batch_ffi(&original).unwrap();
-        let restored = import_record_batch_ffi(ffi_array, &ffi_schema).unwrap();
+        // SAFETY: `ffi_array` and `ffi_schema` were just exported together from `original`.
+        let restored = unsafe { import_record_batch_ffi(ffi_array, &ffi_schema) }.unwrap();
         assert_eq!(restored, original);
         assert_eq!(
             restored.schema().metadata().get("vertebra.test.origin"),
@@ -457,7 +519,8 @@ mod tests {
         // Zero-row batch preserves schema metadata.
         let empty = RecordBatch::new_empty(original.schema());
         let (empty_arr, empty_schema) = export_record_batch_ffi(&empty).unwrap();
-        let restored_empty = import_record_batch_ffi(empty_arr, &empty_schema).unwrap();
+        // SAFETY: `empty_arr` and `empty_schema` were exported together from `empty`.
+        let restored_empty = unsafe { import_record_batch_ffi(empty_arr, &empty_schema) }.unwrap();
         assert_eq!(restored_empty.num_rows(), 0);
         assert_eq!(restored_empty.schema(), original.schema());
 
@@ -472,7 +535,8 @@ mod tests {
         )
         .unwrap();
         let (zc_arr, zc_schema) = export_record_batch_ffi(&row_only).unwrap();
-        let restored_zc = import_record_batch_ffi(zc_arr, &zc_schema).unwrap();
+        // SAFETY: `zc_arr` and `zc_schema` were exported together from `row_only`.
+        let restored_zc = unsafe { import_record_batch_ffi(zc_arr, &zc_schema) }.unwrap();
         assert_eq!(restored_zc.num_columns(), 0);
         assert_eq!(restored_zc.num_rows(), 4);
         assert_eq!(restored_zc.schema(), zero_col_schema);
@@ -519,6 +583,29 @@ mod tests {
             })
             .collect();
 
+        // Early drop after 0 batches (unconsumed FFI_ArrowArrayStream).
+        let dropped_zero = Arc::new(AtomicBool::new(false));
+        let producer_zero = Box::new(DropGuardStream {
+            inner: VecArrowStreamSource::new(Arc::clone(&schema), batches.clone()),
+            dropped: Arc::clone(&dropped_zero),
+        });
+        let ffi_zero = export_stream_ffi(producer_zero);
+        assert!(!dropped_zero.load(Ordering::SeqCst));
+        drop(ffi_zero);
+        assert!(dropped_zero.load(Ordering::SeqCst));
+
+        // Early drop after 0 batches via imported stream.
+        let dropped_zero_imp = Arc::new(AtomicBool::new(false));
+        let producer_zero_imp = Box::new(DropGuardStream {
+            inner: VecArrowStreamSource::new(Arc::clone(&schema), batches.clone()),
+            dropped: Arc::clone(&dropped_zero_imp),
+        });
+        let imported_zero = import_stream_ffi(export_stream_ffi(producer_zero_imp)).unwrap();
+        assert!(!dropped_zero_imp.load(Ordering::SeqCst));
+        drop(imported_zero);
+        assert!(dropped_zero_imp.load(Ordering::SeqCst));
+
+        // Early drop after 1 of 5 batches.
         let dropped = Arc::new(AtomicBool::new(false));
         let producer = Box::new(DropGuardStream {
             inner: VecArrowStreamSource::new(Arc::clone(&schema), batches),
@@ -535,15 +622,89 @@ mod tests {
         assert!(dropped.load(Ordering::SeqCst));
     }
 
+    #[tokio::test(flavor = "current_thread")]
+    async fn stream_ffi_roundtrip_does_not_deadlock_current_thread_producer() {
+        use crate::arrow_stream::ChannelArrowStreamSource;
+
+        let b1 = rich_batch();
+        let b2 = rich_batch();
+        let schema = b1.schema();
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        let p1 = b1.clone();
+        let p2 = b2.clone();
+        tokio::spawn(async move {
+            tokio::task::yield_now().await;
+            let _ = tx.send(Ok(p1)).await;
+            tokio::task::yield_now().await;
+            let _ = tx.send(Ok(p2)).await;
+        });
+
+        let source = Box::new(ChannelArrowStreamSource::new(Arc::clone(&schema), rx, None));
+        let mut imported = import_stream_ffi(export_stream_ffi(source)).unwrap();
+        let first = tokio::time::timeout(std::time::Duration::from_secs(5), imported.next_batch())
+            .await
+            .expect("must not deadlock on current_thread runtime")
+            .unwrap()
+            .unwrap();
+        let second = tokio::time::timeout(std::time::Duration::from_secs(5), imported.next_batch())
+            .await
+            .expect("must not deadlock on current_thread runtime")
+            .unwrap()
+            .unwrap();
+        assert_eq!(first, b1);
+        assert_eq!(second, b2);
+        assert!(imported.next_batch().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn stream_ffi_traps_panics_and_marks_exhausted_after_error() {
+        struct PanicStream {
+            schema: SchemaRef,
+            yielded: bool,
+        }
+        impl ArrowStreamSource for PanicStream {
+            fn schema(&self) -> SchemaRef {
+                Arc::clone(&self.schema)
+            }
+            fn poll_next_batch(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<Option<Result<RecordBatch, TransportError>>> {
+                if !self.yielded {
+                    self.yielded = true;
+                    panic!("simulated producer panic");
+                }
+                Poll::Ready(None)
+            }
+        }
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let ffi_stream = export_stream_ffi(Box::new(PanicStream {
+            schema,
+            yielded: false,
+        }));
+        let mut imported = import_stream_ffi(ffi_stream).unwrap();
+        let err = imported.next_batch().await.unwrap().unwrap_err();
+        assert!(
+            err.to_string().contains("simulated producer panic"),
+            "unexpected error: {err}"
+        );
+        // Subsequent polls after terminal error must return None without re-entering C get_next.
+        assert!(imported.next_batch().await.is_none());
+    }
+
     #[test]
-    fn rejects_released_ffi_and_non_struct_schema() {
+    fn rejects_released_ffi_non_struct_and_nullable_struct_schema() {
         let batch = rich_batch();
         let (valid_arr, valid_schema) = export_record_batch_ffi(&batch).unwrap();
 
-        let err = import_record_batch_ffi(FFI_ArrowArray::empty(), &valid_schema).unwrap_err();
+        // SAFETY: Testing rejection of explicitly released/empty FFI inputs before `from_ffi`.
+        let err =
+            unsafe { import_record_batch_ffi(FFI_ArrowArray::empty(), &valid_schema) }.unwrap_err();
         assert!(matches!(err, TransportError::InvalidConfig(_)));
 
-        let err = import_record_batch_ffi(valid_arr, &FFI_ArrowSchema::empty()).unwrap_err();
+        // SAFETY: Testing rejection of explicitly released/empty FFI schema before `from_ffi`.
+        let err =
+            unsafe { import_record_batch_ffi(valid_arr, &FFI_ArrowSchema::empty()) }.unwrap_err();
         assert!(matches!(err, TransportError::InvalidConfig(_)));
 
         let err = import_stream_ffi(FFI_ArrowArrayStream::empty())
@@ -553,7 +714,19 @@ mod tests {
 
         let prim = Int64Array::from(vec![1, 2, 3]);
         let (prim_arr, prim_schema) = to_ffi(&prim.into_data()).unwrap();
-        let err = import_record_batch_ffi(prim_arr, &prim_schema).unwrap_err();
+        // SAFETY: `prim_arr` and `prim_schema` were exported together from `prim`.
+        let err = unsafe { import_record_batch_ffi(prim_arr, &prim_schema) }.unwrap_err();
+        assert!(matches!(err, TransportError::InvalidConfig(_)));
+
+        let nullable_struct = StructArray::try_new(
+            vec![Field::new("id", DataType::Int64, true)].into(),
+            vec![Arc::new(Int64Array::from(vec![Some(1), Some(2)]))],
+            Some(arrow_buffer::NullBuffer::from(vec![true, false])),
+        )
+        .unwrap();
+        let (ns_arr, ns_schema) = to_ffi(&nullable_struct.into_data()).unwrap();
+        // SAFETY: `ns_arr` and `ns_schema` were exported together from `nullable_struct`.
+        let err = unsafe { import_record_batch_ffi(ns_arr, &ns_schema) }.unwrap_err();
         assert!(matches!(err, TransportError::InvalidConfig(_)));
     }
 

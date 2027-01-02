@@ -50,6 +50,7 @@ pyo3 = { workspace = true, features = ["auto-initialize"] }
 rcgen = { workspace = true }
 tokio = { workspace = true, features = ["macros"] }
 tokio-rustls = { workspace = true }
+vertebra-test-support = { path = "../vertebra-test-support", features = ["broker"] }
 
 [lints]
 workspace = true

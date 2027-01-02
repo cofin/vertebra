@@ -12,6 +12,7 @@ use pyo3::prelude::*;
 use pyo3::types::PyCapsule;
 use url::Url;
 use vertebra_core::broker::DIALECT_TAG_DATABRICKS;
+use vertebra_core::util::percent_decode_strict;
 use vertebra_db::arrow_shm::{ShmArrowFrameHeader, release_owned_shm_arrow_region};
 use vertebra_db::broker_state::{
     BrokerArrowResult, BrokerDialect, BrokerExecOutcome, BrokerPinnedOp, BrokerRequestContext,
@@ -20,7 +21,7 @@ use vertebra_db::broker_state::{
 #[cfg(feature = "pyo3")]
 use vertebra_db::new_broker_engine_pycapsule;
 use vertebra_db::runtime::block_on_runtime;
-use vertebra_db::sql_text::strip_leading_sql_comments;
+use vertebra_db::sql_text::sql_returns_rows;
 use vertebra_db::{
     BrokerEngineBackend, BrokerPoolBackend, DbRpcDecodedRequest, DbRpcScalar, PlaceholderStyle,
     is_valid_sqlstate, normalize_placeholders,
@@ -50,32 +51,6 @@ struct DatabricksBrokerPool {
 }
 
 struct DatabricksPinnedConn;
-
-fn percent_decode_str(input: &str) -> Result<String, String> {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            if i + 2 >= bytes.len() {
-                return Err("malformed percent-encoding in Databricks DSN".to_string());
-            }
-            let hi = (bytes[i + 1] as char).to_digit(16);
-            let lo = (bytes[i + 2] as char).to_digit(16);
-            match (hi, lo) {
-                (Some(h), Some(l)) => {
-                    out.push(((h << 4) | l) as u8);
-                    i += 3;
-                }
-                _ => return Err("malformed percent-encoding in Databricks DSN".to_string()),
-            }
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8(out).map_err(|_| "invalid UTF-8 in Databricks DSN credentials".to_string())
-}
 
 fn parse_databricks_broker_dsn(
     dsn: &str,
@@ -109,10 +84,33 @@ fn parse_databricks_broker_dsn(
         .filter(|h| !h.is_empty())
         .ok_or_else(|| "Databricks DSN must specify a non-empty host".to_string())?;
 
+    let authority = trimmed
+        .split_once("://")
+        .map_or("", |(_, rest)| rest)
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("");
+    let raw_userinfo = authority.rsplit_once('@').map(|(ui, _)| ui);
+    let userinfo_has_colon = raw_userinfo.is_some_and(|ui| ui.contains(':'));
+
     let mut token = match parsed.password() {
-        Some(pw) if !pw.is_empty() => Some(percent_decode_str(pw)?),
-        _ if !parsed.username().is_empty() => Some(percent_decode_str(parsed.username())?),
-        _ => None,
+        Some(pw) if !pw.is_empty() => Some(
+            percent_decode_strict(pw)
+                .map_err(|_| "malformed percent-encoding in Databricks DSN".to_string())?
+                .into_owned(),
+        ),
+        Some(_) => {
+            return Err("Databricks DSN has an empty password in userinfo".to_string());
+        }
+        None if userinfo_has_colon => {
+            return Err("Databricks DSN has an empty password in userinfo".to_string());
+        }
+        None if !parsed.username().is_empty() => Some(
+            percent_decode_strict(parsed.username())
+                .map_err(|_| "malformed percent-encoding in Databricks DSN".to_string())?
+                .into_owned(),
+        ),
+        None => None,
     };
 
     let url_path = parsed.path().trim();
@@ -218,19 +216,6 @@ fn parse_databricks_broker_dsn(
     Ok((cfg, token_source))
 }
 
-fn sql_returns_rows(sql: &str) -> bool {
-    let trimmed = strip_leading_sql_comments(sql).trim_start();
-    let unparen = trimmed.trim_start_matches('(').trim_start();
-    let keyword: String = unparen
-        .chars()
-        .take_while(|c| c.is_ascii_alphabetic() || *c == '_')
-        .collect();
-    matches!(
-        keyword.to_ascii_uppercase().as_str(),
-        "SELECT" | "WITH" | "TABLE" | "VALUES" | "SHOW" | "DESCRIBE" | "DESC" | "EXPLAIN" | "FROM"
-    )
-}
-
 fn scalar_to_databricks_param(name: Option<String>, scalar: &DbRpcScalar) -> DatabricksParameter {
     let (value, param_type) = match scalar {
         DbRpcScalar::Null => (None, Some("STRING".to_string())),
@@ -239,7 +224,14 @@ fn scalar_to_databricks_param(name: Option<String>, scalar: &DbRpcScalar) -> Dat
             Some("BOOLEAN".to_string()),
         ),
         DbRpcScalar::Int(v) => (Some(v.to_string()), Some("BIGINT".to_string())),
-        DbRpcScalar::UInt(v) => (Some(v.to_string()), Some("BIGINT".to_string())),
+        DbRpcScalar::UInt(v) => {
+            let ty = if i64::try_from(*v).is_ok() {
+                "BIGINT"
+            } else {
+                "DECIMAL(20,0)"
+            };
+            (Some(v.to_string()), Some(ty.to_string()))
+        }
         DbRpcScalar::Float(f) => (Some(f.to_string()), Some("DOUBLE".to_string())),
         DbRpcScalar::Str(s) => (Some(s.clone()), Some("STRING".to_string())),
         DbRpcScalar::Bytes(b) => (Some(BASE64_STD.encode(b)), Some("BINARY".to_string())),
@@ -563,7 +555,7 @@ impl BrokerDialect for DatabricksBrokerDialect {
         let outcome =
             block_on_runtime(async move { client.execute_arrow_shm(&exec_sql, &opts).await })?;
 
-        let paged = {
+        let paged = (|| -> Result<_, DatabricksBrokerError> {
             // SAFETY: `outcome.region` is exclusively owned by this `ArrowShmOutcome` after
             // `execute_arrow_shm` completed and remains mapped until `outcome` is released below.
             let slice = unsafe { outcome.region.as_slice() };
@@ -585,7 +577,7 @@ impl BrokerDialect for DatabricksBrokerDialect {
             let chunk_size = usize::try_from(req.chunk_rows).unwrap_or(usize::MAX).max(1);
             split_ipc_into_pages(&slice[ShmArrowFrameHeader::SIZE..end], chunk_size)
                 .map_err(|e| DatabricksBrokerError::Client(DatabricksError::Codec(e)))
-        };
+        })();
         let _ = release_owned_shm_arrow_region(&outcome.shm_name, &outcome.region);
         drop(outcome);
 
@@ -678,7 +670,7 @@ mod tests {
     use std::io::{Cursor, Write as _};
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     use arrow_array::{Array as _, Int64Array, RecordBatch, StringArray};
     use arrow_ipc::reader::StreamReader;
@@ -694,10 +686,12 @@ mod tests {
     use lz4_flex::frame::FrameEncoder;
     use serde_json::{Value, json};
     use tokio::net::TcpListener;
-    use vertebra_core::dbrpc::{DBRPC_VERSION, DbRpcHeader, DbRpcOp};
+    use vertebra_core::dbrpc::{DBRPC_VERSION, DbRpcOp};
     use vertebra_db::arrow_shm::read_shm_arrow_frame;
-    use vertebra_db::wire_encode::{write_mp_str, write_mp_u64};
     use vertebra_db::{ForeignEngineCapsule, new_broker_engine_capsule};
+    use vertebra_test_support::broker::{
+        decode_response as decode_test_response, encode_request_frame_with_chunk_rows,
+    };
 
     use super::*;
 
@@ -710,241 +704,16 @@ mod tests {
         savepoint: Option<&str>,
         chunk_rows: u64,
     ) -> Vec<u8> {
-        let mut out = DbRpcHeader::new(op, request_id, lease_slot, lease_generation)
-            .encode()
-            .to_vec();
-        out.push(0x9a);
-        write_mp_u64(&mut out, u64::from(DBRPC_VERSION));
-        write_mp_u64(&mut out, u64::from(op as u8));
-        write_mp_u64(&mut out, request_id);
-        write_mp_u64(&mut out, u64::from(lease_slot));
-        write_mp_u64(&mut out, lease_generation);
-        match sql {
-            Some(s) => write_mp_str(&mut out, s),
-            None => out.push(0xc0),
-        }
-        out.push(0xc0);
-        match savepoint {
-            Some(sp) => write_mp_str(&mut out, sp),
-            None => out.push(0xc0),
-        }
-        write_mp_u64(&mut out, chunk_rows);
-        out.push(0xc0);
-        out
-    }
-
-    fn decode_mp_u64(src: &[u8], pos: &mut usize) -> u64 {
-        let tag = src[*pos];
-        *pos += 1;
-        match tag {
-            0x00..=0x7f => u64::from(tag),
-            0xcc => {
-                let v = src[*pos];
-                *pos += 1;
-                u64::from(v)
-            }
-            0xcd => {
-                let v = u16::from_be_bytes([src[*pos], src[*pos + 1]]);
-                *pos += 2;
-                u64::from(v)
-            }
-            0xce => {
-                let v =
-                    u32::from_be_bytes([src[*pos], src[*pos + 1], src[*pos + 2], src[*pos + 3]]);
-                *pos += 4;
-                u64::from(v)
-            }
-            0xcf => {
-                let v = u64::from_be_bytes(src[*pos..*pos + 8].try_into().unwrap());
-                *pos += 8;
-                v
-            }
-            other => panic!("unexpected u64 msgpack tag 0x{other:02x}"),
-        }
-    }
-
-    fn decode_mp_i64(src: &[u8], pos: &mut usize) -> i64 {
-        let tag = src[*pos];
-        *pos += 1;
-        match tag {
-            0x00..=0x7f => i64::from(tag),
-            0xe0..=0xff => i64::from(tag as i8),
-            0xcc => {
-                let v = src[*pos];
-                *pos += 1;
-                i64::from(v)
-            }
-            0xd0 => {
-                let v = src[*pos] as i8;
-                *pos += 1;
-                i64::from(v)
-            }
-            0xd1 => {
-                let v = i16::from_be_bytes([src[*pos], src[*pos + 1]]);
-                *pos += 2;
-                i64::from(v)
-            }
-            0xd2 => {
-                let v =
-                    i32::from_be_bytes([src[*pos], src[*pos + 1], src[*pos + 2], src[*pos + 3]]);
-                *pos += 4;
-                i64::from(v)
-            }
-            0xd3 => {
-                let v = i64::from_be_bytes(src[*pos..*pos + 8].try_into().unwrap());
-                *pos += 8;
-                v
-            }
-            other => panic!("unexpected i64 msgpack tag 0x{other:02x}"),
-        }
-    }
-
-    fn decode_mp_opt_str(src: &[u8], pos: &mut usize) -> Option<String> {
-        let tag = src[*pos];
-        *pos += 1;
-        match tag {
-            0xc0 => None,
-            0xa0..=0xbf => {
-                let len = usize::from(tag & 0x1f);
-                let s = String::from_utf8(src[*pos..*pos + len].to_vec()).unwrap();
-                *pos += len;
-                Some(s)
-            }
-            0xd9 => {
-                let len = usize::from(src[*pos]);
-                *pos += 1;
-                let s = String::from_utf8(src[*pos..*pos + len].to_vec()).unwrap();
-                *pos += len;
-                Some(s)
-            }
-            0xda => {
-                let len = usize::from(u16::from_be_bytes([src[*pos], src[*pos + 1]]));
-                *pos += 2;
-                let s = String::from_utf8(src[*pos..*pos + len].to_vec()).unwrap();
-                *pos += len;
-                Some(s)
-            }
-            other => panic!("unexpected str msgpack tag 0x{other:02x}"),
-        }
-    }
-
-    fn decode_mp_opt_str_vec(src: &[u8], pos: &mut usize) -> Option<Vec<String>> {
-        let tag = src[*pos];
-        *pos += 1;
-        let len = match tag {
-            0xc0 => return None,
-            0x90..=0x9f => usize::from(tag & 0x0f),
-            0xdc => {
-                let n = usize::from(u16::from_be_bytes([src[*pos], src[*pos + 1]]));
-                *pos += 2;
-                n
-            }
-            other => panic!("unexpected array msgpack tag 0x{other:02x}"),
-        };
-        let mut out = Vec::with_capacity(len);
-        for _ in 0..len {
-            out.push(decode_mp_opt_str(src, pos).expect("column name string"));
-        }
-        Some(out)
-    }
-
-    fn skip_mp_val(src: &[u8], pos: &mut usize) {
-        let tag = src[*pos];
-        *pos += 1;
-        match tag {
-            0x00..=0x7f | 0xc0 | 0xc2 | 0xc3 | 0xe0..=0xff => {}
-            0x80..=0x8f => {
-                for _ in 0..(tag & 0x0f) {
-                    skip_mp_val(src, pos);
-                    skip_mp_val(src, pos);
-                }
-            }
-            0x90..=0x9f => {
-                for _ in 0..(tag & 0x0f) {
-                    skip_mp_val(src, pos);
-                }
-            }
-            0xa0..=0xbf => *pos += usize::from(tag & 0x1f),
-            0xc4 => {
-                let len = usize::from(src[*pos]);
-                *pos += 1 + len;
-            }
-            0xc5 => {
-                let len = usize::from(u16::from_be_bytes([src[*pos], src[*pos + 1]]));
-                *pos += 2 + len;
-            }
-            0xca => *pos += 4,
-            0xcb => *pos += 8,
-            0xcc | 0xd0 => *pos += 1,
-            0xcd | 0xd1 => *pos += 2,
-            0xce | 0xd2 => *pos += 4,
-            0xcf | 0xd3 => *pos += 8,
-            0xd9 => {
-                let len = usize::from(src[*pos]);
-                *pos += 1 + len;
-            }
-            0xda => {
-                let len = usize::from(u16::from_be_bytes([src[*pos], src[*pos + 1]]));
-                *pos += 2 + len;
-            }
-            0xdc => {
-                let count = usize::from(u16::from_be_bytes([src[*pos], src[*pos + 1]]));
-                *pos += 2;
-                for _ in 0..count {
-                    skip_mp_val(src, pos);
-                }
-            }
-            other => panic!("unexpected msgpack tag 0x{other:02x}"),
-        }
-    }
-
-    #[derive(Debug)]
-    struct TestResponse {
-        request_id: u64,
-        status: u64,
-        rowcount: i64,
-        columns: Option<Vec<String>>,
-        arrow_shm: Option<String>,
-        err_class: Option<String>,
-        err_msg: Option<String>,
-        version: u16,
-        has_more: bool,
-        sqlstate: Option<String>,
-    }
-
-    fn decode_test_response(frame: &[u8]) -> TestResponse {
-        assert_eq!(frame[0], 0x9c);
-        let mut pos = 1;
-        let request_id = decode_mp_u64(frame, &mut pos);
-        let status = decode_mp_u64(frame, &mut pos);
-        let rowcount = decode_mp_i64(frame, &mut pos);
-        let columns = decode_mp_opt_str_vec(frame, &mut pos);
-        skip_mp_val(frame, &mut pos);
-        let arrow_shm = decode_mp_opt_str(frame, &mut pos);
-        skip_mp_val(frame, &mut pos);
-        let err_class = decode_mp_opt_str(frame, &mut pos);
-        let err_msg = decode_mp_opt_str(frame, &mut pos);
-        let version = u16::try_from(decode_mp_u64(frame, &mut pos)).unwrap();
-        let has_more = match frame[pos] {
-            0xc2 => false,
-            0xc3 => true,
-            other => panic!("unexpected bool tag 0x{other:02x}"),
-        };
-        pos += 1;
-        let sqlstate = decode_mp_opt_str(frame, &mut pos);
-        assert_eq!(pos, frame.len());
-        TestResponse {
+        encode_request_frame_with_chunk_rows(
+            op,
             request_id,
-            status,
-            rowcount,
-            columns,
-            arrow_shm,
-            err_class,
-            err_msg,
-            version,
-            has_more,
-            sqlstate,
-        }
+            lease_slot,
+            lease_generation,
+            sql,
+            None,
+            savepoint,
+            chunk_rows,
+        )
     }
 
     fn build_lz4_arrow_chunk() -> Bytes {
@@ -986,9 +755,15 @@ mod tests {
             PlaceholderStyle::QuestionMark
         );
         assert_eq!(
-            backend.normalize_statement("SELECT * FROM t WHERE x = $1 AND y = $2"),
-            ("SELECT * FROM t WHERE x = ? AND y = ?".to_string(), 2)
+            backend.normalize_statement("SELECT * FROM `cat`.`db:1` WHERE x = $1 AND y = $2"),
+            (
+                "SELECT * FROM `cat`.`db:1` WHERE x = ? AND y = ?".to_string(),
+                2
+            )
         );
+        let big_uint = scalar_to_databricks_param(None, &DbRpcScalar::UInt(u64::MAX));
+        assert_eq!(big_uint.param_type.as_deref(), Some("DECIMAL(20,0)"));
+        assert_eq!(big_uint.value.as_deref(), Some("18446744073709551615"));
 
         let raw_capsule = new_broker_engine_capsule(Arc::new(DatabricksBrokerBackend::new()));
         // SAFETY: `raw_capsule` is a live ABI v1 capsule constructed immediately above.
@@ -1061,6 +836,10 @@ mod tests {
             ("databricks:///sql/1.0/warehouses/wh1?token=tok", 1),
             ("databricks://tok@host.example.com", 1),
             ("databricks://host.example.com/sql/1.0/warehouses/wh1", 1),
+            (
+                "databricks://token:@host.example.com/sql/1.0/warehouses/wh1",
+                1,
+            ),
             (
                 "databricks://tok@host.example.com/sql/1.0/warehouses/wh1?scheme=ftp",
                 1,
@@ -1357,12 +1136,12 @@ mod tests {
             .expect("test runtime");
 
         let lz4_chunk = build_lz4_arrow_chunk();
-        let slow_entered = Arc::new(AtomicBool::new(false));
+        let (slow_poll_tx, slow_poll_rx) = std::sync::mpsc::sync_channel::<()>(1);
         let slow_canceled = Arc::new(AtomicBool::new(false));
         let cancel_hits = Arc::new(AtomicUsize::new(0));
         let auth_headers = Arc::new(Mutex::new(Vec::<String>::new()));
 
-        let slow_entered_srv = Arc::clone(&slow_entered);
+        let slow_poll_srv = Arc::new(slow_poll_tx);
         let slow_canceled_srv = Arc::clone(&slow_canceled);
         let cancel_hits_srv = Arc::clone(&cancel_hits);
         let auth_srv = Arc::clone(&auth_headers);
@@ -1375,7 +1154,7 @@ mod tests {
             let handle = tokio::spawn(async move {
                 while let Ok((stream, _)) = listener.accept().await {
                     let lz4_chunk = lz4_chunk.clone();
-                    let slow_entered_srv = Arc::clone(&slow_entered_srv);
+                    let slow_poll_srv = Arc::clone(&slow_poll_srv);
                     let slow_canceled_srv = Arc::clone(&slow_canceled_srv);
                     let cancel_hits_srv = Arc::clone(&cancel_hits_srv);
                     let auth_srv = Arc::clone(&auth_srv);
@@ -1383,7 +1162,7 @@ mod tests {
                         let io = TokioIo::new(stream);
                         let svc = service_fn(move |req: Request<Incoming>| {
                             let lz4_chunk = lz4_chunk.clone();
-                            let slow_entered_srv = Arc::clone(&slow_entered_srv);
+                            let slow_poll_srv = Arc::clone(&slow_poll_srv);
                             let slow_canceled_srv = Arc::clone(&slow_canceled_srv);
                             let cancel_hits_srv = Arc::clone(&cancel_hits_srv);
                             let auth_srv = Arc::clone(&auth_srv);
@@ -1433,6 +1212,7 @@ mod tests {
                                 if method == Method::GET
                                     && path == "/api/2.0/sql/statements/stmt-slow"
                                 {
+                                    let _ = slow_poll_srv.try_send(());
                                     let state = if slow_canceled_srv.load(Ordering::Acquire) {
                                         "CANCELED"
                                     } else {
@@ -1459,7 +1239,6 @@ mod tests {
                                     .unwrap_or_default();
 
                                 let resp_json = if sql.contains("SLOW_QUERY") {
-                                    slow_entered_srv.store(true, Ordering::Release);
                                     json!({
                                         "statement_id": "stmt-slow",
                                         "status": { "state": "PENDING" }
@@ -1724,15 +1503,9 @@ mod tests {
                 .expect("slow query response")
         });
 
-        let wait_start = Instant::now();
-        while !slow_entered.load(Ordering::Acquire) {
-            assert!(
-                wait_start.elapsed() < Duration::from_secs(5),
-                "timed out waiting for slow statement submission"
-            );
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        std::thread::sleep(Duration::from_millis(25));
+        slow_poll_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("timed out waiting for slow statement status poll");
 
         let cancel_resp = decode_test_response(
             &backend

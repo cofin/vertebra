@@ -73,12 +73,12 @@ Re-export `FFI_ArrowArray`, `FFI_ArrowSchema`, and `FFI_ArrowArrayStream` alongs
 
 - `pub fn export_record_batch_ffi(batch: &RecordBatch) -> Result<(FFI_ArrowArray, FFI_ArrowSchema), TransportError>`
   - Converts `batch` into a `StructArray` (`ArrayData`), calls `arrow_array::ffi::to_ffi`, and builds `FFI_ArrowSchema` from `Field::new("", DataType::Struct(schema.fields().clone()), false).with_metadata(schema.metadata().clone())` so schema-level metadata survives C ABI export.
-- `pub fn import_record_batch_ffi(array: FFI_ArrowArray, schema: &FFI_ArrowSchema) -> Result<RecordBatch, TransportError>`
-  - Validates `!array.is_released()` and `schema.release().is_some()`, parses `Field::try_from(schema)`, requires top-level `DataType::Struct(fields)`, imports via `from_ffi_and_data_type`, and reconstructs `RecordBatch::try_new_with_options` preserving schema metadata and `row_count`.
+- `pub unsafe fn import_record_batch_ffi(array: FFI_ArrowArray, schema: &FFI_ArrowSchema) -> Result<RecordBatch, TransportError>`
+  - Caller safety contract: `array` and `schema` must originate from a valid Arrow C Data Interface producer with compatible memory layouts. Validates `!array.is_released()` and `schema.release().is_some()`, parses `Field::try_from(schema)`, requires top-level `DataType::Struct(fields)`, imports via `from_ffi_and_data_type`, rejects top-level `array_data.null_count() > 0`, and reconstructs `RecordBatch::try_new_with_options` preserving schema metadata and `row_count`.
 - `pub fn export_stream_ffi(source: Box<dyn ArrowStreamSource>) -> FFI_ArrowArrayStream`
   - Wraps `ArrowStreamBlockingReader::new(source)` into `FFI_ArrowArrayStream::new(Box::new(reader))`.
 - `pub fn import_stream_ffi(stream: FFI_ArrowArrayStream) -> Result<Box<dyn ArrowStreamSource>, TransportError>`
-  - Validates the stream via `RecordBatchStreamReader::try_new(stream)` and wraps it in a `Send` `FfiArrowStreamSource` implementing `ArrowStreamSource` (using `schema()` from the reader and mapping `ArrowError` to `TransportError`).
+  - Validates the stream via `RecordBatchStreamReader::try_new(stream)` and wraps it in a `Send` `FfiArrowStreamSource` implementing `ArrowStreamSource` by dispatching each blocking `RecordBatchStreamReader::next()` step via `crate::runtime::runtime_handle().spawn_blocking` (preventing `current_thread` Tokio starvation/deadlock), marking the stream exhausted on error, and dropping the reader synchronously when idle.
 - Raw Arrow IPC `Bytes` boundaries:
   - `pub fn encode_batches_to_ipc_bytes(schema: &Schema, batches: &[RecordBatch]) -> Result<Bytes, TransportError>`
   - `pub async fn collect_stream_to_ipc_bytes(source: &mut dyn ArrowStreamSource) -> Result<Bytes, TransportError>`

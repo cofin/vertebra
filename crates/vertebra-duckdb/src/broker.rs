@@ -160,23 +160,6 @@ impl DuckExecTarget<'_> {
         }
     }
 
-    fn query_arrow_payload(
-        &mut self,
-        sql: String,
-        params: BoundParams,
-        batch_size: usize,
-        cancel_flag: &Arc<CancelFlag>,
-    ) -> Result<ArrowResultPayload, DuckDBClientError> {
-        match self {
-            Self::Inner(inner) => {
-                inner.query_arrow_payload(sql, params, batch_size, usize::MAX, cancel_flag)
-            }
-            Self::Pinned(tx) => {
-                tx.query_arrow_payload(sql, params, batch_size, usize::MAX, cancel_flag)
-            }
-        }
-    }
-
     fn execute_sql(
         &mut self,
         sql: String,
@@ -223,16 +206,9 @@ fn execute_on_target(
     mut target: DuckExecTarget<'_>,
     norm_sql: String,
     bound: BoundParams,
-    chunk_rows: u64,
     cancel_flag: &Arc<CancelFlag>,
 ) -> Result<BrokerExecOutcome, DuckDBClientError> {
     if sql_returns_rows(&norm_sql) {
-        if chunk_rows > 0 {
-            let page_rows = usize::try_from(chunk_rows).unwrap_or(usize::MAX).max(1);
-            let payload = target.query_arrow_payload(norm_sql, bound, page_rows, cancel_flag)?;
-            let arrow = arrow_payload_to_pages(payload, page_rows)?;
-            return Ok(BrokerExecOutcome::Arrow(arrow));
-        }
         let res = target.query_sql(norm_sql, bound, cancel_flag)?;
         if res.rows.len() > DUCKDB_BROKER_ARROW_SPILL_ROWS {
             let row_count = res.rows.len();
@@ -644,7 +620,6 @@ impl BrokerDialect for DuckDBBrokerDialect {
                     DuckExecTarget::Pinned(tx),
                     norm_sql,
                     bound,
-                    ctx.chunk_rows,
                     &cancel_guard.flag,
                 )
             }
@@ -718,7 +693,6 @@ impl BrokerDialect for DuckDBBrokerDialect {
                     DuckExecTarget::Inner(&pool.inner),
                     norm_sql,
                     bound,
-                    ctx.chunk_rows,
                     &cancel_guard.flag,
                 )
             }

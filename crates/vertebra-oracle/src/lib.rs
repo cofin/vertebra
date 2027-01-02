@@ -1,7 +1,7 @@
 //! `vertebra-oracle` crate and `vertebra.db.adapters.oracle._native` PyO3 extension module.
 
 pub mod arrow;
-pub use crate::arrow::{OracleArrowStream, OracleCancelHandle, oracle_error_to_transport};
+pub use crate::arrow::{OracleArrowStream, oracle_error_to_transport};
 pub mod client;
 pub mod config;
 #[cfg(feature = "pyo3")]

@@ -1,12 +1,11 @@
 //! Zero-copy VTBARROW shared-memory Arrow IPC streaming and bulk Arrow table ingestion.
 
-use std::collections::VecDeque;
 use std::fmt;
 use std::io;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, Weak};
-use std::task::{Context, Poll, Waker};
+use std::sync::{Arc, Mutex, Weak};
+use std::task::{Context, Poll};
 
 use arrow_array::builder::{
     BinaryBuilder, BooleanBuilder, Date32Builder, Float32Builder, Float64Builder, Int32Builder,
@@ -39,7 +38,10 @@ use vertebra_db::civil::{
     days_from_civil as shared_days_from_civil, format_iso_date, format_iso_time_us,
     format_iso_timestamp_us,
 };
-use vertebra_db::{ArrowStreamSource, BoxFuture, CancelHandle, TransportError};
+use vertebra_db::{
+    ArrowStreamSource, BlockingBatchQueue, BlockingProducerCloseGuard, BoxFuture, CancelHandle,
+    TransportError,
+};
 
 use crate::errors::SqliteClientError;
 use crate::value::{BoundParams, SqliteValue};
@@ -1163,135 +1165,11 @@ pub fn sqlite_error_to_transport(err: SqliteClientError) -> TransportError {
     }
 }
 
-struct SqliteBatchQueueState {
-    buf: VecDeque<Result<RecordBatch, TransportError>>,
-    capacity: usize,
-    closed_by_producer: bool,
-    closed_by_consumer: bool,
-    consumer_waker: Option<Waker>,
-}
-
-struct SqliteBatchQueue {
-    state: Mutex<SqliteBatchQueueState>,
-    space_available: Condvar,
-}
-
-impl SqliteBatchQueue {
-    fn new(capacity: usize) -> Self {
-        let cap = capacity.max(1);
-        Self {
-            state: Mutex::new(SqliteBatchQueueState {
-                buf: VecDeque::with_capacity(cap),
-                capacity: cap,
-                closed_by_producer: false,
-                closed_by_consumer: false,
-                consumer_waker: None,
-            }),
-            space_available: Condvar::new(),
-        }
-    }
-
-    fn push(&self, item: Result<RecordBatch, TransportError>, cancelled: &AtomicBool) -> bool {
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        while !guard.closed_by_consumer
-            && !cancelled.load(Ordering::Acquire)
-            && guard.buf.len() >= guard.capacity
-        {
-            guard = self
-                .space_available
-                .wait(guard)
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-        }
-        if guard.closed_by_consumer {
-            return false;
-        }
-        if cancelled.load(Ordering::Acquire) && item.is_ok() {
-            return false;
-        }
-        guard.buf.push_back(item);
-        let waker = guard.consumer_waker.take();
-        drop(guard);
-        if let Some(waker) = waker {
-            waker.wake();
-        }
-        true
-    }
-
-    fn close_producer(&self) {
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.closed_by_producer = true;
-        let waker = guard.consumer_waker.take();
-        drop(guard);
-        if let Some(waker) = waker {
-            waker.wake();
-        }
-    }
-
-    fn notify_cancelled(&self) {
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let waker = guard.consumer_waker.take();
-        self.space_available.notify_all();
-        drop(guard);
-        if let Some(waker) = waker {
-            waker.wake();
-        }
-    }
-
-    fn close_consumer(&self) {
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.closed_by_consumer = true;
-        guard.buf.clear();
-        guard.consumer_waker = None;
-        self.space_available.notify_all();
-    }
-
-    fn poll_pop(&self, cx: &mut Context<'_>) -> Poll<Option<Result<RecordBatch, TransportError>>> {
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(item) = guard.buf.pop_front() {
-            self.space_available.notify_one();
-            return Poll::Ready(Some(item));
-        }
-        if guard.closed_by_producer {
-            return Poll::Ready(None);
-        }
-        match &mut guard.consumer_waker {
-            Some(existing) if existing.will_wake(cx.waker()) => {}
-            slot => *slot = Some(cx.waker().clone()),
-        }
-        Poll::Pending
-    }
-}
-
-struct SqliteProducerCloseGuard {
-    queue: Arc<SqliteBatchQueue>,
-}
-
-impl Drop for SqliteProducerCloseGuard {
-    fn drop(&mut self) {
-        self.queue.close_producer();
-    }
-}
-
 /// Out-of-band [`CancelHandle`] backed by a SQLite [`rusqlite::InterruptHandle`].
 pub struct SqliteCancelHandle {
     interrupt_handle: Arc<InterruptHandle>,
     cancelled: Arc<AtomicBool>,
-    queue: Mutex<Option<Weak<SqliteBatchQueue>>>,
+    queue: Mutex<Option<Weak<BlockingBatchQueue>>>,
 }
 
 impl fmt::Debug for SqliteCancelHandle {
@@ -1325,7 +1203,7 @@ impl SqliteCancelHandle {
         self.cancelled.load(Ordering::Acquire)
     }
 
-    fn bind_queue(&self, queue: &Arc<SqliteBatchQueue>) {
+    fn bind_queue(&self, queue: &Arc<BlockingBatchQueue>) {
         let mut guard = self
             .queue
             .lock()
@@ -1371,7 +1249,7 @@ fn flush_sqlite_builders(
 /// query paired with a [`SqliteCancelHandle`].
 pub struct SqliteArrowStream {
     schema: SchemaRef,
-    queue: Arc<SqliteBatchQueue>,
+    queue: Arc<BlockingBatchQueue>,
     cancel: Arc<SqliteCancelHandle>,
     stopped: Arc<AtomicBool>,
     finished: bool,
@@ -1432,7 +1310,9 @@ impl SqliteArrowStream {
             batch_size
         };
 
-        let queue = Arc::new(SqliteBatchQueue::new(DEFAULT_SQLITE_ARROW_CHANNEL_CAPACITY));
+        let queue = Arc::new(BlockingBatchQueue::new(
+            DEFAULT_SQLITE_ARROW_CHANNEL_CAPACITY,
+        ));
         cancel.bind_queue(&queue);
         let stopped = Arc::new(AtomicBool::new(false));
         let (schema_tx, schema_rx) =
@@ -1444,9 +1324,7 @@ impl SqliteArrowStream {
         std::thread::Builder::new()
             .name("vertebra-sqlite-arrow".to_string())
             .spawn(move || {
-                let _close_guard = SqliteProducerCloseGuard {
-                    queue: Arc::clone(&producer_queue),
-                };
+                let _close_guard = BlockingProducerCloseGuard::new(Arc::clone(&producer_queue));
                 let prog_cancelled = Arc::clone(&producer_cancel.cancelled);
                 let prog_stopped = Arc::clone(&producer_stopped);
                 if let Err(err) = conn.progress_handler(

@@ -326,7 +326,7 @@ def test_broker_plugin_host_framework_attribute_state_and_zpages() -> None:
         "mongodb",
     ],
 )
-def test_broker_dialect_tags_cover_all_nine_sql_dialects(dialect: str) -> None:
+def test_broker_dialect_tags_cover_all_supported_dialects(dialect: str) -> None:
     """Verify SyncBrokerTransport._DIALECT_TAGS maps all SQL and document dialects to distinct tags."""
     tags = SyncBrokerTransport._DIALECT_TAGS
     assert tags["postgresql"] == 1
@@ -377,14 +377,14 @@ def test_broker_dialect_tags_cover_all_nine_sql_dialects(dialect: str) -> None:
         ("vertebra.db.adapters.databricks._native", 13, ("databricks",), "bigquery"),
     ],
 )
-def test_broker_engine_discovery_loads_db2_and_sybase_capsules(
+def test_broker_engine_discovery_loads_companion_capsules(
     module_name: str,
     expected_tag: int,
     dialects: tuple[str, ...],
     other_dialect: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify Db2 and Sybase capsules register, skip cleanly when absent, and resolve distinct dialect tags."""
+    """Verify companion database capsules register, skip cleanly when absent, and resolve distinct dialect tags."""
     assert module_name in BrokerEngineDiscovery.ENGINE_MODULES
 
     registered = BrokerEngineDiscovery.register_installed()

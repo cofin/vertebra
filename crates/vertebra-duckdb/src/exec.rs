@@ -1,10 +1,9 @@
-use std::collections::VecDeque;
 use std::fmt;
 use std::io;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, Weak};
-use std::task::{Context, Poll, Waker};
+use std::sync::{Arc, Mutex, Weak};
+use std::task::{Context, Poll};
 
 use arrow_array::RecordBatch;
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
@@ -18,7 +17,10 @@ use vertebra_db::arrow_shm::{
     ArrowIpcDelivery, write_batches_to_shm_ipc, write_batches_to_shm_unregistered,
     write_shm_arrow_region_unregistered,
 };
-use vertebra_db::{ArrowStreamSource, BoxFuture, CancelHandle, TransportError};
+use vertebra_db::{
+    ArrowStreamSource, BlockingBatchQueue, BlockingProducerCloseGuard, BoxFuture, CancelHandle,
+    TransportError,
+};
 
 use crate::errors::DuckDBClientError;
 use crate::inner::{
@@ -730,135 +732,11 @@ pub fn duckdb_error_to_transport(err: DuckDBClientError) -> TransportError {
     }
 }
 
-struct BoundedBatchQueueState {
-    buf: VecDeque<Result<RecordBatch, TransportError>>,
-    capacity: usize,
-    closed_by_producer: bool,
-    closed_by_consumer: bool,
-    consumer_waker: Option<Waker>,
-}
-
-struct BoundedBatchQueue {
-    state: Mutex<BoundedBatchQueueState>,
-    space_available: Condvar,
-}
-
-impl BoundedBatchQueue {
-    fn new(capacity: usize) -> Self {
-        let cap = capacity.max(1);
-        Self {
-            state: Mutex::new(BoundedBatchQueueState {
-                buf: VecDeque::with_capacity(cap),
-                capacity: cap,
-                closed_by_producer: false,
-                closed_by_consumer: false,
-                consumer_waker: None,
-            }),
-            space_available: Condvar::new(),
-        }
-    }
-
-    fn push(&self, item: Result<RecordBatch, TransportError>, cancelled: &AtomicBool) -> bool {
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        while !guard.closed_by_consumer
-            && !cancelled.load(Ordering::Acquire)
-            && guard.buf.len() >= guard.capacity
-        {
-            guard = self
-                .space_available
-                .wait(guard)
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-        }
-        if guard.closed_by_consumer {
-            return false;
-        }
-        if cancelled.load(Ordering::Acquire) && item.is_ok() {
-            return false;
-        }
-        guard.buf.push_back(item);
-        let waker = guard.consumer_waker.take();
-        drop(guard);
-        if let Some(waker) = waker {
-            waker.wake();
-        }
-        true
-    }
-
-    fn close_producer(&self) {
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.closed_by_producer = true;
-        let waker = guard.consumer_waker.take();
-        drop(guard);
-        if let Some(waker) = waker {
-            waker.wake();
-        }
-    }
-
-    fn notify_cancelled(&self) {
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let waker = guard.consumer_waker.take();
-        self.space_available.notify_all();
-        drop(guard);
-        if let Some(waker) = waker {
-            waker.wake();
-        }
-    }
-
-    fn close_consumer(&self) {
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.closed_by_consumer = true;
-        guard.buf.clear();
-        guard.consumer_waker = None;
-        self.space_available.notify_all();
-    }
-
-    fn poll_pop(&self, cx: &mut Context<'_>) -> Poll<Option<Result<RecordBatch, TransportError>>> {
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(item) = guard.buf.pop_front() {
-            self.space_available.notify_one();
-            return Poll::Ready(Some(item));
-        }
-        if guard.closed_by_producer {
-            return Poll::Ready(None);
-        }
-        match &mut guard.consumer_waker {
-            Some(existing) if existing.will_wake(cx.waker()) => {}
-            slot => *slot = Some(cx.waker().clone()),
-        }
-        Poll::Pending
-    }
-}
-
-struct ProducerCloseGuard {
-    queue: Arc<BoundedBatchQueue>,
-}
-
-impl Drop for ProducerCloseGuard {
-    fn drop(&mut self) {
-        self.queue.close_producer();
-    }
-}
-
 /// Out-of-band [`CancelHandle`] backed by a DuckDB [`InterruptHandle`].
 pub struct DuckDBCancelHandle {
     interrupt_handle: Arc<InterruptHandle>,
     cancelled: Arc<AtomicBool>,
-    queue: Mutex<Option<Weak<BoundedBatchQueue>>>,
+    queue: Mutex<Option<Weak<BlockingBatchQueue>>>,
 }
 
 impl fmt::Debug for DuckDBCancelHandle {
@@ -892,7 +770,7 @@ impl DuckDBCancelHandle {
         self.cancelled.load(Ordering::Acquire)
     }
 
-    fn bind_queue(&self, queue: &Arc<BoundedBatchQueue>) {
+    fn bind_queue(&self, queue: &Arc<BlockingBatchQueue>) {
         let mut guard = self
             .queue
             .lock()
@@ -926,7 +804,7 @@ impl CancelHandle for DuckDBCancelHandle {
 /// DuckDB query paired with a [`DuckDBCancelHandle`].
 pub struct DuckDBArrowStream {
     schema: SchemaRef,
-    queue: Arc<BoundedBatchQueue>,
+    queue: Arc<BlockingBatchQueue>,
     cancel: Arc<DuckDBCancelHandle>,
     stopped: Arc<AtomicBool>,
     finished: bool,
@@ -1005,7 +883,7 @@ impl DuckDBArrowStream {
             batch_size
         };
 
-        let queue = Arc::new(BoundedBatchQueue::new(
+        let queue = Arc::new(BlockingBatchQueue::new(
             DEFAULT_ARROW_STREAM_CHANNEL_CAPACITY,
         ));
         cancel.bind_queue(&queue);
@@ -1019,9 +897,7 @@ impl DuckDBArrowStream {
         std::thread::Builder::new()
             .name("vertebra-duckdb-arrow".to_string())
             .spawn(move || {
-                let _close_guard = ProducerCloseGuard {
-                    queue: Arc::clone(&producer_queue),
-                };
+                let _close_guard = BlockingProducerCloseGuard::new(Arc::clone(&producer_queue));
                 if producer_cancel.is_cancelled() {
                     let _ = schema_tx.send(Err(TransportError::Cancelled));
                     return;

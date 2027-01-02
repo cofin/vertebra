@@ -1556,7 +1556,7 @@ fn push_placeholder(out: &mut String, style: PlaceholderStyle, slot: usize) {
     }
 }
 
-/// Single-pass SQL placeholder rewriter preserving single/double quotes, SQL comments, and `::`/`=`.
+/// Single-pass SQL placeholder rewriter preserving single/double/backtick quotes, SQL comments, and `::`/`=`.
 #[must_use]
 pub fn normalize_placeholders(sql: &str, style: PlaceholderStyle) -> (String, usize) {
     let bytes = sql.as_bytes();
@@ -1569,7 +1569,7 @@ pub fn normalize_placeholders(sql: &str, style: PlaceholderStyle) -> (String, us
 
     while i < len {
         let ch = bytes[i];
-        if ch == b'\'' || ch == b'"' {
+        if ch == b'\'' || ch == b'"' || ch == b'`' {
             let quote = ch;
             out.push(quote as char);
             i += 1;
@@ -1822,5 +1822,16 @@ mod tests {
             )),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn normalize_placeholders_preserves_backtick_quoted_identifiers() {
+        let sql = "SELECT * FROM `google.com:my-proj.ds.tbl` WHERE `col?1` = $1 AND `a``:b` = :val";
+        let (norm, count) = normalize_placeholders(sql, PlaceholderStyle::QuestionMark);
+        assert_eq!(
+            norm,
+            "SELECT * FROM `google.com:my-proj.ds.tbl` WHERE `col?1` = ? AND `a``:b` = ?"
+        );
+        assert_eq!(count, 2);
     }
 }

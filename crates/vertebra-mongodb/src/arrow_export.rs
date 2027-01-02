@@ -5,7 +5,6 @@ use std::collections::VecDeque;
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
 
 use arrow_array::builder::{
@@ -21,7 +20,8 @@ use vertebra_core::shm::ShmRegion;
 use vertebra_db::arrow_shm::ShmArrowStreamWriter;
 use vertebra_db::arrow_shm::next_shm_name;
 use vertebra_db::{
-    ArrowStreamSource, BoxFuture, CancelHandle, ChannelArrowStreamSource, TransportError,
+    ArrowStreamSource, BoxFuture, CancelHandle, CancelSignal, ChannelArrowStreamSource,
+    TransportError, poll_channel_with_cancel, wrap_cancel_with_signal,
 };
 
 use crate::arrow_schema::{
@@ -393,31 +393,6 @@ impl CancelHandle for MongoCursorCancelHandle {
     }
 }
 
-struct MongoCancelWrapper {
-    cancelled: Arc<AtomicBool>,
-    inner: Arc<dyn CancelHandle>,
-}
-
-impl CancelHandle for MongoCancelWrapper {
-    fn cancel(&self) -> BoxFuture<'_, Result<(), TransportError>> {
-        self.cancelled.store(true, Ordering::Release);
-        Box::pin(async move { self.inner.cancel().await })
-    }
-}
-
-fn wrap_cancel_handle(
-    cancelled: &Arc<AtomicBool>,
-    cancel: Option<Arc<dyn CancelHandle>>,
-) -> Option<Arc<dyn CancelHandle>> {
-    cancel.map(|inner| {
-        let wrapped: Arc<dyn CancelHandle> = Arc::new(MongoCancelWrapper {
-            cancelled: Arc::clone(cancelled),
-            inner,
-        });
-        wrapped
-    })
-}
-
 enum MongoArrowStreamInner {
     Channel(ChannelArrowStreamSource),
     Documents {
@@ -440,7 +415,7 @@ enum MongoArrowStreamInner {
 pub struct MongoArrowStream {
     schema: SchemaRef,
     inner: MongoArrowStreamInner,
-    cancelled: Arc<AtomicBool>,
+    cancel_signal: Arc<CancelSignal>,
     cancel: Option<Arc<dyn CancelHandle>>,
     exhausted: bool,
 }
@@ -458,12 +433,12 @@ impl MongoArrowStream {
         rx: mpsc::Receiver<Result<RecordBatch, TransportError>>,
         cancel: Option<Arc<dyn CancelHandle>>,
     ) -> Self {
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let wrapped = wrap_cancel_handle(&cancelled, cancel);
+        let cancel_signal = Arc::new(CancelSignal::new());
+        let wrapped = wrap_cancel_with_signal(&cancel_signal, cancel);
         Self {
             schema: Arc::clone(&schema),
             inner: MongoArrowStreamInner::Channel(ChannelArrowStreamSource::new(schema, rx, None)),
-            cancelled,
+            cancel_signal,
             cancel: wrapped,
             exhausted: false,
         }
@@ -488,8 +463,8 @@ impl MongoArrowStream {
             .iter()
             .map(|spec| ColumnBuilder::new(&spec.data_type, batch_rows.min(1024)))
             .collect();
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let wrapped = wrap_cancel_handle(&cancelled, cancel);
+        let cancel_signal = Arc::new(CancelSignal::new());
+        let wrapped = wrap_cancel_with_signal(&cancel_signal, cancel);
         Ok(Self {
             schema,
             inner: MongoArrowStreamInner::Documents {
@@ -498,7 +473,7 @@ impl MongoArrowStream {
                 docs: docs.into_iter().collect(),
                 batch_rows,
             },
-            cancelled,
+            cancel_signal,
             cancel: wrapped,
             exhausted: false,
         })
@@ -523,8 +498,8 @@ impl MongoArrowStream {
             .iter()
             .map(|spec| ColumnBuilder::new(&spec.data_type, batch_rows.min(1024)))
             .collect();
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let wrapped = wrap_cancel_handle(&cancelled, cancel);
+        let cancel_signal = Arc::new(CancelSignal::new());
+        let wrapped = wrap_cancel_with_signal(&cancel_signal, cancel);
         Ok(Self {
             schema,
             inner: MongoArrowStreamInner::RawDocuments {
@@ -533,7 +508,7 @@ impl MongoArrowStream {
                 docs: raw_docs.into_iter().collect(),
                 batch_rows,
             },
-            cancelled,
+            cancel_signal,
             cancel: wrapped,
             exhausted: false,
         })
@@ -542,7 +517,7 @@ impl MongoArrowStream {
     /// Attach or replace the out-of-band [`CancelHandle`] paired with this stream.
     #[must_use]
     pub fn with_cancel(mut self, cancel: Arc<dyn CancelHandle>) -> Self {
-        self.cancel = wrap_cancel_handle(&self.cancelled, Some(cancel));
+        self.cancel = wrap_cancel_with_signal(&self.cancel_signal, Some(cancel));
         self
     }
 
@@ -587,25 +562,14 @@ impl ArrowStreamSource for MongoArrowStream {
         if this.exhausted {
             return Poll::Ready(None);
         }
-        if this.cancelled.load(Ordering::Acquire) {
+        if this.cancel_signal.is_cancelled() {
             this.exhausted = true;
             return Poll::Ready(Some(Err(TransportError::Cancelled)));
         }
 
         match &mut this.inner {
             MongoArrowStreamInner::Channel(channel) => {
-                match Pin::new(channel).poll_next_batch(cx) {
-                    Poll::Ready(Some(Ok(batch))) => Poll::Ready(Some(Ok(batch))),
-                    Poll::Ready(Some(Err(err))) => {
-                        this.exhausted = true;
-                        Poll::Ready(Some(Err(err)))
-                    }
-                    Poll::Ready(None) => {
-                        this.exhausted = true;
-                        Poll::Ready(None)
-                    }
-                    Poll::Pending => Poll::Pending,
-                }
+                poll_channel_with_cancel(channel, &this.cancel_signal, &mut this.exhausted, cx)
             }
             MongoArrowStreamInner::Documents {
                 specs,
@@ -683,6 +647,7 @@ impl ArrowStreamSource for MongoArrowStream {
 #[cfg(test)]
 mod tests {
     use std::io::Cursor;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     use arrow_array::{
         Array, BinaryArray, BooleanArray, Float64Array, Int32Array, Int64Array, StringArray,

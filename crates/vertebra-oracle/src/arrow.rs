@@ -560,27 +560,7 @@ pub fn oracledb_batch_to_arrow_delivery(
         });
     }
 
-    let mut fields = Vec::with_capacity(orig_schema.fields().len());
-    let mut columns = Vec::with_capacity(batch.num_columns());
-    for (idx, field_arc) in orig_schema.fields().iter().enumerate() {
-        let col = batch.column(idx);
-        if let Some((new_field, new_col)) = try_promote_column_to_int64(field_arc.as_ref(), col) {
-            fields.push(new_field);
-            columns.push(new_col);
-        } else {
-            fields.push(field_arc.as_ref().clone());
-            columns.push(Arc::clone(col));
-        }
-    }
-
-    let norm_schema = Arc::new(Schema::new_with_metadata(
-        fields,
-        orig_schema.metadata().clone(),
-    ));
-    let norm_batch = RecordBatch::try_new(Arc::clone(&norm_schema), columns).map_err(|e| {
-        OracleError::data_error(format!("Arrow 59 RecordBatch normalize error: {e}"))
-    })?;
-    let delivery_schema = normalize_arrow59_schema(&norm_schema, lowercase_column_names);
+    let (delivery_schema, norm_batch) = normalize_oracledb_batch(batch, lowercase_column_names)?;
 
     let chunk_len = batch_size.max(1);
     let total_rows = norm_batch.num_rows();
@@ -610,26 +590,7 @@ pub fn oracledb_batch_to_arrow_ipc_chunked(
         return batches_to_arrow_ipc(&[], lowercase_column_names);
     }
 
-    let mut fields = Vec::with_capacity(orig_schema.fields().len());
-    let mut columns = Vec::with_capacity(batch.num_columns());
-    for (idx, field_arc) in orig_schema.fields().iter().enumerate() {
-        let col = batch.column(idx);
-        if let Some((new_field, new_col)) = try_promote_column_to_int64(field_arc.as_ref(), col) {
-            fields.push(new_field);
-            columns.push(new_col);
-        } else {
-            fields.push(field_arc.as_ref().clone());
-            columns.push(Arc::clone(col));
-        }
-    }
-
-    let norm_schema = Arc::new(Schema::new_with_metadata(
-        fields,
-        orig_schema.metadata().clone(),
-    ));
-    let norm_batch = RecordBatch::try_new(norm_schema, columns).map_err(|e| {
-        OracleError::data_error(format!("Arrow 59 RecordBatch normalize error: {e}"))
-    })?;
+    let (_delivery_schema, norm_batch) = normalize_oracledb_batch(batch, lowercase_column_names)?;
 
     let chunk_len = batch_size.max(1);
     let total_rows = norm_batch.num_rows();
@@ -796,41 +757,6 @@ impl CancelHandle for OracleBreakHandle {
     }
 }
 
-/// [`CancelHandle`] adapter wrapping [`OracleBreakHandle`] for out-of-band Oracle statement break.
-#[derive(Clone)]
-pub struct OracleCancelHandle {
-    break_handle: Arc<OracleBreakHandle>,
-}
-
-impl std::fmt::Debug for OracleCancelHandle {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("OracleCancelHandle")
-            .field("is_cancelled", &self.break_handle.is_cancelled())
-            .finish()
-    }
-}
-
-impl OracleCancelHandle {
-    /// Wrap an [`OracleBreakHandle`] as an [`OracleCancelHandle`].
-    #[must_use]
-    pub fn new(break_handle: Arc<OracleBreakHandle>) -> Self {
-        Self { break_handle }
-    }
-
-    /// Borrow the underlying [`OracleBreakHandle`].
-    #[must_use]
-    pub fn break_handle(&self) -> &Arc<OracleBreakHandle> {
-        &self.break_handle
-    }
-}
-
-impl CancelHandle for OracleCancelHandle {
-    fn cancel(&self) -> BoxFuture<'_, Result<(), TransportError>> {
-        self.break_handle.break_execution();
-        Box::pin(async { Ok(()) })
-    }
-}
-
 enum OracleArrowStreamInner {
     Channel(ChannelArrowStreamSource),
     ChunkedRows {
@@ -912,7 +838,7 @@ impl OracleArrowStream {
             resolve_columns_schema_and_kinds(columns, &rows, lowercase_column_names);
         let cancel = break_handle
             .as_ref()
-            .map(|bh| Arc::new(OracleCancelHandle::new(Arc::clone(bh))) as Arc<dyn CancelHandle>);
+            .map(|bh| Arc::clone(bh) as Arc<dyn CancelHandle>);
         Self {
             schema,
             cancel,

@@ -5,7 +5,6 @@ use std::collections::VecDeque;
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -31,7 +30,8 @@ use vertebra_db::arrow_ffi::ArrowFfiInput;
 use vertebra_db::civil::{civil_from_days, days_from_civil, format_iso_date};
 use vertebra_db::gcp::gax_error_info;
 use vertebra_db::{
-    ArrowStreamSource, BoxFuture, CancelHandle, ChannelArrowStreamSource, TransportError,
+    ArrowStreamSource, CancelHandle, CancelSignal, ChannelArrowStreamSource, TransportError,
+    poll_channel_with_cancel, wrap_cancel_with_signal,
 };
 
 use crate::client::SpannerError;
@@ -934,31 +934,6 @@ pub fn spanner_rows_to_record_batch(
     })
 }
 
-struct SpannerCancelWrapper {
-    cancelled: Arc<AtomicBool>,
-    inner: Arc<dyn CancelHandle>,
-}
-
-impl CancelHandle for SpannerCancelWrapper {
-    fn cancel(&self) -> BoxFuture<'_, Result<(), TransportError>> {
-        self.cancelled.store(true, Ordering::Release);
-        Box::pin(async move { self.inner.cancel().await })
-    }
-}
-
-fn wrap_cancel_handle(
-    cancelled: &Arc<AtomicBool>,
-    cancel: Option<Arc<dyn CancelHandle>>,
-) -> Option<Arc<dyn CancelHandle>> {
-    cancel.map(|inner| {
-        let wrapped: Arc<dyn CancelHandle> = Arc::new(SpannerCancelWrapper {
-            cancelled: Arc::clone(cancelled),
-            inner,
-        });
-        wrapped
-    })
-}
-
 enum SpannerArrowStreamInner {
     Channel(ChannelArrowStreamSource),
     Rows {
@@ -972,7 +947,7 @@ enum SpannerArrowStreamInner {
 pub struct SpannerArrowStream {
     schema: SchemaRef,
     inner: SpannerArrowStreamInner,
-    cancelled: Arc<AtomicBool>,
+    cancel_signal: Arc<CancelSignal>,
     cancel: Option<Arc<dyn CancelHandle>>,
     exhausted: bool,
 }
@@ -990,14 +965,14 @@ impl SpannerArrowStream {
         rx: mpsc::Receiver<Result<RecordBatch, TransportError>>,
         cancel: Option<Arc<dyn CancelHandle>>,
     ) -> Self {
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let wrapped = wrap_cancel_handle(&cancelled, cancel);
+        let cancel_signal = Arc::new(CancelSignal::new());
+        let wrapped = wrap_cancel_with_signal(&cancel_signal, cancel);
         Self {
             schema: Arc::clone(&schema),
             inner: SpannerArrowStreamInner::Channel(ChannelArrowStreamSource::new(
                 schema, rx, None,
             )),
-            cancelled,
+            cancel_signal,
             cancel: wrapped,
             exhausted: false,
         }
@@ -1013,15 +988,15 @@ impl SpannerArrowStream {
         cancel: Option<Arc<dyn CancelHandle>>,
     ) -> Self {
         let schema = spanner_schema_to_arrow(fields);
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let wrapped = wrap_cancel_handle(&cancelled, cancel);
+        let cancel_signal = Arc::new(CancelSignal::new());
+        let wrapped = wrap_cancel_with_signal(&cancel_signal, cancel);
         Self {
             schema,
             inner: SpannerArrowStreamInner::Rows {
                 rows: VecDeque::from(rows),
                 batch_rows: batch_rows.max(1),
             },
-            cancelled,
+            cancel_signal,
             cancel: wrapped,
             exhausted: false,
         }
@@ -1052,7 +1027,7 @@ impl SpannerArrowStream {
     /// Attach or replace the out-of-band [`CancelHandle`] paired with this stream.
     #[must_use]
     pub fn with_cancel(mut self, cancel: Arc<dyn CancelHandle>) -> Self {
-        self.cancel = wrap_cancel_handle(&self.cancelled, Some(cancel));
+        self.cancel = wrap_cancel_with_signal(&self.cancel_signal, Some(cancel));
         self
     }
 }
@@ -1070,25 +1045,14 @@ impl ArrowStreamSource for SpannerArrowStream {
         if this.exhausted {
             return Poll::Ready(None);
         }
-        if this.cancelled.load(Ordering::Acquire) {
+        if this.cancel_signal.is_cancelled() {
             this.exhausted = true;
             return Poll::Ready(Some(Err(TransportError::Cancelled)));
         }
 
         match &mut this.inner {
             SpannerArrowStreamInner::Channel(channel) => {
-                match Pin::new(channel).poll_next_batch(cx) {
-                    Poll::Ready(Some(Ok(batch))) => Poll::Ready(Some(Ok(batch))),
-                    Poll::Ready(Some(Err(err))) => {
-                        this.exhausted = true;
-                        Poll::Ready(Some(Err(err)))
-                    }
-                    Poll::Ready(None) => {
-                        this.exhausted = true;
-                        Poll::Ready(None)
-                    }
-                    Poll::Pending => Poll::Pending,
-                }
+                poll_channel_with_cancel(channel, &this.cancel_signal, &mut this.exhausted, cx)
             }
             SpannerArrowStreamInner::Rows { rows, batch_rows } => {
                 if rows.is_empty() {
@@ -1116,12 +1080,14 @@ impl ArrowStreamSource for SpannerArrowStream {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     use arrow_array::{
         BinaryArray, BooleanArray, Date32Array, Decimal128Array, Float64Array, Int64Array,
         StringViewArray, TimestampMicrosecondArray,
     };
     use arrow_schema::{Field, Schema};
+    use vertebra_db::BoxFuture;
 
     use super::*;
 

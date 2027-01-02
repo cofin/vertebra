@@ -5,7 +5,6 @@ use std::collections::VecDeque;
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
 
 use arrow_array::RecordBatch;
@@ -26,7 +25,8 @@ use vertebra_db::arrow_shm::{
 };
 use vertebra_db::gcp::gax_error_info;
 use vertebra_db::{
-    ArrowStreamSource, BoxFuture, CancelHandle, ChannelArrowStreamSource, TransportError,
+    ArrowStreamSource, CancelHandle, CancelSignal, ChannelArrowStreamSource, TransportError,
+    poll_channel_with_cancel, wrap_cancel_with_signal,
 };
 
 use crate::client::BigQueryError;
@@ -418,31 +418,6 @@ pub fn bigquery_error_to_transport(err: BigQueryError) -> TransportError {
     }
 }
 
-struct BigQueryCancelWrapper {
-    cancelled: Arc<AtomicBool>,
-    inner: Arc<dyn CancelHandle>,
-}
-
-impl CancelHandle for BigQueryCancelWrapper {
-    fn cancel(&self) -> BoxFuture<'_, Result<(), TransportError>> {
-        self.cancelled.store(true, Ordering::Release);
-        Box::pin(async move { self.inner.cancel().await })
-    }
-}
-
-fn wrap_cancel_handle(
-    cancelled: &Arc<AtomicBool>,
-    cancel: Option<Arc<dyn CancelHandle>>,
-) -> Option<Arc<dyn CancelHandle>> {
-    cancel.map(|inner| {
-        let wrapped: Arc<dyn CancelHandle> = Arc::new(BigQueryCancelWrapper {
-            cancelled: Arc::clone(cancelled),
-            inner,
-        });
-        wrapped
-    })
-}
-
 fn strip_trailing_eos(bytes: &[u8]) -> &[u8] {
     if bytes.len() >= ARROW_IPC_EOS_MARKER.len()
         && bytes[bytes.len() - ARROW_IPC_EOS_MARKER.len()..] == ARROW_IPC_EOS_MARKER
@@ -526,7 +501,7 @@ enum BigQueryArrowStreamInner {
 pub struct BigQueryArrowStream {
     schema: SchemaRef,
     inner: BigQueryArrowStreamInner,
-    cancelled: Arc<AtomicBool>,
+    cancel_signal: Arc<CancelSignal>,
     cancel: Option<Arc<dyn CancelHandle>>,
     exhausted: bool,
 }
@@ -545,14 +520,14 @@ impl BigQueryArrowStream {
         rx: mpsc::Receiver<Result<RecordBatch, TransportError>>,
         cancel: Option<Arc<dyn CancelHandle>>,
     ) -> Self {
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let wrapped = wrap_cancel_handle(&cancelled, cancel);
+        let cancel_signal = Arc::new(CancelSignal::new());
+        let wrapped = wrap_cancel_with_signal(&cancel_signal, cancel);
         Self {
             schema: Arc::clone(&schema),
             inner: BigQueryArrowStreamInner::Channel(ChannelArrowStreamSource::new(
                 schema, rx, None,
             )),
-            cancelled,
+            cancel_signal,
             cancel: wrapped,
             exhausted: false,
         }
@@ -566,8 +541,8 @@ impl BigQueryArrowStream {
         cancel: Option<Arc<dyn CancelHandle>>,
     ) -> Result<Self, TransportError> {
         let (schema, schema_frame) = decode_bigquery_schema_frame(schema_bytes)?;
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let wrapped = wrap_cancel_handle(&cancelled, cancel);
+        let cancel_signal = Arc::new(CancelSignal::new());
+        let wrapped = wrap_cancel_with_signal(&cancel_signal, cancel);
         Ok(Self {
             schema,
             inner: BigQueryArrowStreamInner::RawIpc {
@@ -575,7 +550,7 @@ impl BigQueryArrowStream {
                 chunks: chunks.into_iter().collect(),
                 pending: VecDeque::new(),
             },
-            cancelled,
+            cancel_signal,
             cancel: wrapped,
             exhausted: false,
         })
@@ -608,8 +583,8 @@ impl BigQueryArrowStream {
                 parse_ipc_stream_frames(&stripped).map_err(TransportError::InvalidConfig)?;
             decode_bigquery_schema_frame(stripped.slice(parsed.schema_range))?
         };
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let wrapped = wrap_cancel_handle(&cancelled, cancel);
+        let cancel_signal = Arc::new(CancelSignal::new());
+        let wrapped = wrap_cancel_with_signal(&cancel_signal, cancel);
         Ok(Self {
             schema,
             inner: BigQueryArrowStreamInner::RawIpc {
@@ -617,7 +592,7 @@ impl BigQueryArrowStream {
                 chunks: queue,
                 pending: VecDeque::new(),
             },
-            cancelled,
+            cancel_signal,
             cancel: wrapped,
             exhausted: false,
         })
@@ -626,7 +601,7 @@ impl BigQueryArrowStream {
     /// Attach or replace the out-of-band [`CancelHandle`] paired with this stream.
     #[must_use]
     pub fn with_cancel(mut self, cancel: Arc<dyn CancelHandle>) -> Self {
-        self.cancel = wrap_cancel_handle(&self.cancelled, Some(cancel));
+        self.cancel = wrap_cancel_with_signal(&self.cancel_signal, Some(cancel));
         self
     }
 
@@ -682,25 +657,14 @@ impl ArrowStreamSource for BigQueryArrowStream {
         if this.exhausted {
             return Poll::Ready(None);
         }
-        if this.cancelled.load(Ordering::Acquire) {
+        if this.cancel_signal.is_cancelled() {
             this.exhausted = true;
             return Poll::Ready(Some(Err(TransportError::Cancelled)));
         }
 
         match &mut this.inner {
             BigQueryArrowStreamInner::Channel(channel) => {
-                match Pin::new(channel).poll_next_batch(cx) {
-                    Poll::Ready(Some(Ok(batch))) => Poll::Ready(Some(Ok(batch))),
-                    Poll::Ready(Some(Err(err))) => {
-                        this.exhausted = true;
-                        Poll::Ready(Some(Err(err)))
-                    }
-                    Poll::Ready(None) => {
-                        this.exhausted = true;
-                        Poll::Ready(None)
-                    }
-                    Poll::Pending => Poll::Pending,
-                }
+                poll_channel_with_cancel(channel, &this.cancel_signal, &mut this.exhausted, cx)
             }
             BigQueryArrowStreamInner::RawIpc {
                 schema_frame,
@@ -733,10 +697,12 @@ impl ArrowStreamSource for BigQueryArrowStream {
 #[cfg(test)]
 mod tests {
     use std::io::Cursor;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     use arrow_array::{Array, DictionaryArray, Int32Array, Int64Array, RecordBatch, StringArray};
     use arrow_ipc::reader::StreamReader;
     use arrow_schema::{DataType, Field, Schema};
+    use vertebra_db::BoxFuture;
     use vertebra_db::arrow_shm::ARROW_IPC_EOS_MARKER;
 
     use super::*;
@@ -1146,5 +1112,26 @@ mod tests {
             Err(TransportError::Cancelled)
         ));
         assert!(chan_stream.next_batch().await.is_none());
+
+        // Cancelling while a consumer is parked on an idle open channel must wake promptly.
+        let fired_parked = Arc::new(AtomicBool::new(false));
+        let cancel_parked: Arc<dyn CancelHandle> = Arc::new(FlagCancel {
+            fired: Arc::clone(&fired_parked),
+        });
+        let (_idle_tx, idle_rx) = mpsc::channel::<Result<RecordBatch, TransportError>>(1);
+        let mut parked_stream =
+            BigQueryArrowStream::from_channel(Arc::clone(&schema), idle_rx, Some(cancel_parked));
+        let parked_handle = parked_stream.cancel_handle().expect("handle");
+        let consumer = tokio::spawn(async move { parked_stream.next_batch().await });
+        tokio::task::yield_now().await;
+        parked_handle.cancel().await.expect("cancel");
+        assert!(fired_parked.load(Ordering::SeqCst));
+        let parked_err = tokio::time::timeout(std::time::Duration::from_secs(2), consumer)
+            .await
+            .expect("parked stream must wake on cancel")
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert!(matches!(parked_err, TransportError::Cancelled));
     }
 }

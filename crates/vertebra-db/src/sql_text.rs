@@ -24,6 +24,28 @@ pub fn strip_leading_sql_comments(mut sql: &str) -> &str {
     }
 }
 
+/// Return `true` when `sql` begins (after leading comments/parentheses) with a row-producing
+/// keyword (`SELECT`, `WITH`, `TABLE`, `VALUES`, `SHOW`, `DESCRIBE`, `DESC`, `EXPLAIN`, `FROM`).
+#[must_use]
+pub fn sql_returns_rows(sql: &str) -> bool {
+    let trimmed = strip_leading_sql_comments(sql).trim_start();
+    let unparen = trimmed.trim_start_matches('(').trim_start();
+    let keyword_len = unparen
+        .bytes()
+        .take_while(|b| b.is_ascii_alphabetic() || *b == b'_')
+        .count();
+    let keyword = &unparen[..keyword_len];
+    keyword.eq_ignore_ascii_case("SELECT")
+        || keyword.eq_ignore_ascii_case("WITH")
+        || keyword.eq_ignore_ascii_case("TABLE")
+        || keyword.eq_ignore_ascii_case("VALUES")
+        || keyword.eq_ignore_ascii_case("SHOW")
+        || keyword.eq_ignore_ascii_case("DESCRIBE")
+        || keyword.eq_ignore_ascii_case("DESC")
+        || keyword.eq_ignore_ascii_case("EXPLAIN")
+        || keyword.eq_ignore_ascii_case("FROM")
+}
+
 /// Format a signed 128-bit decimal with `scale` fractional digits into `buf`, clearing `buf` first.
 ///
 /// When `trim_trailing_zeros` is `true`, trailing fractional zeros (and the decimal point when all
