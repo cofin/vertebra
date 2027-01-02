@@ -220,9 +220,9 @@ sources:
 
 ## TypeScript Package Configuration (`js/vertebra-client/`)
 
-Subpath exports declared in `package.json` and [`tsup.config.ts`](../../../js/vertebra-client/tsup.config.ts)[^src-tsup-config-ts]: `@vertebra/client` (`src/index.ts`), `/vite`, `/react`, `/vue`, `/svelte`, `/angular`, `/htmx`, `/store`, `/hmr`, `/sse`, `/websocket`, `/live`, `/apex`, `/telemetry`, `/wasm`, `/arrow`, `/csrf`, `/router`, `/webmcp`, `/agent`, `/agent/mcp`, `/agent/a2a`, `/agent/a2ui`, `/agent/stream`, `/agent/workflow`, and `/agent/acp`.
+Subpath exports declared in `package.json` and [`tsup.config.ts`](../../../js/vertebra-client/tsup.config.ts)[^src-tsup-config-ts]: `@vertebra/client` (`src/index.ts`), `/vite`, `/react`, `/vue`, `/svelte`, `/angular`, `/htmx`, `/store`, `/hmr`, `/sse`, `/websocket`, `/live`, `/ords`, `/ords/apex`, `/telemetry`, `/wasm`, `/arrow`, `/csrf`, `/router`, `/webmcp`, `/agent`, `/agent/mcp`, `/agent/a2a`, `/agent/a2ui`, `/agent/stream`, `/agent/workflow`, and `/agent/acp`.
 
-`bun run build` emits minified ESM and declarations. `scripts/sync-bundle.mjs` stages the browser assets in `python/vertebra/server/_js/bundle/`. Wheels omit source maps. The package declares 26 exports in total (the `.` root barrel plus 25 subpaths) [^bundle-build][^bundle-entry].
+`bun run build` emits minified ESM and declarations. `scripts/sync-bundle.mjs` stages the browser assets in `python/vertebra/server/_js/bundle/`. Wheels omit source maps. The package declares 27 exports in total (the `.` root barrel plus 26 subpaths) [^bundle-build][^bundle-entry].
 
 ## Related Context
 
