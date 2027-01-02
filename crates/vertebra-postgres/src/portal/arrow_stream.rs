@@ -933,6 +933,7 @@ pub fn postgres_error_to_transport(err: PostgresError) -> TransportError {
 /// unrelated query on the reused session.
 struct PostgresPortalCancelHandle {
     cancelled: Arc<AtomicBool>,
+    stream_closed: Arc<AtomicBool>,
     portal_closed: Arc<AtomicBool>,
     inner: Arc<dyn CancelHandle>,
 }
@@ -940,7 +941,8 @@ struct PostgresPortalCancelHandle {
 impl CancelHandle for PostgresPortalCancelHandle {
     fn cancel(&self) -> BoxFuture<'_, Result<(), TransportError>> {
         self.cancelled.store(true, Ordering::SeqCst);
-        if self.portal_closed.load(Ordering::Acquire) {
+        if self.stream_closed.load(Ordering::Acquire) || self.portal_closed.load(Ordering::Acquire)
+        {
             return Box::pin(async { Ok(()) });
         }
         Box::pin(async move { self.inner.cancel().await })
@@ -960,7 +962,7 @@ enum PostgresArrowStreamInner {
     Portal {
         state: PortalFetchState,
         cancelled: Arc<AtomicBool>,
-        portal_closed: Arc<AtomicBool>,
+        stream_closed: Arc<AtomicBool>,
     },
     Channel(ChannelArrowStreamSource),
     Batches(VecArrowStreamSource),
@@ -976,8 +978,8 @@ pub struct PostgresArrowStream {
 
 impl Drop for PostgresArrowStream {
     fn drop(&mut self) {
-        if let PostgresArrowStreamInner::Portal { portal_closed, .. } = &self.inner {
-            portal_closed.store(true, Ordering::Release);
+        if let PostgresArrowStreamInner::Portal { stream_closed, .. } = &self.inner {
+            stream_closed.store(true, Ordering::Release);
         }
     }
 }
@@ -1005,15 +1007,17 @@ impl PostgresArrowStream {
         let schema = Arc::clone(portal.schema());
         let (_exhausted, portal_closed) = portal.status_flags();
         let cancelled = Arc::new(AtomicBool::new(false));
+        let already_done = portal.is_exhausted() || portal.is_closed();
+        let stream_closed = Arc::new(AtomicBool::new(already_done));
         let cancel = portal.cancel_handle().map(|inner| {
             Arc::new(PostgresPortalCancelHandle {
                 cancelled: Arc::clone(&cancelled),
-                portal_closed: Arc::clone(&portal_closed),
+                stream_closed: Arc::clone(&stream_closed),
+                portal_closed,
                 inner,
             }) as Arc<dyn CancelHandle>
         });
-        let state = if portal.is_exhausted() {
-            portal_closed.store(true, Ordering::Release);
+        let state = if already_done {
             PortalFetchState::Exhausted
         } else {
             PortalFetchState::Idle(Box::new(portal))
@@ -1024,7 +1028,7 @@ impl PostgresArrowStream {
             inner: PostgresArrowStreamInner::Portal {
                 state,
                 cancelled,
-                portal_closed,
+                stream_closed,
             },
         }
     }
@@ -1117,13 +1121,13 @@ impl ArrowStreamSource for PostgresArrowStream {
             PostgresArrowStreamInner::Portal {
                 state,
                 cancelled,
-                portal_closed,
+                stream_closed,
             } => loop {
                 match state {
                     PortalFetchState::Exhausted => return Poll::Ready(None),
                     PortalFetchState::Idle(_) => {
                         if cancelled.load(Ordering::Acquire) {
-                            portal_closed.store(true, Ordering::Release);
+                            stream_closed.store(true, Ordering::Release);
                             *state = PortalFetchState::Exhausted;
                             return Poll::Ready(Some(Err(TransportError::Cancelled)));
                         }
@@ -1142,7 +1146,7 @@ impl ArrowStreamSource for PostgresArrowStream {
                         Poll::Pending => return Poll::Pending,
                         Poll::Ready((portal, Ok(Some(batch)))) => {
                             if portal.is_exhausted() || portal.is_closed() {
-                                portal_closed.store(true, Ordering::Release);
+                                stream_closed.store(true, Ordering::Release);
                                 *state = PortalFetchState::Exhausted;
                             } else {
                                 *state = PortalFetchState::Idle(portal);
@@ -1150,12 +1154,12 @@ impl ArrowStreamSource for PostgresArrowStream {
                             return Poll::Ready(Some(Ok(batch)));
                         }
                         Poll::Ready((_portal, Ok(None))) => {
-                            portal_closed.store(true, Ordering::Release);
+                            stream_closed.store(true, Ordering::Release);
                             *state = PortalFetchState::Exhausted;
                             return Poll::Ready(None);
                         }
                         Poll::Ready((_portal, Err(err))) => {
-                            portal_closed.store(true, Ordering::Release);
+                            stream_closed.store(true, Ordering::Release);
                             *state = PortalFetchState::Exhausted;
                             return Poll::Ready(Some(Err(postgres_error_to_transport(err))));
                         }
@@ -1363,7 +1367,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn portal_cancel_handle_records_cancel_and_fences_after_portal_close() {
+    async fn portal_cancel_handle_records_cancel_and_fences_after_stream_or_portal_close() {
         let inner_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         struct CountingCancel {
             calls: Arc<std::sync::atomic::AtomicUsize>,
@@ -1376,9 +1380,11 @@ mod tests {
         }
 
         let cancelled = Arc::new(AtomicBool::new(false));
+        let stream_closed = Arc::new(AtomicBool::new(false));
         let portal_closed = Arc::new(AtomicBool::new(false));
         let handle = PostgresPortalCancelHandle {
             cancelled: Arc::clone(&cancelled),
+            stream_closed: Arc::clone(&stream_closed),
             portal_closed: Arc::clone(&portal_closed),
             inner: Arc::new(CountingCancel {
                 calls: Arc::clone(&inner_calls),
@@ -1389,9 +1395,135 @@ mod tests {
         assert!(cancelled.load(Ordering::Acquire));
         assert_eq!(inner_calls.load(Ordering::SeqCst), 1);
 
-        // Once the portal closes/drops, a retained cancel handle must NOT touch the reused session.
+        // Once the wrapper stream closes/drops, a retained cancel handle must NOT touch the reused session
+        // even before the underlying portal finishes closing.
+        stream_closed.store(true, Ordering::Release);
+        handle.cancel().await.expect("closed stream cancel");
+        assert_eq!(inner_calls.load(Ordering::SeqCst), 1);
+
+        // Likewise, if the underlying portal closes itself while stream_closed is false, cancel is fenced.
+        stream_closed.store(false, Ordering::Release);
         portal_closed.store(true, Ordering::Release);
         handle.cancel().await.expect("closed portal cancel");
         assert_eq!(inner_calls.load(Ordering::SeqCst), 1);
+    }
+
+    fn make_pinned_arrow_portal(
+        portal_name: &str,
+        in_flight_execute: bool,
+    ) -> (Arc<SessionHandle>, ArrowPortalStream, Arc<AtomicBool>) {
+        let cfg =
+            PostgresConfig::validate(RawPostgresOptions::new("127.0.0.1", "postgres", "postgres"))
+                .expect("config");
+        let session = Arc::new(SessionHandle::from_config(cfg));
+        let owner = TransactionOwner::new(1, 0);
+        session.pin_portal_for_test(owner, portal_name);
+
+        let columns = sample_columns();
+        let catalog = TypeCatalog::default();
+        let builder =
+            PostgresArrowBatchBuilder::try_new(&columns, &catalog, 8, DEFAULT_ARROW_BATCH_BYTES)
+                .expect("builder");
+        let schema = Arc::clone(builder.schema());
+        let column_names = columns.iter().map(|c| c.name.clone()).collect();
+        let mut portal = Portal::new(
+            Arc::clone(&session),
+            portal_name.to_string(),
+            0,
+            TransactionScope::new(owner, TransactionScopeKind::ExplicitTransaction),
+            columns,
+            Arc::new(CodecContext::default()),
+            catalog,
+            DEFAULT_ARROW_BATCH_BYTES,
+        );
+        portal.in_flight_execute = in_flight_execute;
+        let (exhausted, closed) = portal.status_flags();
+        let arrow_portal = ArrowPortalStream {
+            portal: Some(portal),
+            builder: Some(builder),
+            schema,
+            column_names,
+            batch_size: 8,
+            exhausted,
+            closed: Arc::clone(&closed),
+        };
+        (session, arrow_portal, closed)
+    }
+
+    #[tokio::test]
+    async fn from_portal_early_drop_runs_portal_cleanup_and_unpins_session() {
+        for (portal_name, in_flight) in [
+            ("vtb_p_early_drop_idle", false),
+            ("vtb_p_early_drop_inflight", true),
+        ] {
+            let (session, arrow_portal, portal_closed) =
+                make_pinned_arrow_portal(portal_name, in_flight);
+            let stream = PostgresArrowStream::from_portal(arrow_portal);
+            let cancel = stream.cancel_handle().expect("portal cancel handle");
+
+            assert!(!portal_closed.load(Ordering::Acquire));
+            assert_eq!(session.portal_pin_state_for_test(), (true, false));
+            assert!(
+                session.ensure_ordinary_reservable().is_err(),
+                "active portal must pin session before drop"
+            );
+
+            drop(stream);
+
+            // Both ArrowPortalStream::drop and Portal::drop mark portal_closed and call
+            // begin_portal_drop_cleanup synchronously; pre-setting portal_closed in
+            // PostgresArrowStream::drop would skip Portal::drop and leave active_portal wedged.
+            assert!(portal_closed.load(Ordering::Acquire));
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                session.wait_portal_cleanup_for_test(),
+            )
+            .await
+            .expect("portal drop cleanup must unpin session without hanging");
+
+            assert_eq!(session.portal_pin_state_for_test(), (false, false));
+            assert!(
+                session.ensure_ordinary_reservable().is_ok(),
+                "session must be unpinned and reusable after early drop"
+            );
+            cancel
+                .cancel()
+                .await
+                .expect("fenced cancel after drop must succeed as no-op");
+        }
+    }
+
+    #[tokio::test]
+    async fn from_portal_between_batch_cancel_runs_portal_cleanup_and_unpins_session() {
+        let (session, arrow_portal, portal_closed) =
+            make_pinned_arrow_portal("vtb_p_cancel_between_batches", false);
+        let mut stream = PostgresArrowStream::from_portal(arrow_portal);
+        let cancel = stream.cancel_handle().expect("portal cancel handle");
+
+        assert!(!portal_closed.load(Ordering::Acquire));
+        assert_eq!(session.portal_pin_state_for_test(), (true, false));
+        assert!(session.ensure_ordinary_reservable().is_err());
+
+        cancel.cancel().await.expect("between-batch cancel");
+        let err = stream
+            .next_batch()
+            .await
+            .expect("cancelled batch item")
+            .unwrap_err();
+        assert!(matches!(err, TransportError::Cancelled));
+
+        // Dropping the idle Box<ArrowPortalStream> during cancel transition must trigger
+        // Portal::drop cleanup and unpin the session.
+        assert!(portal_closed.load(Ordering::Acquire));
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            session.wait_portal_cleanup_for_test(),
+        )
+        .await
+        .expect("portal cleanup after between-batch cancel must unpin session");
+
+        assert_eq!(session.portal_pin_state_for_test(), (false, false));
+        assert!(session.ensure_ordinary_reservable().is_ok());
+        assert!(stream.next_batch().await.is_none());
     }
 }
