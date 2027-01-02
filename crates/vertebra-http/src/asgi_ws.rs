@@ -12,11 +12,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
+use crate::body::ResponseBody;
 use bytes::Bytes;
 use http::header::{self, HeaderMap, HeaderValue};
 use http::uri::PathAndQuery;
 use http::{Response, StatusCode};
-use http_body_util::Either;
 use hyper::upgrade::OnUpgrade;
 use hyper_util::rt::TokioIo;
 use tokio::sync::{mpsc, oneshot};
@@ -523,7 +523,7 @@ pub async fn handle_asgi_websocket_upgrade(
                 body: response.body,
             },
         )
-        .map(Either::Left);
+        .map(ResponseBody::Full);
     };
 
     if response.status != StatusCode::SWITCHING_PROTOCOLS.as_u16() {
@@ -545,7 +545,7 @@ pub async fn handle_asgi_websocket_upgrade(
                 body: response.body,
             },
         )
-        .map(Either::Left);
+        .map(ResponseBody::Full);
     }
 
     if let Some(permit) = handshake_permit {
@@ -562,7 +562,7 @@ pub async fn handle_asgi_websocket_upgrade(
     } else {
         build_handshake_response(sec_key, false, decision)
     }
-    .map(Either::Left);
+    .map(ResponseBody::Full);
 
     let ws_state = Arc::clone(state);
     let ws_path = raw_path.to_owned();

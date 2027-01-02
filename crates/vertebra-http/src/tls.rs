@@ -1033,11 +1033,25 @@ mod rustls_acceptor {
     impl TlsAcceptor {
         /// Build a `TlsAcceptor` from `TlsConfig`, configuring `WebPkiClientVerifier` when mTLS is enabled.
         ///
+        /// Uses `cfg.alpn_protocols` when set, defaulting to `["h2", "http/1.1"]`.
         /// `TlsProfile::Compatible` uses the process-default `CryptoProvider` with the `rustls`
         /// default protocol versions. `TlsProfile::Strict` uses the provider and protocol
         /// versions returned by `TlsProfile`, for every mTLS mode.
         pub fn from_config(
             cfg: &TlsConfig,
+        ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+            let alpn = cfg
+                .alpn_protocols
+                .clone()
+                .unwrap_or_else(|| vec![b"h2".to_vec(), b"http/1.1".to_vec()]);
+            Self::from_config_with_alpn(cfg, alpn)
+        }
+
+        /// Build a `TlsAcceptor` from `TlsConfig` with an explicit ALPN protocol list
+        /// (for example empty `vec![]`, `vec![b"h2".to_vec()]`, or `vec![b"postgresql".to_vec()]`).
+        pub fn from_config_with_alpn(
+            cfg: &TlsConfig,
+            alpn_protocols: Vec<Vec<u8>>,
         ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
             let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
             let cert_pem = std::fs::read(&cfg.cert_path)?;
@@ -1088,7 +1102,7 @@ mod rustls_acceptor {
                 }
             };
 
-            tls_config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+            tls_config.alpn_protocols = alpn_protocols;
             let arc_cfg = Arc::new(tls_config);
             let acceptor = tokio_rustls::TlsAcceptor::from(Arc::clone(&arc_cfg));
             Ok(Self {

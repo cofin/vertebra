@@ -295,6 +295,7 @@ async fn handshake_with_profile(
                 .then(|| cert_file.path().to_path_buf()),
         },
         profile: server_profile,
+        alpn_protocols: None,
     })
     .expect("acceptor must build for every profile and client auth mode");
 
@@ -876,4 +877,136 @@ async fn live_mtls_loopback_delivers_verified_der_identity_and_overrides_forged_
     let _ = shutdown_tx.send(());
     server_handle.await.unwrap();
     collector_handle.abort();
+}
+
+#[tokio::test]
+async fn test_alpn_protocols_default_empty_h2_only_and_postgresql() {
+    use vertebra_http::{
+        config::ServerConfig,
+        dispatcher::Dispatcher,
+        routing::{RouteTable, Router},
+        server,
+    };
+
+    async fn negotiate_alpn(
+        acceptor: TlsAcceptor,
+        cert_der: rustls::pki_types::CertificateDer<'static>,
+        client_alpn: Vec<Vec<u8>>,
+    ) -> Option<Vec<u8>> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let tls = acceptor.accept(stream).await.unwrap();
+            tls.get_ref().1.alpn_protocol().map(|p| p.to_vec())
+        });
+
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert_der).unwrap();
+        let mut client_cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+        client_cfg.alpn_protocols = client_alpn;
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(client_cfg));
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let server_name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+        let tls = connector.connect(server_name, tcp).await.unwrap();
+        let client_proto = tls.get_ref().1.alpn_protocol().map(|p| p.to_vec());
+        let server_proto = server.await.unwrap();
+        assert_eq!(client_proto, server_proto);
+        client_proto
+    }
+
+    let (cert_file, key_file, certified_key) = generate_self_signed();
+    let cert_der = certified_key.cert.der().clone();
+    let base_cfg = TlsConfig {
+        cert_path: cert_file.path().to_path_buf(),
+        key_path: key_file.path().to_path_buf(),
+        ..TlsConfig::default()
+    };
+
+    // 1. Default ALPN (None) negotiates HTTP/2 when offered alongside HTTP/1.1.
+    let default_acceptor = TlsAcceptor::from_config(&base_cfg).unwrap();
+    assert_eq!(
+        negotiate_alpn(
+            default_acceptor,
+            cert_der.clone(),
+            vec![b"h2".to_vec(), b"http/1.1".to_vec()],
+        )
+        .await
+        .as_deref(),
+        Some(b"h2".as_slice())
+    );
+
+    // 2. Empty ALPN (vec![]) advertises no ALPN even when client offers h2/http1.1.
+    let empty_cfg = base_cfg.clone().with_alpn_protocols(vec![]);
+    let empty_acceptor = TlsAcceptor::from_config(&empty_cfg).unwrap();
+    assert_eq!(
+        negotiate_alpn(
+            empty_acceptor,
+            cert_der.clone(),
+            vec![b"h2".to_vec(), b"http/1.1".to_vec()],
+        )
+        .await,
+        None
+    );
+
+    // 3. Explicit postgresql ALPN via from_config_with_alpn.
+    let pg_acceptor =
+        TlsAcceptor::from_config_with_alpn(&base_cfg, vec![b"postgresql".to_vec()]).unwrap();
+    assert_eq!(
+        negotiate_alpn(pg_acceptor, cert_der.clone(), vec![b"postgresql".to_vec()])
+            .await
+            .as_deref(),
+        Some(b"postgresql".as_slice())
+    );
+
+    // 4. Pre-built h2-only TlsAcceptor injected through ServerState::with_tls_acceptor.
+    let h2_only = TlsAcceptor::from_config_with_alpn(&base_cfg, vec![b"h2".to_vec()]).unwrap();
+    let listener = server::bind_listener("127.0.0.1:0".parse().unwrap(), false).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let config = Arc::new(ServerConfig {
+        bind: addr,
+        ..ServerConfig::default()
+    });
+    let router = Arc::new(Router::from_table(RouteTable::new()).unwrap());
+    let (dispatcher, _direct_rx) = Dispatcher::new_direct(8);
+    let (collector_tx, _collector_rx) = tokio::sync::mpsc::channel(8);
+    let state = server::ServerState::new(router, Arc::new(dispatcher), config, vec![collector_tx])
+        .with_tls_acceptor(h2_only);
+    let server_handle = tokio::spawn(async move {
+        server::run_with_listener_state(listener, state, async move {
+            let _ = shutdown_rx.await;
+        })
+        .await
+        .unwrap();
+    });
+
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(cert_der).unwrap();
+    let mut client_cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    client_cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(client_cfg));
+    let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let server_name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+    let tls_stream = connector.connect(server_name, tcp).await.unwrap();
+    assert_eq!(
+        tls_stream.get_ref().1.alpn_protocol(),
+        Some(b"h2".as_slice())
+    );
+
+    drop(tls_stream);
+    let _ = shutdown_tx.send(());
+    server_handle.await.unwrap();
 }

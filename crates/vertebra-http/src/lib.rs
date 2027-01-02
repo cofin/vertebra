@@ -25,6 +25,8 @@ pub mod hmr;
 pub mod http3;
 pub mod jwks;
 pub use vertebra_core::multipart;
+#[cfg(feature = "otel-otlp")]
+pub mod otlp;
 pub mod payload;
 pub mod profile;
 pub mod pubsub;
@@ -43,9 +45,15 @@ pub(crate) mod wt_shm;
 pub mod zpages;
 
 pub use access_log::RequestLoggingOffloadConfig;
+pub use backpressure::OwnedAdmissionPermit;
 pub use batcher::{Batch, BatchLimit, PendingRequest, RequestBatcher};
+pub use body::{
+    BoxBody, BoxError, PermitGuardBody, ResponseBody, StreamingBody, boxed_body, full_body,
+    stream_body,
+};
 pub use config::AllowedHostsOffloadConfig;
 pub use dispatcher::correlation::{CorrelationId, InFlightRequests};
 pub use jwks::{JwksConfig, JwksError, JwksVerifier, VerifiedJwtIngress};
 pub use routing::{HandlerId, RouteTable, Router, RouterError};
+pub use server::{StreamingRequestContext, StreamingService, StreamingServiceMount};
 pub use tls::ProxyHeadersOffloadConfig;

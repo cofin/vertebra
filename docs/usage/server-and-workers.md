@@ -58,6 +58,21 @@ without waiting. A process manager that sends `SIGTERM` to the whole process
 group gets the same drain, since repeated `SIGTERM`s are ignored while the
 server drains.
 
+For zero-downtime Kubernetes rollouts, configure `VERTEBRA_LAME_DUCK_DURATION_MS`
+(default `0`) alongside `VERTEBRA_DRAIN_TIMEOUT_MS` (default `15000`):
+
+```bash
+VERTEBRA_LAME_DUCK_DURATION_MS=10000 \
+VERTEBRA_DRAIN_TIMEOUT_MS=15000 \
+vtb run app:app --host 0.0.0.0 --port 8000
+```
+
+When `SIGTERM` arrives with a non-zero lame-duck duration, the Rust ingress
+flips `/readyz` to `503 Service Unavailable` while keeping `/healthz` at `200 OK`
+and continuing to accept traffic while Kubernetes updates Service endpoints.
+After the lame-duck window elapses (or immediately on `SIGINT` or worker crash),
+the listener closes and active requests drain up to `VERTEBRA_DRAIN_TIMEOUT_MS`.
+
 ```python
 from vertebra import Vertebra, get
 
@@ -83,6 +98,24 @@ def greeting() -> str:
 
 app.register(greeting)
 ```
+
+### Pure-Rust OTLP Trace Export (`otel-otlp`)
+
+Builds compiled with `--features otel-otlp` export `http.server.request` spans
+directly from `vertebra-server` over OTLP gRPC (`grpc-tonic` with `aws-lc-rs`
+TLS) and link spans to incoming W3C `traceparent` headers. Enable export at
+runtime by setting standard OpenTelemetry environment variables:
+
+```bash
+OTEL_EXPORTER_OTLP_ENDPOINT=http://otel-collector:4317 \
+OTEL_SERVICE_NAME=orders-api \
+OTEL_EXPORTER_OTLP_HEADERS="x-tenant=prod" \
+OTEL_EXPORTER_OTLP_TIMEOUT=10000 \
+vtb run app:app
+```
+
+Leaving `OTEL_EXPORTER_OTLP_ENDPOINT` and `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`
+unset disables the OTLP layer with zero export overhead.
 
 ## Worker Lanes & Task Runners
 

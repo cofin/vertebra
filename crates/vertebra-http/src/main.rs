@@ -23,6 +23,8 @@ use pyo3::types::{PyDict, PyTuple};
 use tokio::signal;
 use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
 
 use vertebra_core::bridge::BatchBridge;
 
@@ -87,25 +89,74 @@ fn resolve_rust_log_json(vtb_format: Option<&str>) -> bool {
     vtb_format.is_some_and(|raw| raw.trim().eq_ignore_ascii_case("json"))
 }
 
-/// Install the global `tracing` subscriber on `stderr` in compact or JSON format.
-fn init_tracing() {
+#[cfg(feature = "otel-otlp")]
+type TracingGuard = Option<vertebra_http::otlp::OtlpGuard>;
+#[cfg(not(feature = "otel-otlp"))]
+type TracingGuard = ();
+
+/// Install the global `tracing` subscriber on `stderr` in compact or JSON format,
+/// optionally attaching the pure-Rust OTLP gRPC tracing layer when `--features otel-otlp`
+/// is enabled and `OTEL_EXPORTER_OTLP[_TRACES]_ENDPOINT` is configured.
+fn init_tracing() -> TracingGuard {
     let rust_log = std::env::var("RUST_LOG").ok();
     let vtb_level = std::env::var("VERTEBRA_LOG_LEVEL").ok();
     let vtb_format = std::env::var("VERTEBRA_LOG_FORMAT").ok();
     let filter_spec = build_rust_log_filter(rust_log.as_deref(), vtb_level.as_deref());
     let filter = EnvFilter::try_new(&filter_spec).unwrap_or_else(|_| EnvFilter::new("info"));
-    if resolve_rust_log_json(vtb_format.as_deref()) {
-        tracing_subscriber::fmt()
-            .with_writer(std::io::stderr)
-            .with_env_filter(filter)
-            .json()
+    let use_json = resolve_rust_log_json(vtb_format.as_deref());
+
+    #[cfg(feature = "otel-otlp")]
+    {
+        let (otlp_layer, otlp_guard) = match vertebra_http::otlp::OtlpConfig::from_env() {
+            Some(cfg) => match vertebra_http::otlp::build_otlp_layer(&cfg) {
+                Ok((layer, guard)) => (Some(layer), Some(guard)),
+                Err(err) => {
+                    eprintln!("warning: failed to initialize OTLP tracing exporter: {err}");
+                    (None, None)
+                }
+            },
+            None => (None, None),
+        };
+        let base = tracing_subscriber::registry().with(filter).with(otlp_layer);
+        if use_json {
+            base.with(
+                tracing_subscriber::fmt::layer()
+                    .with_writer(std::io::stderr)
+                    .json(),
+            )
             .init();
-    } else {
-        tracing_subscriber::fmt()
-            .with_writer(std::io::stderr)
-            .with_env_filter(filter)
-            .compact()
+        } else {
+            base.with(
+                tracing_subscriber::fmt::layer()
+                    .with_writer(std::io::stderr)
+                    .compact(),
+            )
             .init();
+        }
+        otlp_guard
+    }
+
+    #[cfg(not(feature = "otel-otlp"))]
+    {
+        if use_json {
+            tracing_subscriber::registry()
+                .with(filter)
+                .with(
+                    tracing_subscriber::fmt::layer()
+                        .with_writer(std::io::stderr)
+                        .json(),
+                )
+                .init();
+        } else {
+            tracing_subscriber::registry()
+                .with(filter)
+                .with(
+                    tracing_subscriber::fmt::layer()
+                        .with_writer(std::io::stderr)
+                        .compact(),
+                )
+                .init();
+        }
     }
 }
 
@@ -751,46 +802,89 @@ fn embedded_bridge_consumers(thread_count: usize, free_threaded: bool) -> usize 
     }
 }
 
-/// Wait for `SIGINT` or `SIGTERM`, then let a second `SIGINT` exit without draining.
+/// Spawn paired graceful-shutdown and fast-abort signal futures.
 ///
-/// Once both signal streams are registered, the shared-memory cleanup handler defers to this
-/// graceful shutdown, so the first signal drains workers and runs app shutdown hooks instead
-/// of killing the process. Repeated `SIGTERM`s are ignored: process managers send them to the
-/// whole process group and escalate with `SIGKILL`.
-async fn wait_for_shutdown_signal() {
-    #[cfg(unix)]
-    {
-        use tokio::signal::unix::{SignalKind, signal};
-        match (
-            signal(SignalKind::terminate()),
-            signal(SignalKind::interrupt()),
-        ) {
-            (Ok(mut sigterm), Ok(mut sigint)) => {
-                vertebra_core::cleanup::defer_signal_cleanup();
-                tokio::select! {
-                    _ = sigint.recv() => info!("ctrl-c received"),
-                    _ = sigterm.recv() => info!("SIGTERM received"),
-                }
-                tokio::spawn(async move {
+/// Once both Unix signal streams are registered, the shared-memory cleanup handler defers to
+/// graceful shutdown. First `SIGTERM` fires `graceful` only (entering any configured lame-duck
+/// window); repeated `SIGTERM`s are ignored because process managers signal the entire process
+/// group and escalate with `SIGKILL`. First `SIGINT` (whether initial or received during a
+/// `SIGTERM`-initiated lame-duck window) fires both `graceful` and `fast_abort`; a second
+/// `SIGINT` performs immediate shared-memory cleanup and exits with code `130`.
+fn spawn_shutdown_signals() -> (
+    impl std::future::Future<Output = ()> + Send + 'static,
+    impl std::future::Future<Output = ()> + Send + 'static,
+) {
+    let (graceful_tx, graceful_rx) = tokio::sync::oneshot::channel::<()>();
+    let (fast_abort_tx, fast_abort_rx) = tokio::sync::oneshot::channel::<()>();
+
+    tokio::spawn(async move {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{SignalKind, signal};
+            match (
+                signal(SignalKind::terminate()),
+                signal(SignalKind::interrupt()),
+            ) {
+                (Ok(mut sigterm), Ok(mut sigint)) => {
+                    vertebra_core::cleanup::defer_signal_cleanup();
+                    let triggered_by_sigint = tokio::select! {
+                        _ = sigint.recv() => {
+                            info!("ctrl-c received");
+                            true
+                        }
+                        _ = sigterm.recv() => {
+                            info!("SIGTERM received");
+                            false
+                        }
+                    };
+                    let _ = graceful_tx.send(());
+                    if triggered_by_sigint {
+                        let _ = fast_abort_tx.send(());
+                    } else if sigint.recv().await.is_some() {
+                        info!("ctrl-c received during shutdown, fast-aborting lame-duck");
+                        let _ = fast_abort_tx.send(());
+                    } else {
+                        return;
+                    }
                     if sigint.recv().await.is_some() {
                         error!("second ctrl-c received, exiting without draining");
                         vertebra_core::cleanup::cleanup_all();
                         vertebra_core::cleanup::cleanup_overflow();
                         std::process::exit(130);
                     }
-                });
-            }
-            _ => {
-                let _ = signal::ctrl_c().await;
-                info!("ctrl-c received");
+                }
+                _ => {
+                    let _ = signal::ctrl_c().await;
+                    info!("ctrl-c received");
+                    let _ = graceful_tx.send(());
+                    let _ = fast_abort_tx.send(());
+                }
             }
         }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = signal::ctrl_c().await;
-        info!("ctrl-c received");
-    }
+        #[cfg(not(unix))]
+        {
+            let _ = signal::ctrl_c().await;
+            info!("ctrl-c received");
+            let _ = graceful_tx.send(());
+            let _ = fast_abort_tx.send(());
+        }
+    });
+
+    (
+        async move {
+            let _ = graceful_rx.await;
+        },
+        async move {
+            let _ = fast_abort_rx.await;
+        },
+    )
+}
+
+/// Wait for the first `SIGINT` or `SIGTERM` while preserving second-`SIGINT` immediate exit.
+#[cfg(all(feature = "python", unix))]
+async fn wait_for_shutdown_signal() {
+    let (graceful, _fast_abort) = spawn_shutdown_signals();
+    graceful.await;
 }
 
 fn build_tokio_runtime(worker_threads: usize) -> std::io::Result<tokio::runtime::Runtime> {
@@ -1346,15 +1440,26 @@ async fn run_server(
             .spawn_shm_withdraw_forwarder(broker_table, server_shutdown_token.clone())
     });
 
+    let (signal_graceful, signal_fast_abort) = spawn_shutdown_signals();
     let shutdown_token_for_loop = server_shutdown_token.clone();
-    server::run_with_collector_state(state, async move {
-        tokio::select! {
-            _ = wait_for_shutdown_signal() => {}
-            _ = shutdown_token_for_loop.cancelled() => {
-                error!("stopping accept loop due to worker failure");
+    let shutdown_token_for_abort = server_shutdown_token.clone();
+    server::run_with_collector_state_and_abort(
+        state,
+        async move {
+            tokio::select! {
+                _ = signal_graceful => {}
+                _ = shutdown_token_for_loop.cancelled() => {
+                    error!("stopping accept loop due to worker failure");
+                }
             }
-        }
-    })
+        },
+        async move {
+            tokio::select! {
+                _ = signal_fast_abort => {}
+                _ = shutdown_token_for_abort.cancelled() => {}
+            }
+        },
+    )
     .await?;
 
     server_shutdown_token.cancel();
@@ -1465,7 +1570,11 @@ fn run() -> Result<(), BoxError> {
                 config.workers.broker_max_overflow,
                 config.workers.broker_stmt_capacity,
             )?
-            .with_drain_timeout(config.drain_timeout);
+            .with_drain_timeout(
+                config
+                    .drain_timeout
+                    .saturating_add(config.lame_duck_duration),
+            );
             supervisor.spawn_all()?;
             supervisor.run(wait_for_shutdown_signal()).await;
             Ok(())
@@ -1491,8 +1600,11 @@ fn emit_fatal_error(err: &dyn std::fmt::Display) {
 }
 
 fn main() -> ExitCode {
+    #[cfg(feature = "otel-otlp")]
+    let _otlp_guard = init_tracing();
+    #[cfg(not(feature = "otel-otlp"))]
     init_tracing();
-    match run() {
+    let exit_code = match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) if err.is::<StartupFailure>() => {
             ExitCode::from(vertebra_http::workers::EXIT_STARTUP_FAILURE as u8)
@@ -1501,7 +1613,12 @@ fn main() -> ExitCode {
             emit_fatal_error(&err);
             ExitCode::FAILURE
         }
+    };
+    #[cfg(feature = "otel-otlp")]
+    if let Some(guard) = _otlp_guard {
+        guard.shutdown();
     }
+    exit_code
 }
 
 #[cfg(test)]

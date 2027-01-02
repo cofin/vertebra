@@ -31,6 +31,7 @@ use tracing::{debug, error, info, warn};
 use crate::access_log::{AccessLogFormat, AccessLogger};
 use crate::assets::{AssetDirectoryMode, AssetManager, StaticAssetServeConfig};
 use crate::batcher::PendingRequest;
+use crate::body::{HttpResponse, StreamingBody};
 use crate::compression::{CompiledCompressionOffload, CompressionOffloadConfig};
 use crate::config::{CompiledAllowedHosts, OpenApiCacheConfig, ServerConfig, StaticMountConfig};
 use crate::cors::CompiledCorsOffload;
@@ -38,7 +39,7 @@ use crate::dev_proxy::DevAssetProxy;
 use crate::discovery::{DiscoveryDocument, WellKnownDiscoveryCache};
 use crate::dispatcher::Dispatcher;
 use crate::h2c::{CleartextProtocol, detect_cleartext_protocol};
-use crate::health::HealthEndpoint;
+use crate::health::{HealthEndpoint, HealthState};
 use crate::hmr::HmrState;
 use crate::jwks::JwksVerifier;
 use crate::profile::ProfileEndpoint;
@@ -49,9 +50,10 @@ use crate::response::handle_tls_with_peer_shard;
 use crate::response::handle_with_peer_shard;
 use crate::routing::Router;
 use crate::sse::{SseHub, SseHubConfig};
-use crate::tls::CompiledProxyHeaders;
+use crate::tls::{ClientIdentity, CompiledProxyHeaders};
 use crate::ws_mount::{WsConfig, WsConnectionRegistry};
 use crate::zpages::ZPagesEndpoint;
+use vertebra_core::telemetry::W3cTraceContext;
 
 #[cfg(feature = "tls")]
 use crate::tls::TlsAcceptor;
@@ -266,6 +268,62 @@ impl WsMount {
     }
 }
 
+/// Ingress metadata attached to `Request<StreamingBody>::extensions()` for mounted streaming services.
+#[derive(Debug, Clone)]
+pub struct StreamingRequestContext {
+    pub peer_addr: SocketAddr,
+    pub secure: bool,
+    pub peer_identity: Option<Arc<ClientIdentity>>,
+    pub trace_context: Option<W3cTraceContext>,
+    pub grpc_timeout: Option<Duration>,
+}
+
+/// Rust-level streaming HTTP/2 and gRPC service mounted directly on [`ServerState`].
+pub trait StreamingService: Send + Sync {
+    fn call(
+        &self,
+        req: Request<StreamingBody>,
+    ) -> Pin<Box<dyn Future<Output = HttpResponse> + Send>>;
+}
+
+/// Segment-boundary path prefix mount for a [`StreamingService`].
+pub struct StreamingServiceMount {
+    pub path_prefix: String,
+    pub service: Arc<dyn StreamingService>,
+}
+
+impl StreamingServiceMount {
+    /// Construct a normalized streaming mount for `path_prefix`.
+    pub fn new(path_prefix: impl Into<String>, service: Arc<dyn StreamingService>) -> Self {
+        let raw = path_prefix.into();
+        let collapsed = vertebra_core::router::collapse_repeated_slashes(&raw);
+        let trimmed = collapsed.trim_matches('/');
+        let path_prefix = if trimmed.is_empty() {
+            "/".to_string()
+        } else {
+            format!("/{trimmed}")
+        };
+        Self {
+            path_prefix,
+            service,
+        }
+    }
+
+    /// Return `true` when normalized `req_path` matches this mount on a segment boundary.
+    #[inline]
+    pub fn matches_path(&self, req_path: &str) -> bool {
+        if self.path_prefix == "/" {
+            return req_path.starts_with('/');
+        }
+        if req_path == self.path_prefix {
+            return true;
+        }
+        req_path
+            .strip_prefix(self.path_prefix.as_str())
+            .is_some_and(|rest| rest.starts_with('/'))
+    }
+}
+
 /// Shared state threaded through every request service call.
 pub struct ServerState {
     pub router: Arc<Router>,
@@ -303,6 +361,11 @@ pub struct ServerState {
     pub http3_port: Option<u16>,
     /// Optional `Server` response header cached from `ServerConfig`.
     pub server_header: Option<http::HeaderValue>,
+    /// Optional pre-built [`TlsAcceptor`] overriding `ServerConfig.tls` construction.
+    #[cfg(feature = "tls")]
+    pub tls_acceptor: Option<TlsAcceptor>,
+    /// Rust-level streaming HTTP/2 and gRPC services sorted longest-prefix-first.
+    pub streaming_services: Vec<StreamingServiceMount>,
 }
 
 impl ServerState {
@@ -490,7 +553,39 @@ impl ServerState {
             jwks,
             http3_port: None,
             server_header,
+            #[cfg(feature = "tls")]
+            tls_acceptor: None,
+            streaming_services: Vec::new(),
         }
+    }
+
+    /// Mount a Rust-level [`StreamingService`] at `path_prefix` (longest-prefix-first segment match).
+    pub fn with_streaming_service(
+        mut self,
+        path_prefix: impl Into<String>,
+        service: Arc<dyn StreamingService>,
+    ) -> Self {
+        self.streaming_services
+            .push(StreamingServiceMount::new(path_prefix, service));
+        self.streaming_services
+            .sort_by_key(|mount| std::cmp::Reverse(mount.path_prefix.len()));
+        self
+    }
+
+    /// Resolve the longest-prefix [`StreamingService`] matching normalized `req_path`.
+    #[inline]
+    pub fn match_streaming_service(&self, req_path: &str) -> Option<Arc<dyn StreamingService>> {
+        self.streaming_services
+            .iter()
+            .find(|mount| mount.matches_path(req_path))
+            .map(|mount| Arc::clone(&mount.service))
+    }
+
+    /// Use a pre-built [`TlsAcceptor`] instead of constructing one from `ServerConfig.tls`.
+    #[cfg(feature = "tls")]
+    pub fn with_tls_acceptor(mut self, acceptor: TlsAcceptor) -> Self {
+        self.tls_acceptor = Some(acceptor);
+        self
     }
 
     /// Serve authorized realtime upgrades for the mounts in `realtime`.
@@ -605,8 +700,19 @@ pub async fn run_with_collector_state(
     state: ServerState,
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    run_with_collector_state_and_abort(state, shutdown, std::future::pending()).await
+}
+
+/// Run the HTTP server using a pre-constructed [`ServerState`] with both graceful `shutdown`
+/// (entering the optional lame-duck readiness window) and `fast_abort` (skipping any remaining
+/// lame-duck window immediately).
+pub async fn run_with_collector_state_and_abort(
+    state: ServerState,
+    shutdown: impl std::future::Future<Output = ()> + Send + 'static,
+    fast_abort: impl std::future::Future<Output = ()> + Send + 'static,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let listener = bind_listener(state.config.bind, state.config.reuse_port)?;
-    run_with_listener_state(listener, state, shutdown).await
+    run_with_listener_state_and_abort(listener, state, shutdown, fast_abort).await
 }
 
 /// Run the HTTP server on a pre-bound `TcpListener` until the shutdown signal resolves.
@@ -625,21 +731,40 @@ pub async fn run_with_listener(
 /// Run the HTTP server on a pre-bound `TcpListener` and pre-constructed [`ServerState`].
 pub async fn run_with_listener_state(
     listener: TcpListener,
-    mut state: ServerState,
+    state: ServerState,
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    run_with_listener_state_and_abort(listener, state, shutdown, std::future::pending()).await
+}
+
+/// Run the HTTP server on a pre-bound `TcpListener` and pre-constructed [`ServerState`] with
+/// separate graceful `shutdown` (entering the configured lame-duck readiness drain window) and
+/// `fast_abort` (terminating the lame-duck window immediately and transitioning to `ShuttingDown`).
+pub async fn run_with_listener_state_and_abort(
+    listener: TcpListener,
+    mut state: ServerState,
+    shutdown: impl std::future::Future<Output = ()> + Send + 'static,
+    fast_abort: impl std::future::Future<Output = ()> + Send + 'static,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let config = Arc::clone(&state.config);
-    config.validate_http3()?;
+    #[cfg(feature = "tls")]
+    let has_external_tls = state.tls_acceptor.is_some();
+    #[cfg(not(feature = "tls"))]
+    let has_external_tls = false;
+    config.validate_http3_with_tls(has_external_tls)?;
 
     let bound_addr = listener.local_addr().unwrap_or(config.bind);
     info!(addr = %bound_addr, reuse_port = config.reuse_port, "vertebra-http listening");
 
     #[cfg(feature = "tls")]
-    let tls_acceptor: Option<TlsAcceptor> = config
-        .tls
-        .as_ref()
-        .map(TlsAcceptor::from_config)
-        .transpose()?;
+    let tls_acceptor: Option<TlsAcceptor> = match state.tls_acceptor.clone() {
+        Some(acceptor) => Some(acceptor),
+        None => config
+            .tls
+            .as_ref()
+            .map(TlsAcceptor::from_config)
+            .transpose()?,
+    };
 
     #[cfg(not(feature = "tls"))]
     let tls_acceptor: Option<()> = None;
@@ -736,12 +861,53 @@ pub async fn run_with_listener_state(
         None
     };
 
+    struct LameDuckState {
+        draining: bool,
+        duration: Duration,
+        sleep: Option<Pin<Box<tokio::time::Sleep>>>,
+    }
+
+    impl LameDuckState {
+        fn new(duration: Duration) -> Self {
+            Self {
+                draining: false,
+                duration,
+                sleep: None,
+            }
+        }
+
+        /// Transition into `HealthState::Draining`; returns `true` when the accept loop should exit immediately.
+        fn on_shutdown(&mut self, health: &HealthEndpoint, context: &str) -> bool {
+            health.set_state(HealthState::Draining);
+            self.draining = true;
+            if self.duration.is_zero() {
+                info!(context, "shutdown signal received, stopping accept loop");
+                return true;
+            }
+            info!(
+                context,
+                lame_duck_ms = self.duration.as_millis() as u64,
+                "shutdown signal received, entering lame-duck readiness drain window"
+            );
+            self.sleep = Some(Box::pin(tokio::time::sleep(self.duration)));
+            false
+        }
+
+        async fn wait_elapsed(&mut self) {
+            if let Some(sleep) = self.sleep.as_mut() {
+                sleep.as_mut().await;
+            }
+        }
+    }
+
     let graceful = GracefulShutdown::new();
     let (h1_drain_tx, _) = watch::channel(());
     let mut conn_tasks = JoinSet::new();
     let mut accept_backoff = Duration::from_millis(5);
+    let mut lame_duck = LameDuckState::new(config.lame_duck_duration);
 
     tokio::pin!(shutdown);
+    tokio::pin!(fast_abort);
 
     'accept: loop {
         while conn_tasks.try_join_next().is_some() {}
@@ -761,8 +927,17 @@ pub async fn run_with_listener_state(
                                             Err(_) => break 'accept,
                                         },
                                         Some(_) = conn_tasks.join_next(), if !conn_tasks.is_empty() => {}
-                                        _ = &mut shutdown => {
-                                            info!("shutdown signal received, stopping accept loop");
+                                        _ = &mut shutdown, if !lame_duck.draining => {
+                                            if lame_duck.on_shutdown(&state.health_endpoint, "permit_wait") {
+                                                break 'accept;
+                                            }
+                                        }
+                                        _ = &mut fast_abort => {
+                                            info!("fast-abort signal received, ending accept loop immediately");
+                                            break 'accept;
+                                        }
+                                        _ = lame_duck.wait_elapsed(), if lame_duck.sleep.is_some() => {
+                                            info!("lame-duck window elapsed, stopping accept loop");
                                             break 'accept;
                                         }
                                     }
@@ -800,11 +975,24 @@ pub async fn run_with_listener_state(
                             backoff_ms = accept_backoff.as_millis() as u64,
                             "accept failed"
                         );
-                        tokio::select! {
-                            _ = tokio::time::sleep(accept_backoff) => {}
-                            _ = &mut shutdown => {
-                                info!("shutdown signal received during accept backoff, stopping accept loop");
-                                break 'accept;
+                        let backoff_sleep = tokio::time::sleep(accept_backoff);
+                        tokio::pin!(backoff_sleep);
+                        loop {
+                            tokio::select! {
+                                _ = &mut backoff_sleep => break,
+                                _ = &mut shutdown, if !lame_duck.draining => {
+                                    if lame_duck.on_shutdown(&state.health_endpoint, "accept_backoff") {
+                                        break 'accept;
+                                    }
+                                }
+                                _ = &mut fast_abort => {
+                                    info!("fast-abort signal received during accept backoff, stopping accept loop");
+                                    break 'accept;
+                                }
+                                _ = lame_duck.wait_elapsed(), if lame_duck.sleep.is_some() => {
+                                    info!("lame-duck window elapsed during accept backoff, stopping accept loop");
+                                    break 'accept;
+                                }
                             }
                         }
                         accept_backoff = accept_backoff
@@ -814,13 +1002,23 @@ pub async fn run_with_listener_state(
                 }
             }
             Some(_) = conn_tasks.join_next(), if !conn_tasks.is_empty() => {}
-            _ = &mut shutdown => {
-                info!("shutdown signal received, stopping accept loop");
+            _ = &mut shutdown, if !lame_duck.draining => {
+                if lame_duck.on_shutdown(&state.health_endpoint, "accept_loop") {
+                    break 'accept;
+                }
+            }
+            _ = &mut fast_abort => {
+                info!("fast-abort signal received, stopping accept loop immediately");
+                break 'accept;
+            }
+            _ = lame_duck.wait_elapsed(), if lame_duck.sleep.is_some() => {
+                info!("lame-duck window elapsed, stopping accept loop");
                 break 'accept;
             }
         }
     }
 
+    state.health_endpoint.set_state(HealthState::ShuttingDown);
     drop(listener);
 
     let drain_fut = async {

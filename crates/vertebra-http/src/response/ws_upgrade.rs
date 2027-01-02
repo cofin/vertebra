@@ -1,6 +1,7 @@
 use super::HttpResponse;
 use super::intercepts::{error_response, rejection_response};
 use crate::backpressure::BackpressureController;
+use crate::body::ResponseBody;
 use crate::pubsub::is_private_topic;
 use crate::server::ServerState;
 use crate::ws_mount::{
@@ -9,7 +10,6 @@ use crate::ws_mount::{
 };
 use bytes::Bytes;
 use http::{StatusCode, header};
-use http_body_util::Either;
 use hyper::upgrade::OnUpgrade;
 use hyper_util::rt::TokioIo;
 use std::sync::Arc;
@@ -129,7 +129,7 @@ pub(super) async fn handle_ws_upgrade(
                 body: Bytes::from_static(b"Origin not allowed"),
             },
         )
-        .map(Either::Left);
+        .map(ResponseBody::Full);
     }
 
     let subprotocol_refs: Vec<&str> = ws_mount
@@ -196,7 +196,7 @@ pub(super) async fn handle_ws_upgrade(
     } else {
         build_handshake_response(sec_key, false, accept)
     }
-    .map(Either::Left);
+    .map(ResponseBody::Full);
 
     let registry = Arc::clone(&state.ws_registry);
     tokio::spawn(async move {

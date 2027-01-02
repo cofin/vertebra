@@ -9,6 +9,7 @@ use crate::backpressure::{
     BackpressureController, BackpressureMetricsSnapshot, CircuitState, RejectionReason,
 };
 use crate::batcher::{PendingRequest, PendingResponse};
+use crate::body::ResponseBody;
 use crate::discovery::DiscoveryOutcome;
 use crate::dispatcher::DispatchBackend;
 use crate::grpc::{GrpcWireFormat, build_grpc_trailers_only_response, parse_grpc_timeout};
@@ -25,7 +26,6 @@ use bytes::Bytes;
 use futures_util::future::join_all;
 use http::uri::PathAndQuery;
 use http::{HeaderValue, Method, Response, StatusCode, header};
-use http_body_util::Either;
 use hyper::upgrade::OnUpgrade;
 use serde_json::{Value, json};
 use std::net::SocketAddr;
@@ -218,7 +218,7 @@ pub(super) fn try_intercept_health(
         .try_intercept(req_path)
         .map(|health_resp| {
             let (resp_parts, body) = health_resp.into_parts();
-            Response::from_parts(resp_parts, Either::Left(body))
+            Response::from_parts(resp_parts, ResponseBody::Full(body))
         })
 }
 
@@ -367,7 +367,7 @@ async fn handle_heap_pprof_with_timeout(
     );
     let mut payload = rust_res.unwrap_or_else(|_| collect_heap_profile());
     merge_worker_heap(&mut payload, worker_data);
-    heap_json_response(&payload).map(Either::Left)
+    heap_json_response(&payload).map(ResponseBody::Full)
 }
 
 pub(super) async fn try_intercept_pprof(
@@ -384,12 +384,14 @@ pub(super) async fn try_intercept_pprof(
         .preflight(&parts.method, pprof_uri, &parts.headers)?
     {
         Ok(kind) => kind,
-        Err(resp) => return Some(resp.map(Either::Left)),
+        Err(resp) => return Some(resp.map(ResponseBody::Full)),
     };
     match kind {
-        ProfileKind::Cpu(duration) => {
-            Some(handle_cpu_profile_async(duration).await.map(Either::Left))
-        }
+        ProfileKind::Cpu(duration) => Some(
+            handle_cpu_profile_async(duration)
+                .await
+                .map(ResponseBody::Full),
+        ),
         ProfileKind::Heap => {
             Some(handle_heap_pprof_with_timeout(parts, state, ZPAGES_REQUEST_TIMEOUT).await)
         }
@@ -410,7 +412,7 @@ pub(super) fn try_preflight_zpages(
         &parts.headers,
         had_forwarded_header,
     )?;
-    Some(decision.map_err(|resp| resp.map(Either::Left)))
+    Some(decision.map_err(|resp| resp.map(ResponseBody::Full)))
 }
 
 pub(super) fn try_intercept_discovery(
@@ -486,7 +488,7 @@ pub(super) async fn handle_sse_subscribe(
         );
     };
     let (resp_parts, body) = sse_resp.into_parts();
-    Response::from_parts(resp_parts, Either::Right(body))
+    Response::from_parts(resp_parts, ResponseBody::Stream(body))
 }
 
 pub(super) fn needs_upgrade_interceptor(
@@ -724,7 +726,7 @@ pub(super) fn validate_grpc_timeout(parts: &http::request::Parts) -> Option<Http
     let wf = GrpcWireFormat::from_headers(&parts.headers);
     Some(
         build_grpc_trailers_only_response(wf, err.status(), Some(&err.to_string()))
-            .map(Either::Left),
+            .map(ResponseBody::Full),
     )
 }
 

@@ -1434,7 +1434,9 @@ async fn http3_disconnect_drops_streaming_response_body_promptly() {
             Response::builder()
                 .status(StatusCode::OK)
                 .header("content-type", "text/plain")
-                .body(Either::Right(FrameReceiver::new(rx)))
+                .body(Either::<Full<Bytes>, FrameReceiver>::Right(
+                    FrameReceiver::new(rx),
+                ))
                 .unwrap()
         }
     });

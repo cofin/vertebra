@@ -13,6 +13,9 @@ generated:
   by: flow/0.26.0
   at: "2026-11-04T04:33:00Z"
 verified:
+  - by: agent:flow-executor
+    at: "2027-01-02T02:56:00Z"
+    commit: "6e515d6d8"
   - by: agent:flow-learn
     at: "2026-12-19T17:35:00Z"
     commit: "309c17a5"
@@ -47,6 +50,9 @@ sources:
   - id: src-vertebra-http-src-access-log-rs
     resource: repo:crates/vertebra-http/src/access_log.rs
     title: "Rust implementation module (crates/vertebra-http/src/access_log.rs)"
+  - id: src-vertebra-http-src-otlp-rs
+    resource: repo:crates/vertebra-http/src/otlp.rs
+    title: "Pure-Rust OTLP gRPC tracing layer and W3C parent bridge (crates/vertebra-http/src/otlp.rs)"
   - id: src-telemetry-init-py
     resource: repo:python/vertebra/telemetry/__init__.py
     title: "Python implementation module (python/vertebra/telemetry/__init__.py)"
@@ -86,6 +92,7 @@ sources:
 - `vertebra.telemetry` exposes `LogSink`, `LogHandler`, `TraceContext`, `SpanExporter`, `SqlTracePropagator` (`sqlcommenter`), `DbPoolRecorder`, `GenAiUsage`, and `GenAiRecorder`, plus zero-dependency root logger setup (`configure_logging`, `configure_logging_from_env`, `DevFormatter`, `StructuredFormatter`, `JsonFormatter`) in `vertebra.telemetry.logging_setup`, consumed across `agent`, `cli`, `db`, `embeddings`, `extensions`, `framework.queues`, `server.lanes`, and `supervisor`.
 - `SpanExporter`, `GenAiRecorder`, and `DbPoolRecorder` guard their ring/sample buffers with per-instance `threading.Lock` instances for free-threaded safety, and `telemetry/genai.py` places its tuple `__all__` directly after top-level imports.
 - `TelemetryPlugin` supports optional native OpenTelemetry `TracerProvider` and `MeterProvider` integration, invokes `on_open_span_evicted` outside `_open_spans_lock` prior to replacement insertion (setting `vertebra.span.evicted=True` on evicted SDK spans), and closes open spans and `http.server.active_requests` on direct-submit streaming responses via `_RequestSpanHook.on_direct_submit`.
+- Cargo feature `otel-otlp` in `crates/vertebra-http` provides pure-Rust OTLP gRPC span export via `vertebra_http::otlp` (`OtlpConfig`, `OtlpGuard`, `build_otlp_layer`, `w3c_to_otel_context`, `attach_w3c_parent`), wired to `W3cTraceContext` in `dispatch_request` and `main.rs::init_tracing` with zero `openssl` or `libpython` dependencies [^src-vertebra-http-src-otlp-rs].
 <!-- truth: end -->
 
 Telemetry spans `vertebra-core` and `vertebra-py` Rust FFI primitives, the Python [`vertebra.telemetry`](../../../../../python/vertebra/telemetry/__init__.py)[^src-telemetry-init-py] package, and the TypeScript `@vertebra/client/telemetry` subpath. In production Python code, `vertebra.telemetry` is consumed across `vertebra.agent` (`AgentTelemetryRecorder`, `AgentRuntime`, `AgentChatController`, `MCPStreamableHttpClient`, and `MCPToolBridge`), `vertebra.cli` and `vertebra.supervisor` (`logging_setup.py`), `vertebra.db` (`_common.py` and the BigQuery and Spanner adapters via `TraceContext` and `SqlTracePropagator`), `vertebra.embeddings` (`GenAiUsage`), `vertebra.extensions` (`broker/plugin.py` `DbPoolRecorder` and `apex/openapi.py` `inject_w3c_trace_context`), `vertebra.framework.queues` (`TraceContext` propagation), and `vertebra.server.lanes` (`SpanData`, `SpanExporter`, `TraceContext`), with unit coverage across [`test_logger.py`](../../../../../tests/unit/telemetry/test_logger.py)[^src-tests-unit-telemetry-test-logger-py], [`test_otel.py`](../../../../../tests/unit/telemetry/test_otel.py)[^src-tests-unit-telemetry-test-otel-py] (covering trace context, span rings, DB pool, event-loop, DB trace propagation, and GenAI recorders), and [`test_plugin.py`](../../../../../tests/unit/telemetry/test_plugin.py)[^src-tests-unit-telemetry-test-plugin-py].
@@ -100,6 +107,7 @@ Telemetry spans `vertebra-core` and `vertebra-py` Rust FFI primitives, the Pytho
 | [`W3cTraceContext`](../../../../../crates/vertebra-core/src/telemetry.rs)[^src-vertebra-core-src-telemetry-rs] | `telemetry.rs` | Byte-level `parse_traceparent` (rejects version `ff` and all-zero trace or span ids), `format_traceparent` (lowercase hex), `is_sampled`; bound in `vertebra._vertebra` (`parse_traceparent`, `format_traceparent`). |
 | `sanitize_sql_statement` | `telemetry.rs` | Collapses `IN (...)` to `IN (?)` with paren-depth tracking (`vertebra._vertebra.sanitize_sql`). |
 | `AccessLogger` / `AccessLogFormat` / `format_utc_clf_timestamp` | `vertebra-http/src/access_log.rs` | `AccessLogger::new` writes access records to `stderr`. `AccessLogFormat` covers `Common`, `Combined`, `Json`, `Custom`, and `Tty { color }`, a concise terminal line with optional ANSI styling. `format_utc_clf_timestamp` is the Common Log Format UTC timestamp helper. Environment resolution is in [Rust HTTP Ingress](../http/server-and-dispatch.md). |
+| [`OtlpConfig` / `OtlpGuard` / `build_otlp_layer` / `attach_w3c_parent`](../../../../../crates/vertebra-http/src/otlp.rs)[^src-vertebra-http-src-otlp-rs] | `vertebra-http/src/otlp.rs` (`--features otel-otlp`) | Pure-Rust OTLP gRPC trace exporter built on `opentelemetry-otlp` (`grpc-tonic`, `tls-aws-lc`, `tls-webpki-roots`), reading `OTEL_EXPORTER_OTLP[_TRACES]_ENDPOINT`, `OTEL_SERVICE_NAME`, `OTEL_EXPORTER_OTLP[_TRACES]_HEADERS`, and `OTEL_EXPORTER_OTLP[_TRACES]_TIMEOUT`. `w3c_to_otel_context` and `attach_w3c_parent` link `http.server.request` tracing spans to incoming `W3cTraceContext` headers, and `OtlpGuard` flushes and shuts down the `SdkTracerProvider` idempotently. |
 
 ## 2. Python Logging (`logger.py` & `logging_setup.py`)
 
@@ -143,6 +151,7 @@ Provenance sources: [^src-vertebra-http-src-access-log-rs].
 [^src-vertebra-core-src-telemetry-rs]: `crates/vertebra-core/src/telemetry.rs` — Rust implementation module (crates/vertebra-core/src/telemetry.rs).
 [^src-vertebra-py-src-telemetry-rs]: `crates/vertebra-py/src/telemetry.rs` — Rust implementation module (crates/vertebra-py/src/telemetry.rs).
 [^src-vertebra-http-src-access-log-rs]: `crates/vertebra-http/src/access_log.rs` — Rust implementation module (crates/vertebra-http/src/access_log.rs).
+[^src-vertebra-http-src-otlp-rs]: `crates/vertebra-http/src/otlp.rs` — Pure-Rust OTLP gRPC tracing layer and W3C parent bridge.
 [^src-telemetry-init-py]: `python/vertebra/telemetry/__init__.py` — Python implementation module (python/vertebra/telemetry/__init__.py).
 [^src-telemetry-logger-py]: `python/vertebra/telemetry/logger.py` — Python implementation module (python/vertebra/telemetry/logger.py).
 [^src-telemetry-logging-setup-py]: `python/vertebra/telemetry/logging_setup.py` — Zero-dependency root logger setup and ANSI/structured/JSON formatters.
