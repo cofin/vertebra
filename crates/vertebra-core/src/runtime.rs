@@ -136,6 +136,7 @@ mod tests {
             "databricks",
             "db2",
             "duckdb",
+            "lake",
             "mongodb",
             "mssql",
             "mysql",

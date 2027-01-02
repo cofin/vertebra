@@ -1,0 +1,78 @@
+[package]
+name = "vertebra-lake"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+documentation.workspace = true
+description = "Pure-Rust lakehouse engine for Apache Iceberg and DuckLake over vertebra-storage and Arrow"
+
+[lib]
+name = "_lake"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = ["pyo3", "iceberg", "ducklake"]
+iceberg = ["dep:apache-avro", "dep:reqwest"]
+ducklake = []
+catalog-sqlite = ["ducklake", "dep:vertebra_sqlite"]
+catalog-postgres = ["ducklake", "dep:vertebra_postgres"]
+catalog-duckdb = ["ducklake", "dep:duckdb"]
+catalog-mysql = ["ducklake", "dep:vertebra_mysql", "dep:mysql_async"]
+catalog-oracle = ["ducklake", "dep:vertebra_oracle"]
+pyo3 = ["dep:pyo3", "vertebra-core/pyo3", "vertebra-db/pyo3"]
+extension-module = ["pyo3", "pyo3/extension-module"]
+
+[dependencies]
+apache-avro = { workspace = true, optional = true }
+arrow-array = { workspace = true, features = ["ffi"] }
+arrow-buffer = { workspace = true }
+arrow-ipc = { workspace = true }
+arrow-schema = { workspace = true, features = ["ffi"] }
+arrow-select = { workspace = true }
+async-trait = { workspace = true }
+bytes = { workspace = true }
+chrono = { workspace = true }
+duckdb = { version = "=1.20001.0", default-features = false, features = ["bundled"], optional = true }
+flate2 = { workspace = true }
+futures-util = { workspace = true }
+mysql_async = { version = "=0.37.1", default-features = false, optional = true }
+parquet = { workspace = true }
+pyo3 = { workspace = true, optional = true }
+reqwest = { workspace = true, optional = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time", "macros"] }
+url = { workspace = true }
+uuid = { workspace = true }
+vertebra-core = { path = "../vertebra-core", default-features = false, features = ["runtime"] }
+vertebra-db = { path = "../vertebra-db", default-features = false, features = ["arrow-ffi", "arrow-shm", "runtime", "transport"] }
+vertebra_storage = { package = "vertebra-storage", path = "../vertebra-storage", default-features = false }
+vertebra_sqlite = { package = "vertebra-sqlite", path = "../vertebra-sqlite", default-features = false, optional = true }
+vertebra_postgres = { package = "vertebra-postgres", path = "../vertebra-postgres", default-features = false, optional = true }
+vertebra_mysql = { package = "vertebra-mysql", path = "../vertebra-mysql", default-features = false, optional = true }
+vertebra_oracle = { package = "vertebra-oracle", path = "../vertebra-oracle", default-features = false, optional = true }
+
+[build-dependencies]
+pyo3-build-config = { workspace = true }
+
+[dev-dependencies]
+http = { workspace = true }
+http-body-util = { workspace = true }
+hyper = { workspace = true }
+hyper-util = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "net", "sync", "time", "macros"] }
+
+[[test]]
+name = "iceberg_roundtrip"
+required-features = ["iceberg"]
+
+[[test]]
+name = "ducklake_roundtrip"
+required-features = ["ducklake", "catalog-sqlite"]
+
+[lints]
+workspace = true

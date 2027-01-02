@@ -48,8 +48,8 @@ WARN := $(shell printf "$(YELLOW)⚠$(NC)")
 ERROR := $(shell printf "$(RED)✖$(NC)")
 RUST_ENV := $(HOME)/.cargo/env
 DB_EXTENSIONS := mysql bigquery databricks db2 mssql snowflake spanner duckdb oracle postgres sqlite redis valkey mongodb sybase
-EXTENSIONS := bundler storage wire $(DB_EXTENSIONS)
-STUBTEST_MODULES := vertebra._vertebra vertebra._testing vertebra.build._native vertebra.storage._native vertebra.extensions.wire._native $(foreach db,$(DB_EXTENSIONS),vertebra.db.adapters.$(db)._native)
+EXTENSIONS := bundler storage wire lake $(DB_EXTENSIONS)
+STUBTEST_MODULES := vertebra._vertebra vertebra._testing vertebra.build._native vertebra.storage._native vertebra.extensions.wire._native vertebra.db.lake._native $(foreach db,$(DB_EXTENSIONS),vertebra.db.adapters.$(db)._native)
 WORKSPACE_EXCLUDES := $(addprefix --exclude vertebra-,py test-support $(EXTENSIONS))
 DEV_EXT_FLAGS_mysql := --features test-server
 PY_LINT_PATHS := conftest.py python/vertebra tests tools docs/examples
@@ -325,7 +325,7 @@ endif
 live-cloud-test:                                    ## Run opt-in live cloud and GCP integration tests
 	@uv run --no-sync pytest -m "live_cloud or live_gcp" -rs -v
 
-TEST_ENGINES := sqlite duckdb mysql mssql oracle postgres redis valkey databricks snowflake mongodb db2 sybase bigquery spanner datafusion
+TEST_ENGINES := sqlite duckdb mysql mssql oracle postgres redis valkey databricks snowflake mongodb db2 sybase bigquery spanner lake datafusion
 CONFORMANCE_ENGINES := sqlite duckdb mysql mssql sybase
 SQLSPEC_ADAPTER_CONTRACTS := tests/unit/extensions/sqlspec/adapters/test_adapter_contract.py tests/unit/extensions/sqlspec/adapters/test_adapter_stores_contract.py
 SA_DIALECT_MATRIX := tests/unit/extensions/sqlalchemy/test_dialects.py tests/unit/extensions/sqlalchemy/test_dialect_compilation_matrix.py
@@ -339,9 +339,11 @@ RESP_SHARED_TESTS := tests/unit/db/test_optional_driver_wheels.py $(wildcard tes
 ENGINE_RS_ARGS_mysql := -p vertebra-mysql -p vertebra-db --features gcp,vertebra-mysql/test-server
 ENGINE_RS_ARGS_redis := -p vertebra-resp -p vertebra-redis --locked
 ENGINE_RS_ARGS_valkey := -p vertebra-resp -p vertebra-valkey --locked
+ENGINE_RS_ARGS_lake := -p vertebra-lake --features catalog-sqlite --locked
 ENGINE_RS_ARGS_datafusion := none
 ENGINE_RS_PY_ENV_postgres := 1
 
+ENGINE_STUB_lake := vertebra.db.lake._native
 ENGINE_STUB_datafusion := none
 
 ENGINE_PY_EXTRA_duckdb := tests/integration/db/test_duckdb_native.py
@@ -352,6 +354,7 @@ ENGINE_PY_EXTRA_sybase := tests/integration/db/test_sybase_native.py
 
 ENGINE_PY_PATHS_redis := tests/unit/db/adapters/redis_valkey
 ENGINE_PY_PATHS_valkey := tests/unit/db/adapters/redis_valkey
+ENGINE_PY_PATHS_lake := tests/unit/db/lake
 
 ENGINE_PY_SHARED_duckdb := $(SQL_SHARED_TESTS) $(DJANGO_ORM_TESTS) tests/integration/db/test_driver_conformance.py
 ENGINE_PY_SHARED_mssql := $(SQL_SHARED_TESTS) $(DJANGO_ORM_TESTS) tests/integration/db/test_driver_conformance.py
@@ -363,6 +366,7 @@ ENGINE_PY_SHARED_db2 := $(SQL_CORE_SHARED_TESTS)
 ENGINE_PY_SHARED_mongodb := tests/unit/db/test_cdc.py tests/unit/db/test_optional_driver_wheels.py tests/integration/db/test_driver_conformance.py
 ENGINE_PY_SHARED_bigquery := $(GCP_SHARED_TESTS)
 ENGINE_PY_SHARED_spanner := $(GCP_SHARED_TESTS)
+ENGINE_PY_SHARED_lake := tests/unit/db/test_optional_driver_wheels.py tests/unit/test_freethreaded_gil.py tests/unit/build/packaging/test_extension_wheels.py
 ENGINE_PY_SHARED_datafusion := $(SQLSPEC_ADAPTER_CONTRACTS)
 
 ENGINE_PY_FILTER_redis := redis and not docker
@@ -823,4 +827,4 @@ _release-finish:
 	@echo "  2. Commit: git commit -S -am 'chore(release): bump to v$$version'"
 	@echo "  3. Push the branch and open a pull request"
 	@echo "  4. After it merges, publish: gh release create v$$version --target main --generate-notes$$prerelease --title v$$version"
-	@echo "     The Release workflow builds every wheel and publishes all 20 packages to PyPI"
+	@echo "     The Release workflow builds every wheel and publishes all 21 packages to PyPI"

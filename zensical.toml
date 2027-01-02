@@ -56,6 +56,7 @@ nav = [
       { "RLS, CDC and Arrow Analytics" = "usage/analytics-and-cdc.md" },
       { "SQLSpec, SQLAlchemy and Extensions" = "usage/extensions.md" },
       { "Wire Protocols" = "usage/wire-protocols.md" },
+      { "Lakehouse (Iceberg & DuckLake)" = "usage/lakehouse.md" },
     ] },
     { "Object Storage" = [
       { "Overview and Backends" = "usage/storage.md" },

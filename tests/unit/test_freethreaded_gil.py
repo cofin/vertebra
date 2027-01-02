@@ -44,6 +44,7 @@ _GIL_EXEMPT_MODULES: tuple[str, ...] = (
     "vertebra.db.adapters.redis._native",
     "vertebra.db.adapters.valkey._native",
     "vertebra.extensions.wire._native",
+    "vertebra.db.lake._native",
 )
 _VALKEY_CLASSES: tuple[str, ...] = (
     "SyncValkeyClient",
@@ -195,6 +196,17 @@ _IMMUTABLE_PYCLASSES: tuple[tuple[str, str], ...] = (
     *(
         ("vertebra.extensions.wire._native", cls_name)
         for cls_name in ("PgWireServerHandle", "DeltaSharingServerHandle")
+    ),
+    *(
+        ("vertebra.db.lake._native", cls_name)
+        for cls_name in (
+            "SyncLakeCatalog",
+            "AsyncLakeCatalog",
+            "SyncLakeTable",
+            "AsyncLakeTable",
+            "LakeSnapshot",
+            "LakeArrowStream",
+        )
     ),
 )
 

@@ -107,6 +107,9 @@ db2 = [
 duckdb = [
     "vertebra-duckdb==0.14.0",
 ]
+lake = [
+    "vertebra-lake==0.14.0",
+]
 mongodb = [
     "vertebra-mongodb==0.14.0",
 ]
@@ -311,6 +314,7 @@ vertebra-bundler = { path = "crates/vertebra-bundler", editable = true }
 vertebra-databricks = { path = "crates/vertebra-databricks", editable = true }
 vertebra-db2 = { path = "crates/vertebra-db2", editable = true }
 vertebra-duckdb = { path = "crates/vertebra-duckdb", editable = true }
+vertebra-lake = { path = "crates/vertebra-lake", editable = true }
 vertebra-mongodb = { path = "crates/vertebra-mongodb", editable = true }
 vertebra-mssql = { path = "crates/vertebra-mssql", editable = true }
 vertebra-mysql = { path = "crates/vertebra-mysql", editable = true }
