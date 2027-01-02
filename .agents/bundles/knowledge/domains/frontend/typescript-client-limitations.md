@@ -40,7 +40,7 @@ sources:
     title: "EventSource cursor reset and deduplication"
   - id: pkg-json
     resource: repo:js/vertebra-client/package.json
-    title: "Package manifest with 26 exports, peer dependencies, and zero runtime dependencies"
+    title: "Package manifest with 27 exports, peer dependencies, and zero runtime dependencies"
   - id: tsup-config
     resource: repo:js/vertebra-client/tsup.config.ts
     title: "ESM-only tsup build configuration with sourcemap disabled"
@@ -110,8 +110,11 @@ sources:
   - id: a2ui-store-ts
     resource: repo:js/vertebra-client/src/agent/a2ui/store.ts::A2UISurfaceStore
     title: "Bounded A2UI v1.0 surface state store with version and surface existence checks"
+  - id: ords-ts
+    resource: repo:js/vertebra-client/src/ords/index.ts::ORDSClient
+    title: "ORDS collection/duality client, QBE encoding, Arrow fetch, and structured ORDSError"
   - id: apex-ts
-    resource: repo:js/vertebra-client/src/apex/index.ts::ApexOfflineOutbox
+    resource: repo:js/vertebra-client/src/ords/apex.ts::ApexOfflineOutbox
     title: "APEX offline outbox BigInt HLC calculation, serialized flush with ApexConflictError, and regex island parser"
   - id: arrow-ts
     resource: repo:js/vertebra-client/src/arrow.ts::ArrowStreamClient
@@ -163,16 +166,16 @@ sources:
     title: "Vite virtual manifest plugin with abortable polling, route maps, and generateManifestTypes"
   - id: frontend-assets-py
     resource: repo:python/vertebra/framework/frontend/assets.py::FALLBACK_CLIENT_SUBPATHS
-    title: "Authoritative 24-entry @vertebra/client subpath export fallback table"
+    title: "Authoritative 27-entry @vertebra/client subpath export fallback table"
   - id: doc-bundler-sdk
     resource: repo:.agents/bundles/knowledge/domains/frontend/bundler-and-client-sdk.md
-    title: "Frontend domain guide aligned with all 24 @vertebra/client exports"
+    title: "Frontend domain guide aligned with all 27 @vertebra/client exports"
 ---
 
 # TypeScript Client SDK Limitations
 
 <!-- truth: start -->
-- `@vertebra/client` (zero runtime dependencies, ESM-only, `26` exports: `.` plus `25` subpaths including `./sse`, `./websocket`, and granular `./agent/{mcp,a2a,a2ui,stream,workflow}` entries) leaves MessagePack, Arrow decoding, and peer frameworks to callers, and `src/webmcp.ts` imports `./agent/mcp` directly so `dist/webmcp.js` tree-shakes unused agent modules [^pkg-json] [^tsup-config] [^webmcp-ts] [^frontend-assets-py] [^doc-bundler-sdk].
+- `@vertebra/client` (zero runtime dependencies, ESM-only, `27` exports: `.` plus `26` subpaths including `./ords`, `./ords/apex`, `./sse`, `./websocket`, and granular `./agent/{mcp,a2a,a2ui,stream,workflow,acp}` entries) leaves MessagePack, Arrow decoding, and peer frameworks to callers, and `src/webmcp.ts` imports `./agent/mcp` directly so `dist/webmcp.js` tree-shakes unused agent modules [^pkg-json] [^tsup-config] [^webmcp-ts] [^frontend-assets-py] [^doc-bundler-sdk].
 - `HttpClient` retries only replayable bodies on `GET`/`HEAD`, non-blank `Idempotency-Key`, or explicit `retry: true`, integrates optional `csrf`, and shares true-LRU `BoundedKeySet` (`1024` capacity) with `SseClient` and `WebSocketClient` [^client-ts] [^csrf-ts] [^lru-set-ts].
 - `ApexOfflineOutbox` is memory-only (`maxCapacity = 512`, FIFO eviction, serialized `flush()` with `ApexConflictError` on `409`/`412`), and `ApexRegion` parses `<vertebra-island>` tags with regexes without DOM mounting or hydration [^apex-ts].
 - `AgentStreamClient` supports `headers`, `credentials`, `csrf`, `timeoutMs`, and SSE metadata while omitting `tokenProvider`, auto-reconnect, and custom paths; `WorkflowLiveSubscriber` is read-only over its private `LiveStateClient` [^agent-stream-ts] [^agent-workflow-ts].
@@ -236,8 +239,9 @@ This chapter documents verified remaining support boundaries, intentional design
   - **Store and pointer limits**: `A2UISurfaceStore` enforces `maxSurfaces` (default `64`), `maxComponentsPerSurface` (default `1024`), `message.version === "1.0"`, `UNKNOWN_SURFACE` on unknown `deleteSurface`, and full pointer validation via `applyPointerUpdate`. It omits transport wiring, component deletion, schema prop validation, and `@checks` evaluation [^a2ui-store-ts] [^a2ui-pointer-ts].
   - **Renderer and payload limits**: `projectA2UISurface` enforces `MAX_PROJECTED_NODES = 4096` and `MAX_PROJECTED_DEPTH = 64` and excludes `@accessibility`, `@metadata`, and `@checks` via `STRUCTURAL_COMPONENT_KEYS`, while `resolveChildIds` omits `children.template`. `renderNodeToHtml` renders 9 static component types (`Text`, `Button`, `Metric`, `Card`, `Table`, `Form`, `TextField`, `Image`, `Divider`) without action, input, disabled, or placeholder attributes. `createA2UIActionPayload` does not inspect `sendDataModel` [^a2ui-render-ts] [^a2ui-types-ts] [^a2ui-pointer-ts].
 
-### APEX (`src/apex/index.ts`)
+### ORDS and APEX (`src/ords/index.ts`, `src/ords/apex.ts`)
 
+- **ORDS client boundaries**: `ORDSClient` (`src/ords/index.ts`) performs `fetch`-based QBE/pagination JSON queries, `Accept: application/vnd.apache.arrow.stream` binary fetches, CRUD with `If-Match`, and throws structured `ORDSError` without automatic OAuth2 token-endpoint exchange or bundled Arrow table decoding [^ords-ts].
 - **Outbox and bridge limits**: `ApexOfflineOutbox` supports serialized `flush(send)` raising `ApexConflictError` on HTTP `409`/`412`, and `ApexRegion` exposes `enqueueRowMutation` and `flush`. The outbox remains memory-only (no `localStorage`/`IndexedDB` persistence), hardcodes `maxCapacity = 512` outside `ApexRegionBridgeOptions`, evicts oldest entries via `shift()`, and coalesces only `set_item` mutations (not row mutations). `writePageItem` passes `displayValue = undefined`, and the 3-arg `dispatchDynamicAction` overload omits the `CustomEvent` fallback of the 4-arg overload [^apex-ts].
 - **Regex HTML parser**: `ApexRegion.parseIslands` parses `<vertebra-island ...>` tags with regular expressions (breaking on `>` inside attributes, unquoted attributes, comments, or scripts), decodes `&quot;`, `&#x27;`, `&#39;`, `&lt;`, `&gt;`, and `&amp;` (omitting `&apos;` and numeric entities), and turns `JSON.parse` failures into `props = {}`. Returns descriptors only without DOM mounting, hydration, or channel subscriptions [^apex-ts].
 
@@ -289,7 +293,7 @@ This chapter documents verified remaining support boundaries, intentional design
 
 ## Intentional Design Choices
 
-- **Zero runtime dependencies, ESM-only, optional peer frameworks**: `package.json` (`sideEffects: false`, `26` exports: `.` plus `25` subpaths) and `tsup.config.ts` (`sourcemap: false`, no CJS output) omit bundled MessagePack, Arrow decoders, and framework runtimes [^pkg-json] [^tsup-config]. React, Vue, Svelte, and Angular adapters share internal query/mutation controller helpers, and `webmcp.ts` imports `./agent/mcp` directly for tree-shaken bundles. Callers supply `LiveStateTransportCodec` and Arrow decoding [^live-ts] [^arrow-ts].
+- **Zero runtime dependencies, ESM-only, optional peer frameworks**: `package.json` (`sideEffects: false`, `27` exports: `.` plus `26` subpaths) and `tsup.config.ts` (`sourcemap: false`, no CJS output) omit bundled MessagePack, Arrow decoders, and framework runtimes [^pkg-json] [^tsup-config]. React, Vue, Svelte, and Angular adapters share internal query/mutation controller helpers, and `webmcp.ts` imports `./agent/mcp` directly for tree-shaken bundles. Callers supply `LiveStateTransportCodec` and Arrow decoding [^live-ts] [^arrow-ts].
 - **Fail-closed security defaults**:
   - `HttpClient` restricts managed bearer auth to HTTPS (or explicit `allowInsecureLoopback` on `localhost`, `127.0.0.1`, or `[::1]`), sets `credentials: "omit"` on bearer calls, defaults `redirect: "manual"`, and limits automatic 401 replay and retries to safe or explicitly idempotent calls [^client-ts].
   - `ACPClient` rejects JSON-RPC batches, defaults `clientCapabilities` to `fs=false` and `terminal=false`, enforces `wss://` (or loopback `ws://` with `allowInsecureLoopback`) and same-origin / `allowedOrigins` checks on `connectToken`, and cancels permission requests when `onPermissionRequest` is absent or throws [^acp-client-ts] [^acp-parsers-ts].
@@ -318,7 +322,7 @@ This chapter documents verified remaining support boundaries, intentional design
 
 This chapter covers source modules under `js/vertebra-client/src/`, `package.json`, `tsup.config.ts`, and cross-checked Python and Rust contracts. Generated and vendored directories (`node_modules/` and `dist/`) are excluded.
 
-[^pkg-json]: `js/vertebra-client/package.json`: Package manifest with 26 exports, peer dependencies, and zero runtime dependencies.
+[^pkg-json]: `js/vertebra-client/package.json`: Package manifest with 27 exports, peer dependencies, and zero runtime dependencies.
 [^tsup-config]: `js/vertebra-client/tsup.config.ts`: ESM-only tsup build configuration with sourcemap disabled.
 [^client-ts]: `js/vertebra-client/src/client/client.ts`: Core `HttpClient` replayable retry rules, CSRF wiring, timeout, `Retry-After`, and WebSocket lifecycle.
 [^lru-set-ts]: `js/vertebra-client/src/internal/lru_set.ts`: True LRU `BoundedKeySet` shared by SSE and WebSocket clients.
@@ -342,7 +346,8 @@ This chapter covers source modules under `js/vertebra-client/src/`, `package.jso
 [^a2ui-pointer-ts]: `js/vertebra-client/src/agent/a2ui/pointer.ts`: Validated JSON Pointer mutator and A2UI action payload builder.
 [^a2ui-render-ts]: `js/vertebra-client/src/agent/a2ui/render.ts`: A2UI URL sanitizer, bounded projection walker, and 9-component static HTML renderer.
 [^a2ui-store-ts]: `js/vertebra-client/src/agent/a2ui/store.ts`: Bounded A2UI v1.0 surface state store with version and surface existence checks.
-[^apex-ts]: `js/vertebra-client/src/apex/index.ts`: `ApexOfflineOutbox` BigInt HLC calculation, serialized `flush` with `ApexConflictError`, and regex island parser.
+[^ords-ts]: `js/vertebra-client/src/ords/index.ts`: `ORDSClient`, `encodeOrdsQbe`, Arrow stream fetch, and structured `ORDSError`.
+[^apex-ts]: `js/vertebra-client/src/ords/apex.ts`: `ApexOfflineOutbox` BigInt HLC calculation, serialized `flush` with `ApexConflictError`, and regex island parser.
 [^arrow-ts]: `js/vertebra-client/src/arrow.ts`: `ArrowStreamClient` byte fetcher and streaming chunk iterator with 6-byte `ARROW1` magic check.
 [^csrf-ts]: `js/vertebra-client/src/csrf.ts`: CSRF fetch helper, `currentOrigin` override, and foreign `Request` normalization.
 [^live-ts]: `js/vertebra-client/src/live/index.ts`: Binary delta `LiveStateClient` with collision detection, `syncMark` tracking, and bounded offline queue.
@@ -359,8 +364,8 @@ This chapter covers source modules under `js/vertebra-client/src/`, `package.jso
 [^angular-ts]: `js/vertebra-client/src/angular/index.ts`: Angular `provideVertebra`, `provideQueryCache`, `ClientService`, signal query/mutation, and realtime helpers.
 [^htmx-ts]: `js/vertebra-client/src/htmx/index.ts`: HTMX 2 document event integration with standalone `HtmxConfig` and CSRF header helper.
 [^vite-ts]: `js/vertebra-client/src/vite/index.ts`: Vite virtual manifest plugin with abortable polling, route maps, and `generateManifestTypes`.
-[^frontend-assets-py]: `python/vertebra/framework/frontend/assets.py`: Authoritative 24-entry `@vertebra/client` subpath export fallback table.
-[^doc-bundler-sdk]: `.agents/bundles/knowledge/domains/frontend/bundler-and-client-sdk.md`: Frontend domain guide aligned with all 26 `@vertebra/client` exports.
+[^frontend-assets-py]: `python/vertebra/framework/frontend/assets.py`: Authoritative 27-entry `@vertebra/client` subpath export fallback table.
+[^doc-bundler-sdk]: `.agents/bundles/knowledge/domains/frontend/bundler-and-client-sdk.md`: Frontend domain guide aligned with all 27 `@vertebra/client` exports.
 [^sse-cursor-tests]: `js/vertebra-client/tests/sse.test.ts` — EventSource cursor reset and deduplication.
 [^sse-parser-tests]: `js/vertebra-client/tests/sse_events.test.ts` — Response validation and chunk boundaries.
 [^react-suspense-tests]: `js/vertebra-client/tests/react-suspense.test.tsx` — Cancellation with shared Suspense and cache subscribers.

@@ -1,11 +1,11 @@
-"""ORDS REST catalog and Oracle 26ai JSON Relational Duality View OpenAPI/MCP generator."""
+"""Oracle ORDS HTTP client, pluggable auth providers, structured errors, and OpenAPI/MCP synthesis."""
 
 import copy
 import re
 import threading
 import urllib.parse
-from collections.abc import Callable
-from typing import Any, Protocol
+from collections.abc import Callable, Mapping
+from typing import Any
 
 import msgspec
 
@@ -13,17 +13,35 @@ from vertebra.agent.a2a.models import AgentSkill
 from vertebra.agent.core.context import AgentContext
 from vertebra.agent.core.schema import Tool
 from vertebra.agent.mcp.models import ResourceEntry
+from vertebra.extensions.ords.duality import DualityViewMCPHandler, DualityViewSpec
+from vertebra.extensions.ords.http import (
+    DefaultAsyncHttpORDSTransport,
+    ORDSAuthProvider,
+    ORDSBearerAuth,
+    ORDSCustomHeaderAuth,
+    ORDSError,
+    ORDSOAuth2ClientCredentialsAuth,
+    ORDSTransportProtocol,
+    encode_path_segment,
+    merge_headers_ci,
+    resolve_transport,
+    send_with_auth_retry,
+    validate_headers_mapping,
+)
 from vertebra.telemetry.genai import inject_w3c_trace_context
-from vertebra.utils.http_client import AsyncHttpClient, AsyncHttpRequester
+from vertebra.utils.http_client import AsyncHttpRequester
 from vertebra.utils.json_pointer import resolve_json_pointer
 from vertebra.utils.serializers import decode_json, encode_json_bytes
 
 __all__ = (
-    "ApexOpenAPIGenerator",
-    "DualityViewMCPHandler",
-    "DualityViewSpec",
+    "ORDSAuthProvider",
+    "ORDSBearerAuth",
+    "ORDSCustomHeaderAuth",
     "ORDSEndpointSpec",
+    "ORDSError",
     "ORDSMCPSynthesizer",
+    "ORDSOAuth2ClientCredentialsAuth",
+    "ORDSOpenAPIGenerator",
     "ORDSTransportProtocol",
 )
 
@@ -35,13 +53,466 @@ _BODY_METHODS = frozenset({"POST", "PUT", "PATCH"})
 _HTTP_OPERATION_KEYS = frozenset({"get", "put", "post", "delete", "options", "head", "patch", "trace"})
 
 
-def _encode_path_segment(value: Any, *, name: str) -> str:
-    if value is None or isinstance(value, bool):
-        raise ValueError(f"ORDS path parameter {name!r} must be a non-empty value")
-    raw = str(value)
-    if not raw or raw in (".", ".."):
-        raise ValueError(f"Invalid ORDS path segment for {name!r}")
-    return urllib.parse.quote(raw, safe="", encoding="utf-8")
+class ORDSEndpointSpec(msgspec.Struct, frozen=True, kw_only=True):
+    """Metadata for an Oracle REST Data Services (ORDS) endpoint."""
+
+    module_name: str
+    uri_template: str
+    method: str
+    operation_id: str
+    description: str = ""
+    parameters: dict[str, Any] = msgspec.field(default_factory=dict)
+    input_schema: dict[str, Any] = msgspec.field(default_factory=dict)
+    query_params: tuple[str, ...] = ()
+
+
+class ORDSMCPSynthesizer:
+    """Synthesizes executable Tool and ResourceEntry objects from ORDS and Duality View specs."""
+
+    __slots__ = ("_owned_transport", "auth_provider", "default_headers", "generator", "transport")
+
+    def __init__(
+        self,
+        generator: "ORDSOpenAPIGenerator",
+        transport: ORDSTransportProtocol | None = None,
+        *,
+        http_client: AsyncHttpRequester | None = None,
+        auth_provider: ORDSAuthProvider | None = None,
+        default_headers: Mapping[str, str] | None = None,
+    ) -> None:
+        """Initialize an ORDS MCP synthesizer with transport, optional auth provider, and default headers."""
+        self.generator = generator
+        self.transport, self._owned_transport = resolve_transport(transport, http_client)
+        self.auth_provider = auth_provider
+        self.default_headers: dict[str, str] = validate_headers_mapping(default_headers)
+
+    async def aclose(self) -> None:
+        """Close any internally owned HTTP client."""
+        if self._owned_transport is not None:
+            self._owned_transport.close()
+
+    def build_tools(self) -> list[Tool]:
+        """Construct executable Tool instances for all registered endpoints and duality views."""
+        base_url = self.generator.base_ords_url
+        tools: list[Tool] = []
+        for ep in self.generator.endpoints:
+            ep_method = ep.method.upper()
+            declared = set(_extract_path_param_names(ep.uri_template)) | set(ep.query_params)
+            if isinstance(raw_props := ep.input_schema.get("properties"), dict):
+                declared.update(raw_props.keys())
+            tools.append(
+                Tool(
+                    name=ep.operation_id,
+                    description=ep.description or f"{ep_method} {ep.uri_template}",
+                    fn=self._make_endpoint_fn(base_url, ep, ep_method, frozenset(declared), frozenset(ep.query_params)),
+                    input_schema=ep.input_schema or ep.parameters or {"type": "object", "properties": {}},
+                    requires_confirmation=ep_method not in _READ_ONLY_METHODS,
+                )
+            )
+        for dv in self.generator.duality_views:
+            handler = DualityViewMCPHandler(
+                base_url,
+                dv,
+                transport=self.transport,
+                auth_provider=self.auth_provider,
+                default_headers=self.default_headers,
+            )
+            tools.append(
+                Tool(
+                    name=f"duality_{dv.view_name.lower()}",
+                    description=(
+                        f"Oracle 26ai JSON Relational Duality View {dv.view_name} "
+                        f"over {dv.root_table} (ETag optimistic concurrency: {dv.etag_checked})"
+                    ),
+                    fn=self._make_duality_fn(handler),
+                    input_schema=copy.deepcopy(dv.json_schema) if dv.json_schema else self._default_duality_schema(),
+                    requires_confirmation=True,
+                )
+            )
+        return tools
+
+    def build_resources(self) -> list[ResourceEntry]:
+        """Construct ResourceEntry descriptors for all registered duality views."""
+        resources: list[ResourceEntry] = []
+        for dv in self.generator.duality_views:
+            payload = encode_json_bytes(
+                {
+                    "viewName": dv.view_name,
+                    "rootTable": dv.root_table,
+                    "schemaName": dv.schema_name,
+                    "etagChecked": dv.etag_checked,
+                    "schema": dv.json_schema,
+                }
+            ).decode("utf-8")
+
+            async def _dv_reader(_text: str = payload) -> str:
+                return _text
+
+            resources.append(
+                ResourceEntry(
+                    uri=f"ords://duality/{dv.view_name.lower()}",
+                    name=dv.view_name,
+                    description=f"Oracle 26ai Duality View {dv.view_name} over {dv.root_table}",
+                    mimeType="application/json",
+                    reader=_dv_reader,
+                )
+            )
+        return resources
+
+    def _make_endpoint_fn(
+        self,
+        base_url: str,
+        endpoint: ORDSEndpointSpec,
+        method: str,
+        declared_names: frozenset[str],
+        declared_query_params: frozenset[str],
+    ) -> Callable[..., Any]:
+        async def _endpoint_fn(*, _vertebra_context: AgentContext | None = None, **kwargs: Any) -> Any:
+            resolved_context: Any = _vertebra_context
+            if resolved_context is None and "context" in kwargs:
+                candidate = kwargs["context"]
+                if isinstance(candidate, AgentContext) or (
+                    "context" not in declared_names and hasattr(candidate, "trace_context")
+                ):
+                    resolved_context = kwargs.pop("context")
+
+            rendered_path, used_path = _render_ords_path(endpoint.uri_template, kwargs)
+            query_params: dict[str, Any] = {}
+            body_data: dict[str, Any] = {}
+            for k, v in kwargs.items():
+                if k in used_path:
+                    continue
+                if k in declared_query_params or method not in _BODY_METHODS:
+                    query_params[k] = v
+                else:
+                    body_data[k] = v
+
+            url = f"{base_url}{rendered_path}"
+            if query_params:
+                url = f"{url}?{urllib.parse.urlencode(query_params, doseq=True)}"
+            base_headers = merge_headers_ci(
+                {"Content-Type": "application/json", "Accept": "application/json"},
+                self.default_headers,
+            )
+            if resolved_context is not None and getattr(resolved_context, "trace_context", None) is not None:
+                inject_w3c_trace_context(resolved_context.trace_context, headers=base_headers)
+            body_bytes = encode_json_bytes(body_data) if method in _BODY_METHODS else None
+            _, resp_body = await send_with_auth_retry(
+                self.transport,
+                method,
+                url,
+                base_headers,
+                body=body_bytes,
+                auth_provider=self.auth_provider,
+            )
+            return decode_json(resp_body) if resp_body else {}
+
+        return _endpoint_fn
+
+    @staticmethod
+    def _make_duality_fn(handler: DualityViewMCPHandler) -> Callable[..., Any]:
+        async def _dv_fn(
+            id: str | int | None = None,
+            document: dict[str, Any] | None = None,
+            etag: str | None = None,
+            operation: str | None = None,
+            q: Mapping[str, Any] | str | None = None,
+            limit: int | None = None,
+            offset: int | None = None,
+            order_by: str | None = None,
+            *,
+            context: AgentContext | None = None,
+            **_kwargs: Any,
+        ) -> Any:
+            resolved_op = operation.lower().strip() if isinstance(operation, str) and operation.strip() else None
+            if resolved_op == "list":
+                return await handler.list_documents(q=q, limit=limit, offset=offset, order_by=order_by, context=context)
+            if resolved_op == "get":
+                if id is None:
+                    raise ValueError("ORDS path parameter 'id' must be a non-empty value")
+                return await handler.get_document(id, context=context)
+            if resolved_op == "create":
+                if document is None:
+                    raise ValueError("Duality view create operation requires 'document'")
+                return await handler.create_document(document, context=context)
+            if resolved_op == "update":
+                if id is None:
+                    raise ValueError("ORDS path parameter 'id' must be a non-empty value")
+                if document is None:
+                    raise ValueError("Duality view update operation requires 'document'")
+                return await handler.put_document(id, document, etag=etag, context=context)
+            if resolved_op == "delete":
+                if id is None:
+                    raise ValueError("ORDS path parameter 'id' must be a non-empty value")
+                return await handler.delete_document(id, etag=etag, context=context)
+            if resolved_op is not None:
+                raise ValueError(f"Unsupported duality view operation: {operation!r}")
+
+            if document is not None:
+                if id is not None and id != "":
+                    return await handler.put_document(id, document, etag=etag, context=context)
+                return await handler.create_document(document, context=context)
+            if id is not None and id != "":
+                return await handler.get_document(id, context=context)
+            if any(param is not None for param in (q, limit, offset, order_by)):
+                return await handler.list_documents(q=q, limit=limit, offset=offset, order_by=order_by, context=context)
+            return {"view": handler.spec.view_name, "root_table": handler.spec.root_table}
+
+        return _dv_fn
+
+    @staticmethod
+    def _default_duality_schema() -> dict[str, Any]:
+        """Return a fresh default JSON schema dictionary for a duality view tool."""
+        return {
+            "type": "object",
+            "properties": {
+                "operation": {
+                    "type": "string",
+                    "enum": ["list", "get", "create", "update", "delete"],
+                    "description": "Duality view CRUD operation",
+                },
+                "id": {"type": "string", "description": "Document identifier"},
+                "document": {"type": "object", "description": "Document payload for creates or updates"},
+                "etag": {"type": "string", "description": "Optimistic concurrency ETag"},
+                "q": {"description": "ORDS QBE filter object or JSON string for list operations"},
+                "limit": {"type": "integer", "description": "Page size limit for list operations"},
+                "offset": {"type": "integer", "description": "Page offset for list operations"},
+                "order_by": {"type": "string", "description": "ORDS orderBy specification for list operations"},
+            },
+        }
+
+
+class ORDSOpenAPIGenerator:
+    """Compiles ORDS OpenAPI 3.0 catalogs and 26ai Duality Views into MCP tools and A2A skills."""
+
+    __slots__ = (
+        "_closed",
+        "_default_transport",
+        "_duality_views",
+        "_endpoints",
+        "_transport_lock",
+        "auth_provider",
+        "base_ords_url",
+        "default_headers",
+    )
+
+    def __init__(
+        self,
+        base_ords_url: str,
+        *,
+        auth_provider: ORDSAuthProvider | None = None,
+        default_headers: Mapping[str, str] | None = None,
+    ) -> None:
+        """Initialize an ORDS OpenAPI generator with base URL and optional auth provider."""
+        self.base_ords_url = base_ords_url.rstrip("/")
+        self.auth_provider = auth_provider
+        self.default_headers: dict[str, str] = validate_headers_mapping(default_headers)
+        self._endpoints: list[ORDSEndpointSpec] = []
+        self._duality_views: list[DualityViewSpec] = []
+        self._default_transport: DefaultAsyncHttpORDSTransport | None = None
+        self._transport_lock = threading.Lock()
+        self._closed = False
+
+    @property
+    def endpoints(self) -> tuple[ORDSEndpointSpec, ...]:
+        """Registered ORDS endpoint specifications."""
+        return tuple(self._endpoints)
+
+    @property
+    def duality_views(self) -> tuple[DualityViewSpec, ...]:
+        """Registered Oracle 26ai JSON Relational Duality View specifications."""
+        return tuple(self._duality_views)
+
+    async def aclose(self) -> None:
+        """Close the generator's lazily created default ORDS transport."""
+        with self._transport_lock:
+            if self._closed:
+                return
+            self._closed = True
+            transport = self._default_transport
+        if transport is not None:
+            transport.close()
+
+    def register_endpoint(self, spec: ORDSEndpointSpec) -> None:
+        """Register an ORDS REST endpoint specification."""
+        self._endpoints.append(spec)
+
+    def register_duality_view(self, spec: DualityViewSpec) -> None:
+        """Register an Oracle 26ai JSON Relational Duality View specification."""
+        self._duality_views.append(spec)
+
+    def load_ords_openapi(self, module_name: str, openapi_doc: dict[str, Any]) -> list[ORDSEndpointSpec]:
+        """Parse an ORDS OpenAPI 3.0 document and register discovered endpoints atomically."""
+        discovered: list[ORDSEndpointSpec] = []
+        paths = openapi_doc.get("paths", {})
+        if not isinstance(paths, dict):
+            return discovered
+
+        for path_template, raw_operations in paths.items():
+            operations = _resolve_top_level_ref(raw_operations, openapi_doc)
+            if not isinstance(operations, dict):
+                continue
+            raw_path_params = operations.get("parameters", [])
+            if not isinstance(raw_path_params, list):
+                raise ValueError(f"Path parameters for {path_template!r} must be a list")
+
+            for method_name, raw_op_data in operations.items():
+                if method_name == "parameters" or method_name.lower() not in _HTTP_OPERATION_KEYS:
+                    continue
+                op_data = _resolve_top_level_ref(raw_op_data, openapi_doc)
+                if not isinstance(op_data, dict):
+                    continue
+                discovered.append(
+                    self._parse_operation(
+                        module_name, path_template, method_name, raw_path_params, op_data, openapi_doc
+                    )
+                )
+
+        self._endpoints.extend(discovered)
+        return discovered
+
+    def to_mcp_tools(
+        self,
+        transport: ORDSTransportProtocol | None = None,
+        *,
+        auth_provider: ORDSAuthProvider | None = None,
+        default_headers: Mapping[str, str] | None = None,
+    ) -> list[Tool]:
+        """Convert registered ORDS endpoints and Duality Views into executable MCP tools."""
+        resolved_transport = transport if transport is not None else self._get_default_transport()
+        merged_headers = merge_headers_ci(self.default_headers, validate_headers_mapping(default_headers))
+        return ORDSMCPSynthesizer(
+            self,
+            transport=resolved_transport,
+            auth_provider=auth_provider if auth_provider is not None else self.auth_provider,
+            default_headers=merged_headers,
+        ).build_tools()
+
+    def to_mcp_resources(self, transport: ORDSTransportProtocol | None = None) -> list[ResourceEntry]:
+        """Convert registered Duality Views into static MCP ResourceEntry descriptors."""
+        resolved_transport = transport if transport is not None else self._get_default_transport()
+        return ORDSMCPSynthesizer(self, transport=resolved_transport).build_resources()
+
+    def to_a2a_skills(self) -> list[AgentSkill]:
+        """Convert registered ORDS endpoints and Duality Views into A2A agent skills."""
+        return [
+            *(
+                AgentSkill(
+                    id=ep.operation_id,
+                    name=ep.operation_id,
+                    description=ep.description or f"ORDS {ep.method} {ep.uri_template}",
+                    tags=("oracle", "ords", ep.module_name),
+                )
+                for ep in self._endpoints
+            ),
+            *(
+                AgentSkill(
+                    id=f"duality_{dv.view_name.lower()}",
+                    name=dv.view_name,
+                    description=f"Duality view over {dv.root_table}",
+                    tags=("oracle", "26ai", "duality-view"),
+                )
+                for dv in self._duality_views
+            ),
+        ]
+
+    def _get_default_transport(self) -> DefaultAsyncHttpORDSTransport:
+        if self._closed:
+            raise RuntimeError("ORDSOpenAPIGenerator default transport is closed")
+        transport = self._default_transport
+        if transport is None:
+            with self._transport_lock:
+                if self._closed:
+                    raise RuntimeError("ORDSOpenAPIGenerator default transport is closed")
+                transport = self._default_transport
+                if transport is None:
+                    transport = DefaultAsyncHttpORDSTransport()
+                    self._default_transport = transport
+        return transport
+
+    @staticmethod
+    def _parse_operation(
+        module_name: str,
+        path_template: str,
+        method_name: str,
+        raw_path_params: list[Any],
+        op_data: dict[str, Any],
+        openapi_doc: dict[str, Any],
+    ) -> ORDSEndpointSpec:
+        op_id = str(
+            op_data.get(
+                "operationId", f"{module_name}_{method_name.lower()}_{path_template.strip('/').replace('/', '_')}"
+            )
+        )
+        raw_op_params = op_data.get("parameters", [])
+        if not isinstance(raw_op_params, list):
+            raise ValueError(f"Operation parameters for {op_id!r} must be a list")
+
+        merged_params: dict[tuple[str, str], dict[str, Any]] = {}
+        for raw_param in (*raw_path_params, *raw_op_params):
+            resolved = _resolve_node(raw_param, openapi_doc)
+            if not isinstance(resolved, dict) or "name" not in resolved:
+                raise ValueError(f"Invalid OpenAPI parameter definition in {op_id!r}")
+            merged_params[(str(resolved.get("in", "query")), str(resolved["name"]))] = resolved
+
+        props: dict[str, Any] = {}
+        required_fields: dict[str, None] = {}
+        query_param_names: list[str] = []
+
+        for (p_in, p_name), param_obj in merged_params.items():
+            if p_name in props:
+                raise ValueError(f"Ambiguous parameter name collision for {p_name!r} in {op_id!r}")
+            param_schema = param_obj.get("schema", {"type": "string"})
+            if not isinstance(param_schema, dict):
+                raise ValueError(f"Parameter schema for {p_name!r} in {op_id!r} must be an object")
+            props[p_name] = param_schema
+            if p_in == "query":
+                query_param_names.append(p_name)
+            if param_obj.get("required") or p_in == "path":
+                required_fields[p_name] = None
+
+        for template_param in _extract_path_param_names(path_template):
+            props.setdefault(template_param, {"type": "string"})
+            required_fields[template_param] = None
+
+        resolved_req_body: dict[str, Any] = {}
+        if op_data.get("requestBody") is not None:
+            rb = _resolve_node(op_data["requestBody"], openapi_doc)
+            if not isinstance(rb, dict):
+                raise ValueError(f"requestBody for {op_id!r} must resolve to an object")
+            resolved_req_body = rb
+            content = rb.get("content", {})
+            json_content = content.get("application/json") if isinstance(content, dict) else None
+            body_schema = json_content.get("schema") if isinstance(json_content, dict) else None
+            if isinstance(body_schema, dict) and "properties" in body_schema:
+                body_props = body_schema["properties"]
+                if not isinstance(body_props, dict):
+                    raise ValueError(f"requestBody properties for {op_id!r} must be an object")
+                for body_key, body_val in body_props.items():
+                    if body_key in props:
+                        raise ValueError(
+                            f"Ambiguous collision between parameter and requestBody property {body_key!r} in {op_id!r}"
+                        )
+                    props[body_key] = body_val
+                if isinstance(body_required := body_schema.get("required"), list):
+                    for req_field in body_required:
+                        if isinstance(req_field, str):
+                            required_fields[req_field] = None
+
+        input_schema: dict[str, Any] = {"type": "object", "properties": props}
+        if required_fields:
+            input_schema["required"] = list(required_fields)
+
+        return ORDSEndpointSpec(
+            module_name=module_name,
+            uri_template=path_template,
+            method=method_name.upper(),
+            operation_id=op_id,
+            description=str(op_data.get("summary") or op_data.get("description") or ""),
+            parameters=resolved_req_body,
+            input_schema=input_schema,
+            query_params=tuple(query_param_names),
+        )
 
 
 def _extract_path_param_names(uri_template: str) -> tuple[str, ...]:
@@ -62,7 +533,7 @@ def _render_ords_path(uri_template: str, kwargs: dict[str, Any]) -> tuple[str, s
             param_name = match.group(1)
             if param_name not in kwargs:
                 raise ValueError(f"Missing required ORDS path parameter: {param_name!r}")
-            rendered.append(_encode_path_segment(kwargs[param_name], name=param_name))
+            rendered.append(encode_path_segment(kwargs[param_name], name=param_name))
             used.add(param_name)
         else:
             rendered.append(segment)
@@ -210,501 +681,3 @@ def _resolve_top_level_ref(node: Any, doc: dict[str, Any]) -> Any:
             raise ValueError(f"$ref {ref!r} with sibling keywords must resolve to an object")
         current = {**target, **{key: val for key, val in current.items() if key != "$ref"}}
     return current
-
-
-class ORDSTransportProtocol(Protocol):
-    """Protocol for sending HTTP requests to an Oracle REST Data Services (ORDS) endpoint."""
-
-    async def send_request(
-        self, method: str, url: str, headers: dict[str, str], body: bytes | None = None
-    ) -> tuple[int, dict[str, str], bytes]:
-        """Dispatch HTTP request and return (status_code, headers, body_bytes)."""
-        ...
-
-
-class ORDSEndpointSpec(msgspec.Struct, frozen=True, kw_only=True):
-    """Metadata for an Oracle REST Data Services (ORDS) endpoint."""
-
-    module_name: str
-    uri_template: str
-    method: str
-    operation_id: str
-    description: str = ""
-    parameters: dict[str, Any] = msgspec.field(default_factory=dict)
-    input_schema: dict[str, Any] = msgspec.field(default_factory=dict)
-    query_params: tuple[str, ...] = ()
-
-
-class DualityViewSpec(msgspec.Struct, frozen=True, kw_only=True):
-    """Metadata for an Oracle 26ai JSON Relational Duality View."""
-
-    view_name: str
-    root_table: str
-    etag_checked: bool = True
-    json_schema: dict[str, Any] = msgspec.field(default_factory=dict)
-
-
-class _DefaultAsyncHttpORDSTransport:
-    """Default ORDS HTTP transport backed by ``AsyncHttpRequester``."""
-
-    __slots__ = ("_client", "_client_lock", "_closed", "_owns_client", "_timeout_s")
-
-    def __init__(self, client: AsyncHttpRequester | None = None, *, timeout_s: float = 30.0) -> None:
-        self._client: AsyncHttpRequester | None = client
-        self._client_lock = threading.Lock()
-        self._owns_client = client is None
-        self._closed = False
-        self._timeout_s = timeout_s
-
-    async def send_request(
-        self, method: str, url: str, headers: dict[str, str], body: bytes | None = None
-    ) -> tuple[int, dict[str, str], bytes]:
-        """Dispatch an ORDS HTTP request via ``AsyncHttpRequester``."""
-        if self._closed:
-            raise RuntimeError("ORDS HTTP transport is closed")
-        client = self._client
-        if client is None:
-            with self._client_lock:
-                if self._closed:
-                    raise RuntimeError("ORDS HTTP transport is closed")
-                client = self._client
-                if client is None:
-                    client = AsyncHttpClient(follow_redirects=False)
-                    self._client = client
-        resp = await client.request(method, url, headers=headers, body=body, timeout_s=self._timeout_s)
-        return (int(resp.status), dict(resp.headers), bytes(resp.content))
-
-    def close(self) -> None:
-        """Close the internally created ``AsyncHttpClient`` if owned."""
-        with self._client_lock:
-            if not self._owns_client or self._closed:
-                return
-            self._closed = True
-            client = self._client
-        if client is not None:
-            close_fn = getattr(client, "close", None)
-            if callable(close_fn) and not getattr(client, "closed", False):
-                close_fn()
-
-
-def _resolve_transport(
-    transport: ORDSTransportProtocol | None,
-    http_client: AsyncHttpRequester | None,
-) -> tuple[ORDSTransportProtocol, _DefaultAsyncHttpORDSTransport | None]:
-    if transport is not None:
-        return transport, None
-    created = _DefaultAsyncHttpORDSTransport(client=http_client)
-    return created, created
-
-
-class DualityViewMCPHandler:
-    """Handles CRUD operations over Oracle 26ai JSON Relational Duality Views with ETag checks."""
-
-    __slots__ = ("_owned_transport", "base_url", "spec", "transport")
-
-    def __init__(
-        self,
-        base_url: str,
-        spec: DualityViewSpec,
-        transport: ORDSTransportProtocol | None = None,
-        *,
-        http_client: AsyncHttpRequester | None = None,
-    ) -> None:
-        self.base_url = base_url.rstrip("/")
-        self.spec = spec
-        self.transport, self._owned_transport = _resolve_transport(transport, http_client)
-
-    async def aclose(self) -> None:
-        """Close any internally owned HTTP client."""
-        if self._owned_transport is not None:
-            self._owned_transport.close()
-
-    async def get_document(self, id: str | int, context: Any = None) -> dict[str, Any]:
-        """Fetch a duality view document by its root key."""
-        return await self._request_document("GET", id, {"Accept": "application/json"}, context=context)
-
-    async def put_document(
-        self, id: str | int, document: dict[str, Any], etag: str | None = None, context: Any = None
-    ) -> dict[str, Any]:
-        """Update a duality view document with optimistic concurrency ETag enforcement."""
-        headers: dict[str, str] = {"Content-Type": "application/json"}
-        if self.spec.etag_checked:
-            if not isinstance(etag, str) or not etag.strip() or etag.strip() == "*":
-                raise ValueError(f"Nonblank non-wildcard ETag is required for duality view {self.spec.view_name!r}")
-            headers["If-Match"] = etag.strip()
-        return await self._request_document("PUT", id, headers, body=encode_json_bytes(document), context=context)
-
-    async def _request_document(
-        self, method: str, id: str | int, headers: dict[str, str], *, body: bytes | None = None, context: Any = None
-    ) -> dict[str, Any]:
-        encoded_view = _encode_path_segment(self.spec.view_name, name="view_name")
-        encoded_id = _encode_path_segment(id, name="id")
-        if context is not None and getattr(context, "trace_context", None) is not None:
-            inject_w3c_trace_context(context.trace_context, headers=headers)
-        url = f"{self.base_url}/duality/{encoded_view}/{encoded_id}"
-        status, _, resp_body = await self.transport.send_request(method, url, headers, body=body)
-        if not 200 <= status < 300:
-            raise RuntimeError(f"ORDS Duality View {method} returned HTTP {status}")
-        if not resp_body:
-            return {}
-        res = decode_json(resp_body)
-        return dict(res) if isinstance(res, dict) else {"data": res}
-
-
-class ORDSMCPSynthesizer:
-    """Synthesizes executable Tool and ResourceEntry objects from ORDS and Duality View specs."""
-
-    __slots__ = ("_owned_transport", "generator", "transport")
-
-    def __init__(
-        self,
-        generator: "ApexOpenAPIGenerator",
-        transport: ORDSTransportProtocol | None = None,
-        *,
-        http_client: AsyncHttpRequester | None = None,
-    ) -> None:
-        self.generator = generator
-        self.transport, self._owned_transport = _resolve_transport(transport, http_client)
-
-    async def aclose(self) -> None:
-        """Close any internally owned HTTP client."""
-        if self._owned_transport is not None:
-            self._owned_transport.close()
-
-    def build_tools(self) -> list[Tool]:
-        """Construct executable Tool instances for all registered endpoints and duality views."""
-        base_url = self.generator.base_ords_url
-        tools: list[Tool] = []
-        for ep in self.generator.endpoints:
-            ep_method = ep.method.upper()
-            declared = set(_extract_path_param_names(ep.uri_template)) | set(ep.query_params)
-            if isinstance(raw_props := ep.input_schema.get("properties"), dict):
-                declared.update(raw_props.keys())
-            tools.append(
-                Tool(
-                    name=ep.operation_id,
-                    description=ep.description or f"{ep_method} {ep.uri_template}",
-                    fn=self._make_endpoint_fn(base_url, ep, ep_method, frozenset(declared), frozenset(ep.query_params)),
-                    input_schema=ep.input_schema or ep.parameters or {"type": "object", "properties": {}},
-                    requires_confirmation=ep_method not in _READ_ONLY_METHODS,
-                )
-            )
-        for dv in self.generator.duality_views:
-            handler = DualityViewMCPHandler(base_url, dv, transport=self.transport)
-            tools.append(
-                Tool(
-                    name=f"duality_{dv.view_name.lower()}",
-                    description=(
-                        f"Oracle 26ai JSON Relational Duality View {dv.view_name} "
-                        f"over {dv.root_table} (ETag optimistic concurrency: {dv.etag_checked})"
-                    ),
-                    fn=self._make_duality_fn(handler),
-                    input_schema=copy.deepcopy(dv.json_schema) if dv.json_schema else self._default_duality_schema(),
-                    requires_confirmation=True,
-                )
-            )
-        return tools
-
-    def build_resources(self) -> list[ResourceEntry]:
-        """Construct ResourceEntry descriptors for all registered duality views."""
-        resources: list[ResourceEntry] = []
-        for dv in self.generator.duality_views:
-            payload = encode_json_bytes(
-                {
-                    "viewName": dv.view_name,
-                    "rootTable": dv.root_table,
-                    "etagChecked": dv.etag_checked,
-                    "schema": dv.json_schema,
-                }
-            ).decode("utf-8")
-
-            async def _dv_reader(_text: str = payload) -> str:
-                return _text
-
-            resources.append(
-                ResourceEntry(
-                    uri=f"ords://duality/{dv.view_name.lower()}",
-                    name=dv.view_name,
-                    description=f"Oracle 26ai Duality View {dv.view_name} over {dv.root_table}",
-                    mimeType="application/json",
-                    reader=_dv_reader,
-                )
-            )
-        return resources
-
-    def _make_endpoint_fn(
-        self,
-        base_url: str,
-        endpoint: ORDSEndpointSpec,
-        method: str,
-        declared_names: frozenset[str],
-        declared_query_params: frozenset[str],
-    ) -> Callable[..., Any]:
-        async def _endpoint_fn(*, _vertebra_context: AgentContext | None = None, **kwargs: Any) -> Any:
-            resolved_context: Any = _vertebra_context
-            if resolved_context is None and "context" in kwargs:
-                candidate = kwargs["context"]
-                if isinstance(candidate, AgentContext) or (
-                    "context" not in declared_names and hasattr(candidate, "trace_context")
-                ):
-                    resolved_context = kwargs.pop("context")
-
-            rendered_path, used_path = _render_ords_path(endpoint.uri_template, kwargs)
-            query_params: dict[str, Any] = {}
-            body_data: dict[str, Any] = {}
-            for k, v in kwargs.items():
-                if k in used_path:
-                    continue
-                if k in declared_query_params or method not in _BODY_METHODS:
-                    query_params[k] = v
-                else:
-                    body_data[k] = v
-
-            url = f"{base_url}{rendered_path}"
-            if query_params:
-                url = f"{url}?{urllib.parse.urlencode(query_params, doseq=True)}"
-            headers: dict[str, str] = {"Content-Type": "application/json", "Accept": "application/json"}
-            if resolved_context is not None and getattr(resolved_context, "trace_context", None) is not None:
-                inject_w3c_trace_context(resolved_context.trace_context, headers=headers)
-            body_bytes = encode_json_bytes(body_data) if method in _BODY_METHODS else None
-            status, _, resp_body = await self.transport.send_request(method, url, headers, body=body_bytes)
-            if not 200 <= status < 300:
-                raise RuntimeError(f"ORDS request {method} returned HTTP {status}")
-            return decode_json(resp_body) if resp_body else {}
-
-        return _endpoint_fn
-
-    @staticmethod
-    def _make_duality_fn(handler: DualityViewMCPHandler) -> Callable[..., Any]:
-        async def _dv_fn(
-            id: str | int | None = None,
-            document: dict[str, Any] | None = None,
-            etag: str | None = None,
-            *,
-            context: AgentContext | None = None,
-            **_kwargs: Any,
-        ) -> Any:
-            if document is not None:
-                if id is None:
-                    raise ValueError("ORDS path parameter 'id' must be a non-empty value")
-                return await handler.put_document(id, document, etag=etag, context=context)
-            if id is not None and id != "":
-                return await handler.get_document(id, context=context)
-            return {"view": handler.spec.view_name, "root_table": handler.spec.root_table}
-
-        return _dv_fn
-
-    @staticmethod
-    def _default_duality_schema() -> dict[str, Any]:
-        """Return a fresh default JSON schema dictionary for a duality view tool."""
-        return {
-            "type": "object",
-            "properties": {
-                "id": {"type": "string", "description": "Document identifier"},
-                "document": {"type": "object", "description": "Document payload for updates"},
-                "etag": {"type": "string", "description": "Optimistic concurrency ETag"},
-            },
-        }
-
-
-class ApexOpenAPIGenerator:
-    """Compiles ORDS OpenAPI 3.0 catalogs and 26ai Duality Views into MCP tools and A2A skills."""
-
-    __slots__ = ("_closed", "_default_transport", "_duality_views", "_endpoints", "_transport_lock", "base_ords_url")
-
-    def __init__(self, base_ords_url: str) -> None:
-        self.base_ords_url = base_ords_url.rstrip("/")
-        self._endpoints: list[ORDSEndpointSpec] = []
-        self._duality_views: list[DualityViewSpec] = []
-        self._default_transport: _DefaultAsyncHttpORDSTransport | None = None
-        self._transport_lock = threading.Lock()
-        self._closed = False
-
-    @property
-    def endpoints(self) -> tuple[ORDSEndpointSpec, ...]:
-        """Registered ORDS endpoint specifications."""
-        return tuple(self._endpoints)
-
-    @property
-    def duality_views(self) -> tuple[DualityViewSpec, ...]:
-        """Registered Oracle 26ai JSON Relational Duality View specifications."""
-        return tuple(self._duality_views)
-
-    async def aclose(self) -> None:
-        """Close the generator's lazily created default ORDS transport."""
-        with self._transport_lock:
-            if self._closed:
-                return
-            self._closed = True
-            transport = self._default_transport
-        if transport is not None:
-            transport.close()
-
-    def register_endpoint(self, spec: ORDSEndpointSpec) -> None:
-        """Register an ORDS REST endpoint specification."""
-        self._endpoints.append(spec)
-
-    def register_duality_view(self, spec: DualityViewSpec) -> None:
-        """Register an Oracle 26ai JSON Relational Duality View specification."""
-        self._duality_views.append(spec)
-
-    def load_ords_openapi(self, module_name: str, openapi_doc: dict[str, Any]) -> list[ORDSEndpointSpec]:
-        """Parse an ORDS OpenAPI 3.0 document and register discovered endpoints atomically."""
-        discovered: list[ORDSEndpointSpec] = []
-        paths = openapi_doc.get("paths", {})
-        if not isinstance(paths, dict):
-            return discovered
-
-        for path_template, raw_operations in paths.items():
-            operations = _resolve_top_level_ref(raw_operations, openapi_doc)
-            if not isinstance(operations, dict):
-                continue
-            raw_path_params = operations.get("parameters", [])
-            if not isinstance(raw_path_params, list):
-                raise ValueError(f"Path parameters for {path_template!r} must be a list")
-
-            for method_name, raw_op_data in operations.items():
-                if method_name == "parameters" or method_name.lower() not in _HTTP_OPERATION_KEYS:
-                    continue
-                op_data = _resolve_top_level_ref(raw_op_data, openapi_doc)
-                if not isinstance(op_data, dict):
-                    continue
-                discovered.append(
-                    self._parse_operation(
-                        module_name, path_template, method_name, raw_path_params, op_data, openapi_doc
-                    )
-                )
-
-        self._endpoints.extend(discovered)
-        return discovered
-
-    def to_mcp_tools(self, transport: ORDSTransportProtocol | None = None) -> list[Tool]:
-        """Convert registered ORDS endpoints and Duality Views into executable MCP tools."""
-        resolved_transport = transport if transport is not None else self._get_default_transport()
-        return ORDSMCPSynthesizer(self, transport=resolved_transport).build_tools()
-
-    def to_mcp_resources(self, transport: ORDSTransportProtocol | None = None) -> list[ResourceEntry]:
-        """Convert registered Duality Views into static MCP ResourceEntry descriptors."""
-        resolved_transport = transport if transport is not None else self._get_default_transport()
-        return ORDSMCPSynthesizer(self, transport=resolved_transport).build_resources()
-
-    def to_a2a_skills(self) -> list[AgentSkill]:
-        """Convert registered ORDS endpoints and Duality Views into A2A agent skills."""
-        return [
-            *(
-                AgentSkill(
-                    id=ep.operation_id,
-                    name=ep.operation_id,
-                    description=ep.description or f"ORDS {ep.method} {ep.uri_template}",
-                    tags=("oracle", "ords", ep.module_name),
-                )
-                for ep in self._endpoints
-            ),
-            *(
-                AgentSkill(
-                    id=f"duality_{dv.view_name.lower()}",
-                    name=dv.view_name,
-                    description=f"Duality view over {dv.root_table}",
-                    tags=("oracle", "26ai", "duality-view"),
-                )
-                for dv in self._duality_views
-            ),
-        ]
-
-    def _get_default_transport(self) -> _DefaultAsyncHttpORDSTransport:
-        if self._closed:
-            raise RuntimeError("ApexOpenAPIGenerator default transport is closed")
-        transport = self._default_transport
-        if transport is None:
-            with self._transport_lock:
-                if self._closed:
-                    raise RuntimeError("ApexOpenAPIGenerator default transport is closed")
-                transport = self._default_transport
-                if transport is None:
-                    transport = _DefaultAsyncHttpORDSTransport()
-                    self._default_transport = transport
-        return transport
-
-    @staticmethod
-    def _parse_operation(
-        module_name: str,
-        path_template: str,
-        method_name: str,
-        raw_path_params: list[Any],
-        op_data: dict[str, Any],
-        openapi_doc: dict[str, Any],
-    ) -> ORDSEndpointSpec:
-        op_id = str(
-            op_data.get(
-                "operationId", f"{module_name}_{method_name.lower()}_{path_template.strip('/').replace('/', '_')}"
-            )
-        )
-        raw_op_params = op_data.get("parameters", [])
-        if not isinstance(raw_op_params, list):
-            raise ValueError(f"Operation parameters for {op_id!r} must be a list")
-
-        merged_params: dict[tuple[str, str], dict[str, Any]] = {}
-        for raw_param in (*raw_path_params, *raw_op_params):
-            resolved = _resolve_node(raw_param, openapi_doc)
-            if not isinstance(resolved, dict) or "name" not in resolved:
-                raise ValueError(f"Invalid OpenAPI parameter definition in {op_id!r}")
-            merged_params[(str(resolved.get("in", "query")), str(resolved["name"]))] = resolved
-
-        props: dict[str, Any] = {}
-        required_fields: dict[str, None] = {}
-        query_param_names: list[str] = []
-
-        for (p_in, p_name), param_obj in merged_params.items():
-            if p_name in props:
-                raise ValueError(f"Ambiguous parameter name collision for {p_name!r} in {op_id!r}")
-            param_schema = param_obj.get("schema", {"type": "string"})
-            if not isinstance(param_schema, dict):
-                raise ValueError(f"Parameter schema for {p_name!r} in {op_id!r} must be an object")
-            props[p_name] = param_schema
-            if p_in == "query":
-                query_param_names.append(p_name)
-            if param_obj.get("required") or p_in == "path":
-                required_fields[p_name] = None
-
-        for template_param in _extract_path_param_names(path_template):
-            props.setdefault(template_param, {"type": "string"})
-            required_fields[template_param] = None
-
-        resolved_req_body: dict[str, Any] = {}
-        if op_data.get("requestBody") is not None:
-            rb = _resolve_node(op_data["requestBody"], openapi_doc)
-            if not isinstance(rb, dict):
-                raise ValueError(f"requestBody for {op_id!r} must resolve to an object")
-            resolved_req_body = rb
-            content = rb.get("content", {})
-            json_content = content.get("application/json") if isinstance(content, dict) else None
-            body_schema = json_content.get("schema") if isinstance(json_content, dict) else None
-            if isinstance(body_schema, dict) and "properties" in body_schema:
-                body_props = body_schema["properties"]
-                if not isinstance(body_props, dict):
-                    raise ValueError(f"requestBody properties for {op_id!r} must be an object")
-                for body_key, body_val in body_props.items():
-                    if body_key in props:
-                        raise ValueError(
-                            f"Ambiguous collision between parameter and requestBody property {body_key!r} in {op_id!r}"
-                        )
-                    props[body_key] = body_val
-                if isinstance(body_required := body_schema.get("required"), list):
-                    for req_field in body_required:
-                        if isinstance(req_field, str):
-                            required_fields[req_field] = None
-
-        input_schema: dict[str, Any] = {"type": "object", "properties": props}
-        if required_fields:
-            input_schema["required"] = list(required_fields)
-
-        return ORDSEndpointSpec(
-            module_name=module_name,
-            uri_template=path_template,
-            method=method_name.upper(),
-            operation_id=op_id,
-            description=str(op_data.get("summary") or op_data.get("description") or ""),
-            parameters=resolved_req_body,
-            input_schema=input_schema,
-            query_params=tuple(query_param_names),
-        )

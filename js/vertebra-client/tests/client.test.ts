@@ -30,10 +30,12 @@ function staticModules(entry: string): Map<string, string> {
 
 describe.runIf(existsSync(dist))("built client", () => {
   it("packs every declared JavaScript entry and declaration without source maps or decorator helpers", () => {
-    expect(Object.keys(manifest.exports)).toHaveLength(26);
+    expect(Object.keys(manifest.exports)).toHaveLength(27);
     for (const subpath of [
       "./sse",
       "./websocket",
+      "./ords",
+      "./ords/apex",
       "./agent/mcp",
       "./agent/a2a",
       "./agent/a2ui",
@@ -42,6 +44,7 @@ describe.runIf(existsSync(dist))("built client", () => {
     ]) {
       expect(manifest.exports).toHaveProperty(subpath);
     }
+    expect(Object.keys(manifest.exports).filter((key) => key.endsWith("/apex"))).toEqual(["./ords/apex"]);
     for (const entry of Object.values(manifest.exports)) {
       for (const relative of [entry.import, entry.types]) {
         const built = path.resolve(packageDir, relative);
@@ -115,6 +118,9 @@ describe("HttpClient", () => {
       "renderA2UISurfaceToHtml",
       "ApexRegion",
       "ApexOfflineOutbox",
+      "ORDSClient",
+      "ORDSError",
+      "encodeOrdsQbe",
       "ArrowStreamClient",
       "ARROW_STREAM_MIME",
       "ClientError",

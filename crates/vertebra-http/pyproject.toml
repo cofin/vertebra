@@ -122,7 +122,7 @@ include = [
     { path = "vertebra/agent/**/*", format = ["sdist", "wheel"] },
     { path = "vertebra/build/**/*", format = ["sdist", "wheel"] },
     { path = "vertebra/testing/**/*", format = ["sdist", "wheel"] },
-    { path = "vertebra/extensions/apex/**/*", format = ["sdist", "wheel"] },
+    { path = "vertebra/extensions/ords/**/*", format = ["sdist", "wheel"] },
     { path = "vertebra/extensions/django/**/*", format = ["sdist", "wheel"] },
     { path = "vertebra/extensions/fastapi/**/*", format = ["sdist", "wheel"] },
     { path = "vertebra/extensions/flask/**/*", format = ["sdist", "wheel"] },

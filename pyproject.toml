@@ -342,7 +342,7 @@ exclude = [
     { path = "python/vertebra/agent/**/*", format = "wheel" },
     { path = "python/vertebra/build/**/*", format = "wheel" },
     { path = "python/vertebra/testing/**/*", format = "wheel" },
-    { path = "python/vertebra/extensions/apex/**/*", format = "wheel" },
+    { path = "python/vertebra/extensions/ords/**/*", format = "wheel" },
     { path = "python/vertebra/extensions/django/**/*", format = "wheel" },
     { path = "python/vertebra/extensions/fastapi/**/*", format = "wheel" },
     { path = "python/vertebra/extensions/flask/**/*", format = "wheel" },
@@ -494,7 +494,7 @@ max-returns = 28
 "python/vertebra/db/cloud/aws.py" = ["S314"]
 "python/vertebra/db/dbapi/__init__.py" = ["A004"]
 "python/vertebra/db/dbapi/_sync.py" = ["A001", "DTZ001"]
-"python/vertebra/extensions/apex/session.py" = ["BLE001"]
+"python/vertebra/extensions/ords/session.py" = ["BLE001"]
 "python/vertebra/extensions/broker/host.py" = ["BLE001"]
 "python/vertebra/extensions/sqlalchemy/dialects/databricks/types.py" = ["N801"]
 "python/vertebra/server/dispatch/batch.py" = ["BLE001"]

@@ -141,12 +141,12 @@ sources:
 # Client SDK Root Exports, Subpaths & Build Entries
 
 <!-- truth: start -->
-- `@vertebra/client` publishes the root and 25 subpaths as ESM with no runtime dependencies. The `vertebra-server` wheel includes the bundle under `vertebra/server/_js/bundle/` [^src-package-json] [^server-wheel].
-- `src/index.ts` re-exports `HttpClient`, `SseClient`, `WebSocketClient`, `SessionStore`/`createSessionStore`, `LiveStateClient`, `HotReloadClient`, `RouteDefinition`/`RouteRegistry`/`createRoutes`/`routeUrl`/`wsUrl`, `registerWebMCPTools`, `ArrowStreamClient`, `WASMClient`, `TraceContext`, `ApexRegion`/`ApexConflictError`, `MCPClient`/`A2AClient`/`A2AClientError`, and `ACPClient`.
-- Subpath exports (`./csrf`, `./react`, `./vue`, `./svelte`, `./angular`, `./htmx`, `./vite`, `./store`, `./hmr`, `./sse`, `./websocket`, `./live`, `./apex`, `./telemetry`, `./wasm`, `./arrow`, `./router`, `./webmcp`, `./agent`, `./agent/mcp`, `./agent/a2a`, `./agent/a2ui`, `./agent/stream`, `./agent/workflow`, and `./acp`) stay in lockstep across `package.json` `exports` and `tsup.config.ts` `entry`.
+- `@vertebra/client` publishes the root and 26 subpaths as ESM with no runtime dependencies. The `vertebra-server` wheel includes the bundle under `vertebra/server/_js/bundle/` [^src-package-json] [^server-wheel].
+- `src/index.ts` re-exports `HttpClient`, `SseClient`, `WebSocketClient`, `SessionStore`/`createSessionStore`, `LiveStateClient`, `HotReloadClient`, `RouteDefinition`/`RouteRegistry`/`createRoutes`/`routeUrl`/`wsUrl`, `registerWebMCPTools`, `ArrowStreamClient`, `WASMClient`, `TraceContext`, `ORDSClient`/`ORDSError`/`encodeOrdsQbe`, `ApexRegion`/`ApexConflictError`, `MCPClient`/`A2AClient`/`A2AClientError`, and `ACPClient`.
+- Subpath exports (`./csrf`, `./react`, `./vue`, `./svelte`, `./angular`, `./htmx`, `./vite`, `./store`, `./hmr`, `./sse`, `./websocket`, `./live`, `./ords`, `./ords/apex`, `./telemetry`, `./wasm`, `./arrow`, `./router`, `./webmcp`, `./agent`, `./agent/mcp`, `./agent/a2a`, `./agent/a2ui`, `./agent/stream`, `./agent/workflow`, and `./agent/acp`) stay in lockstep across `package.json` `exports` and `tsup.config.ts` `entry`.
 - Peer framework imports (`react`, `vue`, `svelte`, `@angular/core`, `vite`) are declared in `peerDependencies` with `peerDependenciesMeta` `optional: true`, live strictly in their subpath modules, and are marked `external` in `tsup.config.ts`. All four UI framework adapters (`./react`, `./vue`, `./svelte`, `./angular`) share scoped `QueryCache` (`createQueryCache()`, no global singleton), allowlisted `dehydrate`/`hydrate`, and browser-guarded realtime lifecycle bindings [^src-internal-query-cache-ts] [^src-internal-query-transfer-ts] [^src-internal-realtime-binding-ts].
 - Type safety enforces `strict`, `noUncheckedIndexedAccess`, `noUnusedLocals`, `noUnusedParameters`, `noImplicitOverride`, `noFallthroughCasesInSwitch`, and `noImplicitReturns` in `tsconfig.json` / `tsconfig.test.json` and Biome `noExplicitAny`, `noExcessiveCognitiveComplexity <= 25`, `noEmptyBlockStatements`, and `noConsole` (allowing `warn`/`error`), while route types and `fnv1aStateId` / `fnv1aFieldId` stay synchronized with `python/vertebra/build/codegen/` and `LiveState`.
-- `tsup` sets `minify: true` and `sourcemap: false`. The wheel contains ESM and declarations without source maps. `src/index.ts` retains all 18 root export groups [^client-build][^client-root].
+- `tsup` sets `minify: true` and `sourcemap: false`. The wheel contains ESM and declarations without source maps. `src/index.ts` retains all 23 root export groups [^client-build][^client-root].
 <!-- truth: end -->
 
 [`@vertebra/client`](../../../../../js/vertebra-client/package.json)[^src-package-json] is an ESM-only package (`"type": "module"`, `"sideEffects": false`) with no runtime `dependencies`. Optional peers (`peerDependenciesMeta.*.optional = true`) are `react ^19.0.0`, `vue ^3.5.0`, `svelte ^5.0.0`, `@angular/core ^22.0.0`, and `vite ^8.0.0`; HTMX is not a dependency.
@@ -157,7 +157,8 @@ The root entry re-exports the core client and every feature module. Framework ad
 
 ```typescript
 export { A2AClient, A2AClientError, type A2AClientOptions, AgentStreamClient, type AgentStreamClientOptions, encodeMcpHeaderValue, MCP_PROTOCOL_VERSION, MCPClient, type MCPClientOptions, type SseEventMeta, type WorkflowLiveStatePayload, WorkflowLiveSubscriber } from "./agent/index";
-export { ApexConflictError, type ApexGlobalNamespace, type ApexItemHandle, type ApexOfflineMutationEntry, type ApexOfflineOperation, ApexOfflineOutbox, ApexRegion, type ApexRegionBridgeOptions, type IslandDescriptor } from "./apex/index";
+export { ApexConflictError, type ApexGlobalNamespace, type ApexItemHandle, type ApexOfflineMutationEntry, type ApexOfflineOperation, ApexOfflineOutbox, ApexRegion, type ApexRegionBridgeOptions, type IslandDescriptor } from "./ords/apex";
+export { encodeOrdsQbe, type ORDSArrowResponse, ORDSClient, type ORDSClientOptions, type ORDSCollectionResponse, ORDSError, type ORDSLink, type ORDSQueryOptions, type ORDSRequestOptions } from "./ords/index";
 export { ARROW_CONTINUATION_MARKER, ARROW_FILE_MAGIC, ARROW_FILE_MIME, ARROW_STREAM_MIME, ArrowStreamClient, type ArrowStreamOptions } from "./arrow";
 export { HttpClient } from "./client/client";
 export * from "./client/errors";
@@ -174,7 +175,7 @@ export { type BrowserModelContext, type BrowserModelContextTool, type RegisterWe
 export { type PubSubWireFrame, WebSocketClient, type WebSocketClientOptions, type WebSocketSubscribeOptions } from "./websocket";
 ```
 
-`SseClient`, `WebSocketClient`, `HotReloadClient`, `initHotReload`, `routeUrl`, `wsUrl`, and `registerWebMCPTools` are exported from the root entry. The root entry also re-exports `ACPClient`, `ACPClientError`, and the ACP constants and types from `./acp` [^src-acp-ts], the A2UI helpers (`A2UISurfaceStore`, `projectA2UISurface`, `renderA2UISurfaceToHtml`, `A2UI_*` constants) from `./agent` [^src-agent-a2ui-ts], and `csrfFetch`, `createCsrfFetch`, `getCsrfToken`, and `isTrustedOrigin` from `./csrf` [^src-csrf-ts].
+`SseClient`, `WebSocketClient`, `HotReloadClient`, `initHotReload`, `routeUrl`, `wsUrl`, and `registerWebMCPTools` are exported from the root entry. The root entry also re-exports `ACPClient`, `ACPClientError`, and the ACP constants and types from `./agent/acp` [^src-acp-ts], the A2UI helpers (`A2UISurfaceStore`, `projectA2UISurface`, `renderA2UISurfaceToHtml`, `A2UI_*` constants) from `./agent` [^src-agent-a2ui-ts], and `csrfFetch`, `createCsrfFetch`, `getCsrfToken`, and `isTrustedOrigin` from `./csrf` [^src-csrf-ts].
 
 ## Subpath exports vs tsup entries
 
@@ -193,7 +194,8 @@ export { type PubSubWireFrame, WebSocketClient, type WebSocketClientOptions, typ
 | `./store` | `src/store/index.ts` | `SessionStore`, `store`, `createSessionStore` | yes |
 | `./hmr` | `src/hmr/index.ts` | `HotReloadClient`, `initHotReload`, `ServerMessage` | yes |
 | `./live` | `src/live/index.ts` | `LiveStateClient`, `HybridLogicalClock`, `OfflineDeltaQueue`, `StateOpcode`, `fnv1aStateId`, `fnv1aFieldId` | yes |
-| `./apex` | `src/apex/index.ts` | `ApexRegion`, `ApexOfflineOutbox`, `ApexConflictError` | yes |
+| `./ords` | `src/ords/index.ts` | `ORDSClient`, `ORDSError`, `encodeOrdsQbe`, `ORDSCollectionResponse`, `ORDSArrowResponse` | yes |
+| `./ords/apex` | `src/ords/apex.ts` | `ApexRegion`, `ApexOfflineOutbox`, `ApexConflictError` | yes |
 | `./telemetry` | `src/telemetry.ts` | `TraceContext` (`traceparent` and `tracestate`) | yes |
 | `./wasm` | `src/wasm.ts` | `WASMClient`, `WASM_MAGIC_BYTES`, `WasmMemoryAbi` | yes |
 | `./arrow` | `src/arrow.ts` | `ArrowStreamClient`, `ARROW_FILE_MAGIC` (6-byte `ARROW1`), `ARROW_CONTINUATION_MARKER`, `ARROW_STREAM_MIME`, `ARROW_FILE_MIME` | yes |
@@ -205,11 +207,11 @@ export { type PubSubWireFrame, WebSocketClient, type WebSocketClientOptions, typ
 | `./agent/a2ui` | `src/agent/a2ui.ts` | `A2UISurfaceStore`, `projectA2UISurface`, `renderA2UISurfaceToHtml`, `A2UI_*` constants and pointer helpers | yes |
 | `./agent/stream` | `src/agent/stream.ts` | `AgentStreamClient`, `AgentStreamClientOptions`, `SseEventMeta` | yes |
 | `./agent/workflow` | `src/agent/workflow.ts` | `WorkflowLiveSubscriber`, `WorkflowLiveStatePayload` | yes |
-| `./acp` | `src/acp.ts` | `ACPClient`, `ACPClientError`, `ACP_PROTOCOL_VERSION` (`1`), ACP error codes, and wire types | yes |
+| `./agent/acp` | `src/agent/acp.ts` | `ACPClient`, `ACPClientError`, `ACP_PROTOCOL_VERSION` (`1`), ACP error codes, and wire types | yes |
 
 `bun run build` runs `tsup` and then [`scripts/sync-bundle.mjs`](../../../../../js/vertebra-client/scripts/sync-bundle.mjs)[^src-sync-bundle-mjs], which replaces `python/vertebra/server/_js/bundle/` (ignored by Git) with the full `dist/` directory for `DevMiddleware` and `ImportMapGenerator.sync_wheel_client`. tsup places shared declarations in hashed chunk files such as `index-<hash>.d.ts`, and `index.d.ts` re-exports from them. `load_client_subpaths` derives `_CLIENT_SUBPATHS` dynamically from `js/vertebra-client/package.json` `exports` so subpath additions never drift. When `python/vertebra/server/_js/bundle/` is absent in source checkouts (such as `make py-test` running before `make ts-build`), `DevMiddleware` and `ImportMapGenerator.sync_wheel_client` fall back to `js/vertebra-client/dist/` or `js/vertebra-client/src/`.
 
-`src/acp.ts` and `src/agent/a2ui.ts` expose implementations from `src/acp/` and `src/agent/a2ui/`. Protocol clients share `src/internal/abort.ts` and `src/agent/json.ts`. The root barrel exports `computeBackoffDelay` directly from `client/retry` [^client-root][^abort-helper][^agent-json].
+`src/agent/acp.ts` and `src/agent/a2ui.ts` expose implementations from `src/acp/` and `src/agent/a2ui/`. Protocol clients share `src/internal/abort.ts` and `src/agent/json.ts`. The root barrel exports `computeBackoffDelay` directly from `client/retry` [^client-root][^abort-helper][^agent-json].
 
 Angular applies `Injectable(...)(ClientService)` and scopes its default `QueryCache` per `EnvironmentInjector`. Vue uses `shallowRef`, React resets owned caches on client identity changes and preserves hook identities, and Svelte uses `derived` with an identity check in `selectField`, queuing loading, data, and error changes together so combined subscribers observe one completion. `SessionStore` reads `localStorage` lazily on access to `user:` keys without caching misses, and `createSessionStore()` constructs request-isolated SSR instances [^lazy-store].
 

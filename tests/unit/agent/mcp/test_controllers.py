@@ -11,11 +11,10 @@ from vertebra.agent.core import AgentContext, CallerIdentity, PermissionDeniedEr
 from vertebra.agent.mcp import SkillController, ToolRegistry, mcp_tool
 from vertebra.db.adapters.bigquery.tools import BigQueryToolProvider
 from vertebra.db.adapters.spanner.tools import SpannerToolProvider
-from vertebra.extensions import apex as apex_pkg
-from vertebra.extensions.apex import (
+from vertebra.extensions import ords as ords_pkg
+from vertebra.extensions.ords import (
     ApexAccessPolicy,
     ApexGateway,
-    ApexOpenAPIGenerator,
     ApexPageToolSpec,
     ApexSessionContext,
     AsyncConfirmationGate,
@@ -23,6 +22,7 @@ from vertebra.extensions.apex import (
     DualityViewSpec,
     ORDSEndpointSpec,
     ORDSMCPSynthesizer,
+    ORDSOpenAPIGenerator,
     ORDSTransportProtocol,
 )
 from vertebra.typing import ToolPolicyError, ToolProvider
@@ -72,9 +72,9 @@ class MockOraclePool:
 
 
 async def test_ords_openapi_tool_synthesis_and_execution() -> None:
-    """Verify ApexOpenAPIGenerator synthesizes executable Tool instances interpolating path parameters."""
+    """Verify ORDSOpenAPIGenerator synthesizes executable Tool instances interpolating path parameters."""
     transport = MockORDSTransport()
-    gen = ApexOpenAPIGenerator("https://db.example.com/ords/hr")
+    gen = ORDSOpenAPIGenerator("https://db.example.com/ords/hr")
     discovered = gen.load_ords_openapi(
         "hr",
         {
@@ -95,10 +95,10 @@ async def test_ords_openapi_tool_synthesis_and_execution() -> None:
     assert len(discovered) == 1
     assert isinstance(discovered[0], ORDSEndpointSpec)
     assert isinstance(ORDSMCPSynthesizer(gen, transport=transport), ORDSMCPSynthesizer)
-    assert apex_pkg.DualityViewMCPHandler is DualityViewMCPHandler
-    assert apex_pkg.ORDSEndpointSpec is ORDSEndpointSpec
-    assert apex_pkg.ORDSMCPSynthesizer is ORDSMCPSynthesizer
-    assert apex_pkg.ORDSTransportProtocol is ORDSTransportProtocol
+    assert ords_pkg.DualityViewMCPHandler is DualityViewMCPHandler
+    assert ords_pkg.ORDSEndpointSpec is ORDSEndpointSpec
+    assert ords_pkg.ORDSMCPSynthesizer is ORDSMCPSynthesizer
+    assert ords_pkg.ORDSTransportProtocol is ORDSTransportProtocol
 
     tools = gen.to_mcp_tools(transport=transport)
     assert len(tools) == 1
@@ -118,7 +118,7 @@ async def test_ords_openapi_tool_synthesis_and_execution() -> None:
 async def test_duality_view_mcp_tools_and_resources() -> None:
     """Verify 26ai Duality View tools and static ResourceEntry generation with ETag support."""
     transport = MockORDSTransport()
-    gen = ApexOpenAPIGenerator("https://db.example.com/ords/orders")
+    gen = ORDSOpenAPIGenerator("https://db.example.com/ords/orders")
     dv_spec = DualityViewSpec(
         view_name="ORDER_DV",
         root_table="ORDERS",
@@ -144,7 +144,7 @@ async def test_duality_view_mcp_tools_and_resources() -> None:
     get_res = await tools[0].invoke({"id": 5001})
     assert get_res is not None
     assert len(transport.calls) == 1
-    assert transport.calls[0][1] == "https://db.example.com/ords/orders/duality/ORDER_DV/5001"
+    assert transport.calls[0][1] == "https://db.example.com/ords/orders/ORDER_DV/5001"
 
     await tools[0].invoke({"id": 5001, "document": {"total": 150.0}, "etag": "etag-v1"})
     assert len(transport.calls) == 2

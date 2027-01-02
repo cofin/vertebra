@@ -5,7 +5,7 @@ The `@vertebra/client` SDK provides HTTP, SSE, WebSocket, LiveState, Arrow, Wasm
 | Page | Contents |
 | --- | --- |
 | **Core, HTTP, and realtime** (this page) | Distribution, package subpaths, HTTP client, retries, CSRF, SSE, WebSockets, HMR, LiveState, and `SessionStore`. |
-| **[Agents, APEX, and binary streams](agents-and-data.md)** | MCP, WebMCP, A2A, ACP, A2UI v1.0, Oracle APEX island bridge, Apache Arrow, WebAssembly, and W3C Trace Context. |
+| **[Agents, ORDS, and binary streams](agents-and-data.md)** | MCP, WebMCP, A2A, ACP, A2UI v1.0, Oracle ORDS client and APEX island bridge, Apache Arrow, WebAssembly, and W3C Trace Context. |
 | **[Framework adapters](adapters.md)** | Scoped caches, SSR transfer, query/mutation hooks, and realtime bindings for Vite, React, Vue, Svelte, Angular, and HTMX. |
 
 ## Distribution and wheel packaging
@@ -20,7 +20,7 @@ Run `vtb js install` to link declarations into `.vertebra/client` and write `.ve
 
 | Import path | Description |
 | --- | --- |
-| `@vertebra/client` | Root barrel exporting HTTP, SSE, WebSocket, live state, APEX, Arrow, Wasm, HMR, store, telemetry, router, WebMCP, and agent clients. |
+| `@vertebra/client` | Root barrel exporting HTTP, SSE, WebSocket, live state, ORDS, APEX, Arrow, Wasm, HMR, store, telemetry, router, WebMCP, and agent clients. |
 | `@vertebra/client/vite` | Vite plugin for route manifests, declaration generation, preload error recovery, and abortable typegen polling. |
 | `@vertebra/client/react` | React 19 provider, query cache, SSR transfer, Suspense hooks, and realtime bindings. |
 | `@vertebra/client/vue` | Vue 3 provider, query cache, SSR transfer, reactive composables, and realtime bindings. |
@@ -35,7 +35,8 @@ Run `vtb js install` to link declarations into `.vertebra/client` and write `.ve
 | `@vertebra/client/wasm` | Browser WebAssembly loader, memory ABI options, and magic-byte constants. |
 | `@vertebra/client/arrow` | Apache Arrow IPC stream client, options, and wire constants. |
 | `@vertebra/client/live` | Binary live-state client, built-in MessagePack codec, hybrid logical clock, offline delta queue, opcodes, and FNV-1a hashing. |
-| `@vertebra/client/apex` | Oracle APEX region bridge, offline outbox, conflict error, and island descriptors. |
+| `@vertebra/client/ords` | Oracle ORDS client (`ORDSClient`), QBE encoding (`encodeOrdsQbe`), Arrow IPC negotiation, and structured `ORDSError`. |
+| `@vertebra/client/ords/apex` | Oracle APEX region bridge, offline outbox, conflict error, and island descriptors. |
 | `@vertebra/client/telemetry` | W3C `traceparent` and `tracestate` parser, CSPRNG generator, and header injector. |
 | `@vertebra/client/router` | Type-safe HTTP and WebSocket route URL interpolation helpers. |
 | `@vertebra/client/agent` | MCP, A2A, ACP, agent streaming, workflow live-state, and A2UI v1.0 clients. |

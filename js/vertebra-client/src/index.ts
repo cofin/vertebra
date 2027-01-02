@@ -143,17 +143,6 @@ export {
   WorkflowLiveSubscriber,
 } from "./agent/workflow";
 export {
-  ApexConflictError,
-  type ApexGlobalNamespace,
-  type ApexItemHandle,
-  type ApexOfflineMutationEntry,
-  type ApexOfflineOperation,
-  ApexOfflineOutbox,
-  ApexRegion,
-  type ApexRegionBridgeOptions,
-  type IslandDescriptor,
-} from "./apex/index";
-export {
   ARROW_CONTINUATION_MARKER,
   ARROW_FILE_MAGIC,
   ARROW_FILE_MIME,
@@ -199,6 +188,28 @@ export {
   StateOpcode,
   type StateOpcodeValue,
 } from "./live/index";
+export {
+  ApexConflictError,
+  type ApexGlobalNamespace,
+  type ApexItemHandle,
+  type ApexOfflineMutationEntry,
+  type ApexOfflineOperation,
+  ApexOfflineOutbox,
+  ApexRegion,
+  type ApexRegionBridgeOptions,
+  type IslandDescriptor,
+} from "./ords/apex";
+export {
+  encodeOrdsQbe,
+  type ORDSArrowResponse,
+  ORDSClient,
+  type ORDSClientOptions,
+  type ORDSCollectionResponse,
+  ORDSError,
+  type ORDSLink,
+  type ORDSQueryOptions,
+  type ORDSRequestOptions,
+} from "./ords/index";
 export {
   type CreateRoutesOptions,
   createRoutes,

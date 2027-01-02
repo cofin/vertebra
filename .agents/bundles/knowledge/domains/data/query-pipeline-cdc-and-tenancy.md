@@ -64,9 +64,9 @@ sources:
   - id: src-vertebra-oracle-notify-rs
     resource: repo:crates/vertebra-oracle/src/notify.rs
     title: "Dedicated AsyncOracleListener DBMS_AQ.DEQUEUE worker pump"
-  - id: src-extensions-apex-session-py
-    resource: repo:python/vertebra/extensions/apex/session.py
-    title: "OracleSessionManager APEX VPD propagation and ECID piggyback"
+  - id: src-extensions-ords-session-py
+    resource: repo:python/vertebra/extensions/ords/session.py
+    title: "OracleSessionManager ORDS/APEX VPD propagation and ECID piggyback"
   - id: src-extensions-sqlspec-bigquery-py
     resource: repo:python/vertebra/extensions/sqlspec/adapters/bigquery/driver.py
     title: "BigQuery SQLSpec native statement defaults and session execution"
@@ -172,7 +172,7 @@ The native pipeline capability protocols, Arrow IPC helpers, and tenant scopes i
 
 BigQuery and Spanner's eight SQLSpec config/driver constructors reject a non-None `tenant_predicate` as their first executable statement, before base initialization, core access, config resolution, broker allocation, or native side effects.
 
-Because Oracle `SYS_CONTEXT` and `USERENV.CLIENT_IDENTIFIER` survive `ROLLBACK`, [`SyncOracleDriver` / `AsyncOracleDriver`](../../../../../python/vertebra/db/adapters/oracle/driver.py)[^src-oracle-driver-py] (`enter_tenant_scope`, `exit_tenant_scope`, `evict_connection`) and [`OracleSessionManager`](../../../../../python/vertebra/extensions/apex/session.py)[^src-extensions-apex-session-py] (`build_attach_plsql`, `build_detach_plsql`, `acquire_scoped`, plus TTC `ECID` `set_session_attrs` piggyback) execute explicit clear procedures before pool release and permanently evict the physical session if detach or reset raises. Live Oracle `DBMS_SESSION.SET_CONTEXT` execution requires a trusted package associated with `CREATE CONTEXT` in the call stack, and no helper provisions RLS or VPD policies ([Oracle DBMS_SESSION reference](https://docs.oracle.com/en/database/oracle/oracle-database/26/arpls/DBMS_SESSION.html)).
+Because Oracle `SYS_CONTEXT` and `USERENV.CLIENT_IDENTIFIER` survive `ROLLBACK`, [`SyncOracleDriver` / `AsyncOracleDriver`](../../../../../python/vertebra/db/adapters/oracle/driver.py)[^src-oracle-driver-py] (`enter_tenant_scope`, `exit_tenant_scope`, `evict_connection`) and [`OracleSessionManager`](../../../../../python/vertebra/extensions/ords/session.py)[^src-extensions-ords-session-py] (`build_attach_plsql`, `build_detach_plsql`, `acquire_scoped`, plus TTC `ECID` `set_session_attrs` piggyback) execute explicit clear procedures before pool release and permanently evict the physical session if detach or reset raises. Live Oracle `DBMS_SESSION.SET_CONTEXT` execution requires a trusted package associated with `CREATE CONTEXT` in the call stack, and no helper provisions RLS or VPD policies ([Oracle DBMS_SESSION reference](https://docs.oracle.com/en/database/oracle/oracle-database/26/arpls/DBMS_SESSION.html)).
 
 ### Generic Database Engine Purity
 
@@ -254,7 +254,7 @@ Store keys use `spill_prefix.rstrip("/")`: a non-empty normalized prefix yields 
 [^src-oracle-driver-py]: `python/vertebra/db/adapters/oracle/driver.py` — SyncOracleDriver and AsyncOracleDriver VPD reset-or-evict pool hooks.
 [^src-db-oracle-notify-py]: `python/vertebra/db/adapters/oracle/notify.py` — OracleNotifyConfig and Sync/AsyncOracleNotificationSource TxEventQ / DBMS_AQ streaming.
 [^src-vertebra-oracle-notify-rs]: `crates/vertebra-oracle/src/notify.rs` — Dedicated AsyncOracleListener DBMS_AQ.DEQUEUE worker pump.
-[^src-extensions-apex-session-py]: `python/vertebra/extensions/apex/session.py` — OracleSessionManager APEX VPD propagation and ECID piggyback.
+[^src-extensions-ords-session-py]: `python/vertebra/extensions/ords/session.py` — OracleSessionManager ORDS/APEX VPD propagation and ECID piggyback.
 [^src-postgres-pgoutput-rs]: `crates/vertebra-postgres/src/replication/pgoutput.rs::PgOutputDecoder` — Incremental `pgoutput` v1/v2 streaming decoder, transaction records, and bounded queue.
 [^src-postgres-stream-rs]: `crates/vertebra-postgres/src/replication/stream.rs::ReplicationSession` — Bounded replication session, publication leases and shutdown.
 [^src-postgres-supervisor-rs]: `crates/vertebra-postgres/src/replication/supervisor.rs::ReplicationSupervisor` — Generation-fenced reconnect supervision and identity verification.

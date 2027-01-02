@@ -66,9 +66,9 @@ Vertebra names classes, structs, and functions directly after their domain role 
 - [SQLSpec Adapter, Proxy & Store Limitations](extensions/sqlspec-limitations.md) — Cached-statement executor rules, nested schema defaults, data dictionary bases, Oracle sessionless gaps, session resets, and storage caveats.
 - [SQLAlchemy Dialects, DB-API & Alembic Limitations](extensions/sqlalchemy-limitations.md) — Sync adapter boundaries, non-transactional cloud DDL rejections, Spangres two-phase commit limits, and online DDL batching.
 - [Advanced Alchemy & Cache Limitations](extensions/alchemy-limitations.md) — Process-local query caching, SHM cache key/value size bounds, missing invalidation rings, and Advanced Alchemy compatibility caveats.
-- [Oracle APEX, ORDS & 26ai Duality View Integration](extensions/oracle-apex.md) — APEX session auth handoff, reactive islands, offline HLC sync, federated queries, ORDS/Duality Views, and client integration.
+- [Oracle ORDS, 26ai Duality View & Opt-In APEX Integration](extensions/oracle-ords.md) — First-class ORDS REST client, 26ai JSON Relational Duality Views, and opt-in APEX session auth, reactive islands, offline HLC sync, federated queries, and client integration.
 - [gRPC Services & Wire Framing](extensions/grpc.md) — Rust gRPC wire framing, service registration, status codes, and Protobuf schema generation.
-- [Codegen, gRPC, Oracle APEX, and Broker Limitations](extensions/codegen-grpc-apex-broker-limitations.md) — Operational limits and gaps across `build/codegen`, `extensions/grpc`, `extensions/apex`, and `extensions/broker`.
+- [Codegen, gRPC, Oracle ORDS/APEX, and Broker Limitations](extensions/codegen-grpc-apex-broker-limitations.md) — Operational limits and gaps across `build/codegen`, `extensions/grpc`, `extensions/ords`, and `extensions/broker`.
 
 ## Audit Coverage
 

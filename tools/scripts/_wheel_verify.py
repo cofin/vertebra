@@ -40,7 +40,7 @@ NATIVE_SUFFIXES: tuple[str, ...] = (".so", ".pyd", ".dylib")
 _DIST_SPLIT_RE = re.compile(r"[<>=!~;\[\s@]")
 _EXTRA_MARKER_RE = re.compile(r"\bextra\s*==")
 _SERVER_ONLY_EXTENSION_PREFIXES: tuple[str, ...] = (
-    "vertebra/extensions/apex/",
+    "vertebra/extensions/ords/",
     "vertebra/extensions/django/",
     "vertebra/extensions/fastapi/",
     "vertebra/extensions/flask/",
