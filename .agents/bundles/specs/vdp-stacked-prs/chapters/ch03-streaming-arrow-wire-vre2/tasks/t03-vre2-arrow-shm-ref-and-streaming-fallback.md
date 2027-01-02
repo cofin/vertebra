@@ -5,7 +5,7 @@ chapter_id: ch03-streaming-arrow-wire-vre2
 title: "Generalize VRE2 with FLAG_ARROW_SHM_REF, chunked fallback, and ADR-010"
 description: "Add zero-copy FLAG_ARROW_SHM_REF handoff and automatic >64 MiB / EPERM progressive FLAG_STREAMING fallback across VRE2, verified by a >100 MiB SHM test."
 status: stable
-state: pending
+state: completed
 priority: P0
 verification_strategy: integration_acceptance
 worksheet_format: full
@@ -61,9 +61,12 @@ tests:
 estimated_loc: 780
 plan_revision: 2
 plan_commit: "9e85026a8"
-claimed_by: null
-claimed_at: null
-commit: null
+claimed_by: "agent:executor"
+claimed_at: "2027-01-02T03:10:00Z"
+commit: "4f63977c1"
+last_verified_at: "2027-01-02T04:29:00Z"
+last_verified_commit: "4f63977c1"
+verification_evidence: "Generalized VRE2 with FLAG_ARROW_SHM_REF (VASR) strict name validation, open-before-unlink VTBARROW verification, dropped-frame cleanup, claim-before-send/commit/abort handoff, >64 MiB and EPERM progressive FLAG_STREAMING fallback, HEAD Content-Length preservation, and ADR-010 sync; verified via 6/6 unsandboxed arrow_vre2_streaming tests (including 104 MiB SHM ref and 104 MiB progressive streaming), 8/8 ipc, 30/30 vertebra-py, stubtest vertebra._vertebra, flow okf validate, and make review-check."
 sources:
   - id: core-ipc
     resource: repo:crates/vertebra-core/src/ipc.rs::FLAG_STREAMING

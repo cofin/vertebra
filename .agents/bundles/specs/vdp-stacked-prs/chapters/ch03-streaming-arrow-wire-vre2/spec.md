@@ -6,7 +6,7 @@ chapter_id: ch03-streaming-arrow-wire-vre2
 title: "Streaming Arrow Wire Transcoder and Generalized VRE2"
 description: "Lift pure-Rust streaming Arrow wire transcoding into vertebra-db, share ArrowCursor payloads zero-copy in response construction, and stream >64 MiB responses across VRE2 via SHM handoff or chunked fallback."
 status: stable
-state: planned
+state: completed
 planning_quality: standard
 planning_degraded_reason: null
 planning_status: complete
@@ -15,13 +15,16 @@ depends_on_chapters:
 replan_trigger: null
 plan_revision: 2
 plan_commit: "9e85026a8"
-current_task: "ch03:t01"
-last_verified_checkpoint: null
-last_reviewed_commit: null
+current_task: null
+last_verified_checkpoint: "4f63977c1"
+last_reviewed_commit: 4f63977c1
 generated:
   by: "flow/0.30.1"
   at: "2027-01-01T22:30:00Z"
 verified:
+  - by: "agent:code-reviewer"
+    at: "2027-01-02T04:29:00Z"
+    commit: "4f63977c1"
   - by: "agent:spec-reviewer"
     at: "2027-01-01T23:21:01Z"
     commit: "9e85026a8"
@@ -178,7 +181,7 @@ This chapter removes all three bottlenecks so multi-hundred-MiB Arrow and HTTP r
 
 ## 3. Documentation & OKF Knowledge Plan
 
-Status: [0/1 files documented]
+Status: [1/1 files documented]
 
 | Target File | Kind | Task | Summary of Update |
 | --- | --- | --- | --- |
@@ -194,9 +197,9 @@ Status: [0/1 files documented]
 
 ## 5. Implementation Plan
 
-- [ ] `ch03:t01` — Lift streaming `ArrowWireTranscoder` into `vertebra-db` and delegate from `vertebra-py` (`tasks/t01-lift-streaming-arrow-wire-transcoder.md`)
-- [ ] `ch03:t02` — Share `ArrowCursor` buffers zero-copy in `response.rs::snapshot_or_share` (`tasks/t02-zero-copy-arrow-cursor-response-sharing.md`)
-- [ ] `ch03:t03` — Generalize `VRE2` with `FLAG_ARROW_SHM_REF`, chunked fallback, >100 MiB SHM test, and ADR-010 sync (`tasks/t03-vre2-arrow-shm-ref-and-streaming-fallback.md`)
+- [x] [4f63977] `ch03:t01` — Lift streaming `ArrowWireTranscoder` into `vertebra-db` and delegate from `vertebra-py` (`tasks/t01-lift-streaming-arrow-wire-transcoder.md`)
+- [x] [4f63977] `ch03:t02` — Share `ArrowCursor` buffers zero-copy in `response.rs::snapshot_or_share` (`tasks/t02-zero-copy-arrow-cursor-response-sharing.md`)
+- [x] [4f63977] `ch03:t03` — Generalize `VRE2` with `FLAG_ARROW_SHM_REF`, chunked fallback, >100 MiB SHM test, and ADR-010 sync (`tasks/t03-vre2-arrow-shm-ref-and-streaming-fallback.md`)
 
 ### Fast Chapter Check (< 60s)
 
@@ -213,9 +216,9 @@ cargo fmt --all -- --check \
 
 ## 6. Current State & Remaining Plan Snapshot
 
-- **State**: `planned` (`plan_revision: 2`, anchored on `9e85026a8`).
-- **Completed**: None.
-- **Next Action**: Implement `ch03:t01` (after `ch02:t02` lands) and `ch03:t02` in parallel, then implement `ch03:t03`.
+- **State**: `completed` (`plan_revision: 2`, `last_verified_checkpoint: "4f63977c1"`, `last_reviewed_commit: "4f63977c1"`).
+- **Completed**: `3/3` tasks (`ch03:t01`, `ch03:t02`, `ch03:t03`; `#720` resolved).
+- **Next Action**: None (chapter completed and verified).
 
 [^py-arrow-wire]: `crates/vertebra-py/src/db/arrow_wire.rs::parse_fixed_offset_secs` — Existing buffered Arrow wire encoder and timezone parser in `vertebra-py`.
 [^db-wire-encode]: `crates/vertebra-db/src/wire_encode.rs::RowWireEncoder` — Shared JSON and MessagePack row encoding primitives.

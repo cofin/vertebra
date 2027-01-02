@@ -5,7 +5,7 @@ chapter_id: ch03-streaming-arrow-wire-vre2
 title: "Lift streaming ArrowWireTranscoder into vertebra-db"
 description: "Move Arrow wire encoding from vertebra-py into pure-Rust vertebra-db with bounded streaming chunk output across five wire formats."
 status: stable
-state: pending
+state: completed
 priority: P0
 verification_strategy: behavior_tdd
 worksheet_format: full
@@ -27,9 +27,12 @@ tests:
 estimated_loc: 620
 plan_revision: 2
 plan_commit: "9e85026a8"
-claimed_by: null
-claimed_at: null
-commit: null
+claimed_by: "agent:executor"
+claimed_at: "2027-01-02T03:00:00Z"
+commit: "4f63977c1"
+last_verified_at: "2027-01-02T04:29:00Z"
+last_verified_commit: "4f63977c1"
+verification_evidence: "Lifted streaming ArrowWireTranscoder into pure-Rust vertebra-db::arrow_wire with row-error rollback and scratch shrinking; verified via cargo check --no-default-features --features arrow-ffi, clippy, 8/8 arrow_wire unit+integration tests, and vertebra-py delegation tests."
 sources:
   - id: py-arrow-wire
     resource: repo:crates/vertebra-py/src/db/arrow_wire.rs::parse_fixed_offset_secs
