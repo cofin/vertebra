@@ -28,7 +28,7 @@ Reference documentation for Vertebra's Python packages, PyO3 extension stubs, th
 | --- | --- |
 | **[Database Drivers and Pools](db/index.md)** | Connection configs, sync and async drivers, query pipelining, standalone DB-API adapters, DataFusion analytics, and Cloud SQL or AlloyDB dialers. |
 | **[Database Capabilities](database-capabilities.md)** | Engine-owned agent tool providers, tenant connection scopes, change streams, notifications, and database-backed queue stores. |
-| **[SQLSpec, Alchemy and Extensions](extensions/index.md)** | Integrations for Litestar, SQLSpec, SQLAlchemy, Advanced Alchemy, Django, Oracle APEX, gRPC services, and shared-memory session brokers. |
+| **[SQLSpec, Alchemy and Extensions](extensions/index.md)** | Integrations for Litestar, SQLSpec, SQLAlchemy, Advanced Alchemy, Django, Oracle ORDS/APEX, gRPC services, and shared-memory session brokers. |
 
 ## Object storage
 
@@ -41,7 +41,7 @@ Reference documentation for Vertebra's Python packages, PyO3 extension stubs, th
 | Module / Page | Summary |
 | --- | --- |
 | **[Inertia, HTMX and SSR](inertia.md)** | Inertia v3 responses and prop descriptors, HTMX request and response helpers, and pooled QuickJS or sidecar server-side rendering. |
-| **[@vertebra/client (TypeScript)](typescript-client/index.md)** | TypeScript client SDK exports for HTTP, SSE, WebSockets, live state, Arrow, Wasm, APEX, agent protocols, and framework adapters. |
+| **[@vertebra/client (TypeScript)](typescript-client/index.md)** | TypeScript client SDK exports for HTTP, SSE, WebSockets, live state, Arrow, Wasm, ORDS/APEX, agent protocols, and framework adapters. |
 
 ## Agents
 

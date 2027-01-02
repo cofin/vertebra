@@ -5,7 +5,7 @@ chapter_id: ch15-ords-clean-break-and-api
 title: "Replace extensions.apex with extensions.ords, fix OracleSessionManager, add JWKS auth and persistent offline sync"
 description: "Clean-break migrate python/vertebra/extensions/apex/ to python/vertebra/extensions/ords/ with zero deprecated aliases, fix live AsyncOraclePool crashes, separate opt-in ApexSessionManager, add asymmetric JWKS verification, and back ApexOfflineSyncEngine with AsyncCacheStore/SQLSpecStore."
 status: stable
-state: pending
+state: completed
 priority: P2
 verification_strategy: behavior_tdd
 worksheet_format: full
@@ -39,9 +39,12 @@ tests:
 estimated_loc: 950
 plan_revision: 2
 plan_commit: "9e85026a8"
-claimed_by: null
-claimed_at: null
-commit: null
+claimed_by: "agent:executor"
+claimed_at: "2027-01-02T03:00:00Z"
+commit: "ae546338e"
+last_verified_at: "2027-01-02T04:16:00Z"
+last_verified_commit: "ae546338e"
+verification_evidence: "Clean-break python/vertebra/extensions/ords/ migration, real AsyncOraclePool lease/release(discard)/set_session_attrs, opt-in ApexSessionManager, RS256/ES256 JWKS auth, and persistent AsyncCacheStore/SQLSpecStore offline sync verified via ruff, mypy, pyright, make review-check, and 313/313 ORDS/packaging pytest tests."
 sources:
   - id: apex-session
     resource: repo:python/vertebra/extensions/apex/session.py::OracleSessionManager

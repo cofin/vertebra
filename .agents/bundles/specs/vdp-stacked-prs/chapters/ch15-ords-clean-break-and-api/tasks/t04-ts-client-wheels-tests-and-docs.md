@@ -5,7 +5,7 @@ chapter_id: ch15-ords-clean-break-and-api
 title: "Rename @vertebra/client/ords, update wheel manifests, migrate tests, and sync docs and OKF"
 description: "Clean-break rename @vertebra/client/apex to @vertebra/client/ords and @vertebra/client/ords/apex, rebuild JS bundles, update wheel manifests, migrate remaining APEX tests, and synchronize user docs, skills, and OKF chapters."
 status: stable
-state: pending
+state: completed
 priority: P2
 verification_strategy: integration_acceptance
 worksheet_format: compact
@@ -83,9 +83,12 @@ tests:
 estimated_loc: 720
 plan_revision: 2
 plan_commit: "9e85026a8"
-claimed_by: null
-claimed_at: null
-commit: null
+claimed_by: "agent:executor"
+claimed_at: "2027-01-02T03:15:00Z"
+commit: "ae546338e"
+last_verified_at: "2027-01-02T04:16:00Z"
+last_verified_commit: "ae546338e"
+verification_evidence: "Clean-break @vertebra/client/ords and @vertebra/client/ords/apex rename (34/34 Vitest files, 599/599 tests, Biome, tsc, bundle sync), wheel manifest split, check_extras, check_package_metadata, make review-check, zero-extensions.apex clean-break grep, and OKF oracle-ords.md + Zensical doc sync verified."
 sources:
   - id: ts-apex
     resource: repo:js/vertebra-client/src/apex/index.ts::ApexRegion

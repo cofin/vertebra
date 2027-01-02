@@ -5,7 +5,7 @@ chapter_id: ch15-ords-clean-break-and-api
 title: "Complete ORDS client auth providers, canonical Duality View CRUD, multi-verb gateway, and ORDSError"
 description: "Add OAuth2 client-credentials, Bearer, and custom-header auth providers, canonical /ords/<schema>/<view>/ full CRUD with QBE/pagination/If-Match on DualityViewMCPHandler, all HTTP verbs on ApexGateway.execute_ords_rest, and structured ORDSError."
 status: stable
-state: pending
+state: completed
 priority: P2
 verification_strategy: behavior_tdd
 worksheet_format: full
@@ -27,9 +27,12 @@ tests:
 estimated_loc: 720
 plan_revision: 2
 plan_commit: "9e85026a8"
-claimed_by: null
-claimed_at: null
-commit: null
+claimed_by: "agent:executor"
+claimed_at: "2027-01-02T03:10:00Z"
+commit: "ae546338e"
+last_verified_at: "2027-01-02T04:16:00Z"
+last_verified_commit: "ae546338e"
+verification_evidence: "ORDS auth providers (OAuth2, Bearer, custom headers), structured ORDSError, canonical /ords/<schema>/<view>/ Duality View CRUD with If-Match, and multi-verb ApexGateway verified via ruff, mypy, pyright, make review-check, and live WireServer + ORDS client/gateway pytest suites."
 sources:
   - id: apex-openapi
     resource: repo:python/vertebra/extensions/apex/openapi.py::ORDSMCPSynthesizer

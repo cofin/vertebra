@@ -1,6 +1,6 @@
-# TypeScript client: agents, APEX, and binary streams
+# TypeScript client: agents, ORDS, and binary streams
 
-Exports for MCP, WebMCP, A2A, ACP, A2UI v1.0, Oracle APEX islands, Apache Arrow IPC streams, WebAssembly modules, and W3C Trace Context. See [Core, HTTP, and realtime](index.md) for package distribution and the full subpath table.
+Exports for MCP, WebMCP, A2A, ACP, A2UI v1.0, Oracle ORDS collections and APEX islands, Apache Arrow IPC streams, WebAssembly modules, and W3C Trace Context. See [Core, HTTP, and realtime](index.md) for package distribution and the full subpath table.
 
 ## Agent protocols: MCP, WebMCP, and A2A
 
@@ -77,9 +77,18 @@ Import A2UI v1.0 surface helpers from `@vertebra/client`, `@vertebra/client/agen
 
 In `"auto"` or `"server"` `confirmationMode`, a JSON-RPC `-32003` challenge with `data.confirmationToken` runs one confirmation check (`onConfirm` or `globalThis.confirm`, failing closed with `WebMCPConfirmationDeclinedError`). It then posts `{ decision: "approve" | "reject" }` through `approveConfirmation` or `csrfFetch` (unless `csrf: false`) to the first available source: `confirmationEndpoint` option (only source allowed cross-origin), same-origin manifest `confirmationEndpoint`, or same-origin default `"/agent/confirmations/{token}"`. After approval, it retries `MCPClient.callTool` once with `meta: { "vertebra/confirmationToken": token }`. Cross-origin confirmation endpoints require `csrf: { trustedOrigins: [...] }`.
 
-## Oracle APEX island bridge
+## Oracle ORDS client and APEX island bridge
 
-Import APEX bridge helpers from `@vertebra/client` or `@vertebra/client/apex`:
+Import ORDS helpers from `@vertebra/client` or `@vertebra/client/ords`:
+
+| Export | Kind | Description |
+| --- | --- | --- |
+| `ORDSClient` | Class | Typed Oracle ORDS REST and 26ai Duality View client supporting `list`, `listArrow`, `get`, `create`, `update` (`If-Match`), and `remove` (`If-Match`). |
+| `ORDSError` | Class | Structured HTTP error carrying `status`, `method`, `url`, decoded `payload`, `headers`, and optional `errorCode`. |
+| `encodeOrdsQbe` | Function | Serializes ORDS QBE filter objects or passes through pre-encoded JSON strings for `?q=`. |
+| `ORDSClientOptions`, `ORDSQueryOptions`, `ORDSRequestOptions`, `ORDSCollectionResponse`, `ORDSArrowResponse`, `ORDSLink` | Type | Client configuration, query parameters, ETag request options, JSON envelope, Arrow response metadata, and hypermedia link types. |
+
+Import APEX bridge helpers from `@vertebra/client` or `@vertebra/client/ords/apex`:
 
 | Export | Kind | Description |
 | --- | --- | --- |

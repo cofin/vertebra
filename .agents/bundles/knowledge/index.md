@@ -84,7 +84,7 @@ Curated current-state engineering documentation for Vertebra (`python/vertebra/`
   - [SQLSpec Adapter, Proxy & Store Limitations](domains/extensions/sqlspec-limitations.md)
   - [SQLAlchemy Dialects, DB-API & Alembic Limitations](domains/extensions/sqlalchemy-limitations.md)
   - [Advanced Alchemy & Cache Limitations](domains/extensions/alchemy-limitations.md)
-  - [Oracle APEX, ORDS & 26ai Duality View Integration](domains/extensions/oracle-apex.md)
+  - [Oracle ORDS, 26ai Duality View & Opt-In APEX Integration](domains/extensions/oracle-ords.md)
   - [gRPC Services & Wire Framing](domains/extensions/grpc.md)
   - [Codegen, gRPC, Oracle APEX, and Broker Limitations](domains/extensions/codegen-grpc-apex-broker-limitations.md)
 - **Audit Coverage**:

@@ -95,9 +95,13 @@
       "types": "./dist/live/index.d.ts",
       "import": "./dist/live/index.js"
     },
-    "./apex": {
-      "types": "./dist/apex/index.d.ts",
-      "import": "./dist/apex/index.js"
+    "./ords": {
+      "types": "./dist/ords/index.d.ts",
+      "import": "./dist/ords/index.js"
+    },
+    "./ords/apex": {
+      "types": "./dist/ords/apex.d.ts",
+      "import": "./dist/ords/apex.js"
     },
     "./telemetry": {
       "types": "./dist/telemetry.d.ts",

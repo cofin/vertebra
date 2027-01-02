@@ -1,10 +1,11 @@
-"""Oracle APEX & ORDS MCP tool and A2A skill gateway with confirmation gates."""
+"""Oracle APEX & ORDS MCP tool and A2A skill gateway with policy checks, confirmation gates, and full HTTP verbs."""
 
 import math
 import re
 import threading
-from collections.abc import Awaitable, Callable
-from typing import Any
+import urllib.parse
+from collections.abc import Awaitable, Callable, Mapping
+from typing import Any, Literal
 
 import msgspec
 
@@ -12,11 +13,17 @@ from vertebra.agent.a2a.models import AgentCard, AgentInterface, AgentSkill
 from vertebra.agent.confirmation import AsyncConfirmationGate, SyncConfirmationGate
 from vertebra.agent.core.schema import Tool
 from vertebra.agent.mcp.registry import ToolRegistry
-from vertebra.extensions.apex.session import (
-    ApexSessionContext,
-    OraclePoolLike,
-    OracleSessionManager,
+from vertebra.extensions.ords.apex.session import ApexSessionContext, ApexSessionManager
+from vertebra.extensions.ords.http import (
+    ORDSAuthProvider,
+    ORDSError,
+    build_ords_error,
+    get_auth_headers_and_gen,
+    merge_headers_ci,
+    notify_unauthorized,
+    validate_header_value,
 )
+from vertebra.extensions.ords.session import OraclePoolLike
 from vertebra.typing import UnsupportedBackendError
 from vertebra.utils.http_client import AsyncHttpClient, AsyncHttpRequester
 from vertebra.utils.serializers import decode_json, encode_json_bytes
@@ -28,10 +35,12 @@ __all__ = (
     "ApexPolicyDecision",
     "ApexPolicyEvaluator",
     "AsyncConfirmationGate",
+    "ORDSRestMethod",
     "ORDSRestTransport",
     "SyncConfirmationGate",
 )
 
+type ORDSRestMethod = Literal["GET", "POST", "PUT", "PATCH", "DELETE"]
 type ORDSRestTransport = Callable[
     [str, dict[str, Any], dict[str, str]],
     Awaitable[dict[str, Any]],
@@ -39,6 +48,8 @@ type ORDSRestTransport = Callable[
 
 _PLSQL_PROC_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_$#]{0,63}(\.[A-Za-z][A-Za-z0-9_$#]{0,63}){1,2}$")
 _BIND_NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_$#]{0,63}$")
+_ALLOWED_REST_METHODS = frozenset({"GET", "POST", "PUT", "PATCH", "DELETE"})
+_BODY_REST_METHODS = frozenset({"POST", "PUT", "PATCH"})
 
 
 class ApexPageToolSpec(msgspec.Struct, frozen=True, gc=False, kw_only=True):
@@ -53,6 +64,7 @@ class ApexPageToolSpec(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     page_items: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
+        """Validate the PL/SQL package procedure identifier."""
         if not _PLSQL_PROC_RE.match(self.package_procedure):
             raise ValueError(f"Invalid PL/SQL package procedure identifier: {self.package_procedure!r}")
 
@@ -90,6 +102,7 @@ class ApexAccessPolicy(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     allowed_targets: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
+        """Validate ``max_mutation_amount`` is a finite non-negative number."""
         if not _is_valid_nonnegative_number(self.max_mutation_amount):
             raise ValueError(
                 f"max_mutation_amount must be a finite nonnegative number, got {self.max_mutation_amount!r}"
@@ -110,6 +123,7 @@ class ApexPolicyEvaluator:
     __slots__ = ("confirmation_threshold",)
 
     def __init__(self, *, confirmation_threshold: float = 10000.0) -> None:
+        """Initialize the policy evaluator with a finite non-negative confirmation threshold."""
         if not _is_valid_nonnegative_number(confirmation_threshold):
             raise ValueError(
                 f"confirmation_threshold must be a finite nonnegative number, got {confirmation_threshold!r}"
@@ -143,13 +157,15 @@ class ApexPolicyEvaluator:
 
 
 class ApexGateway:
-    """Exposes Oracle APEX page processes, regions, and ORDS services as MCP tools and A2A skills."""
+    """Exposes Oracle APEX page processes, regions, and multi-verb ORDS services as MCP tools and A2A skills."""
 
     __slots__ = (
+        "_auth_provider",
         "_client_lock",
+        "_closed",
+        "_custom_ords_transport",
         "_http_client",
         "_mcp_registry",
-        "_ords_transport",
         "_owned_http_client",
         "_page_tools",
         "_skills",
@@ -170,7 +186,9 @@ class ApexGateway:
         ords_transport: ORDSRestTransport | None = None,
         ords_base_url: str | None = None,
         http_client: AsyncHttpRequester | None = None,
+        auth_provider: ORDSAuthProvider | None = None,
     ) -> None:
+        """Initialize the APEX/ORDS MCP and A2A gateway."""
         self.agent_name = agent_name
         self.endpoint_url = endpoint_url
         self.policy_evaluator = policy_evaluator or ApexPolicyEvaluator()
@@ -179,16 +197,19 @@ class ApexGateway:
         self._http_client: AsyncHttpRequester | None = http_client
         self._owned_http_client: AsyncHttpClient | None = None
         self._client_lock = threading.Lock()
-        self._ords_transport: ORDSRestTransport = (
-            ords_transport if ords_transport is not None else self._default_ords_transport
-        )
+        self._closed = False
+        self._custom_ords_transport = ords_transport
+        self._auth_provider = auth_provider
         self._mcp_registry = ToolRegistry()
         self._skills: list[AgentSkill] = []
         self._page_tools: dict[str, ApexPageToolSpec] = {}
 
     async def aclose(self) -> None:
-        """Close any internally created HTTP client."""
+        """Close any internally created HTTP client and prevent further default HTTP calls."""
         with self._client_lock:
+            if self._closed:
+                return
+            self._closed = True
             owned = self._owned_http_client
         if owned is not None and not owned.closed:
             owned.close()
@@ -268,7 +289,7 @@ class ApexGateway:
         amount: float = 0.0,
         required_scheme: str | None = None,
     ) -> Tool:
-        """Register an executable Tool calling execute_plsql_process under APEX access policy."""
+        """Register an executable Tool calling ``execute_plsql_process`` under APEX access policy."""
         fn = self._make_plsql_tool_fn(
             pool,
             policy,
@@ -289,25 +310,35 @@ class ApexGateway:
         input_schema: dict[str, Any],
         policy: ApexAccessPolicy,
         *,
+        method: ORDSRestMethod = "POST",
         bearer_token: str = "",
         context: ApexSessionContext | None = None,
         is_mutating: bool = False,
         amount: float = 0.0,
         required_scheme: str | None = None,
+        auth_provider: ORDSAuthProvider | None = None,
     ) -> Tool:
-        """Register an executable Tool calling execute_ords_rest under APEX access policy."""
+        """Register an executable Tool calling ``execute_ords_rest`` with the requested HTTP verb."""
+        normalized_method = _validate_rest_method(method)
 
-        async def _ords_tool_fn(confirmation_token: str | None = None, **payload: Any) -> dict[str, Any]:
+        async def _ords_tool_fn(
+            confirmation_token: str | None = None,
+            etag: str | None = None,
+            **payload: Any,
+        ) -> dict[str, Any]:
             return await self.execute_ords_rest(
                 policy,
                 service_alias,
                 payload,
+                method=normalized_method,
                 bearer_token=bearer_token,
                 context=context,
                 is_mutating=is_mutating,
                 amount=amount,
                 required_scheme=required_scheme,
                 confirmation_token=confirmation_token,
+                etag=etag,
+                auth_provider=auth_provider,
             )
 
         return self._register_bound_tool(
@@ -366,7 +397,7 @@ class ApexGateway:
             workspace_id=policy.workspace_id if policy.workspace_id is not None else context.workspace_id,
         )
         bind_clauses = ", ".join(f"{k} => :{k}" for k in binds)
-        async with OracleSessionManager.acquire_scoped(
+        async with ApexSessionManager.acquire_scoped(
             pool,
             scoped_ctx,
             trace_id=trace_id,
@@ -388,14 +419,21 @@ class ApexGateway:
         service_alias: str,
         payload: dict[str, Any],
         *,
+        method: ORDSRestMethod = "POST",
+        query_params: Mapping[str, Any] | None = None,
+        etag: str | None = None,
         bearer_token: str = "",
         context: ApexSessionContext | None = None,
         is_mutating: bool = False,
         amount: float = 0.0,
         required_scheme: str | None = None,
         confirmation_token: str | None = None,
+        auth_provider: ORDSAuthProvider | None = None,
     ) -> dict[str, Any]:
-        """Execute an Oracle ORDS REST endpoint or 26ai Duality View action with policy checks."""
+        """Execute an Oracle ORDS REST endpoint or 26ai Duality View action using any supported HTTP verb."""
+        normalized_method = _validate_rest_method(method)
+        if etag is not None:
+            validate_header_value(etag, "If-Match ETag")
         if not await self._authorize_and_confirm(
             policy,
             service_alias,
@@ -407,15 +445,37 @@ class ApexGateway:
             confirmation_token=confirmation_token,
         ):
             return {"status": "confirmation_required", "service_alias": service_alias}
-        headers: dict[str, str] = {"X-APEX-App-Id": str(policy.app_id)}
+
+        base_headers: dict[str, str] = {"X-APEX-App-Id": str(policy.app_id)}
         if token := bearer_token.strip():
-            headers["Authorization"] = f"Bearer {token}"
+            validate_header_value(token, "bearer_token")
+            base_headers["Authorization"] = f"Bearer {token}"
+        if etag is not None:
+            base_headers["If-Match"] = etag.strip()
         if policy.workspace_id is not None:
-            headers["X-APEX-Workspace-Id"] = str(policy.workspace_id)
+            base_headers["X-APEX-Workspace-Id"] = str(policy.workspace_id)
         if context is not None:
-            headers["X-APEX-Session-Id"] = str(context.session_id)
-            headers["X-APEX-User"] = context.app_user
-        return await self._ords_transport(service_alias, payload, headers)
+            validate_header_value(context.app_user, "X-APEX-User")
+            base_headers["X-APEX-Session-Id"] = str(context.session_id)
+            base_headers["X-APEX-User"] = context.app_user.strip()
+
+        effective_auth = auth_provider if auth_provider is not None else self._auth_provider
+        if self._custom_ords_transport is not None:
+            if effective_auth is not None:
+                auth_headers = await effective_auth.get_headers()
+                headers = merge_headers_ci(auth_headers, base_headers)
+            else:
+                headers = merge_headers_ci(base_headers)
+            return await self._custom_ords_transport(service_alias, payload, headers)
+
+        return await self._default_ords_request(
+            normalized_method,
+            service_alias,
+            payload,
+            base_headers,
+            query_params=query_params,
+            auth_provider=effective_auth,
+        )
 
     def _register_bound_tool(
         self,
@@ -493,34 +553,79 @@ class ApexGateway:
             )
         return f"{self.ords_base_url}/{service_alias.lstrip('/')}"
 
-    async def _default_ords_transport(
+    async def _default_ords_request(
         self,
+        method: ORDSRestMethod,
         service_alias: str,
         payload: dict[str, Any],
-        headers: dict[str, str],
+        base_headers: dict[str, str],
+        *,
+        query_params: Mapping[str, Any] | None,
+        auth_provider: ORDSAuthProvider | None,
     ) -> dict[str, Any]:
         target_url = self._resolve_ords_url(service_alias)
+        effective_query: dict[str, Any] = {}
+        if query_params is not None:
+            effective_query.update(query_params)
+        elif method not in _BODY_REST_METHODS and payload:
+            effective_query.update(payload)
+
+        if effective_query:
+            sep = "&" if "?" in target_url else "?"
+            target_url = f"{target_url}{sep}{urllib.parse.urlencode(effective_query, doseq=True)}"
+
+        send_body = method in _BODY_REST_METHODS
+        body_bytes = encode_json_bytes(payload) if send_body else None
+
+        if self._closed:
+            raise RuntimeError("ApexGateway is closed")
         client = self._http_client
         if client is None:
             with self._client_lock:
+                if self._closed:
+                    raise RuntimeError("ApexGateway is closed")
                 client = self._http_client
                 if client is None:
                     owned = AsyncHttpClient(follow_redirects=False)
                     self._http_client = owned
                     self._owned_http_client = owned
                     client = owned
-        resp = await client.request(
-            "POST",
-            target_url,
-            headers={"Content-Type": "application/json", "Accept": "application/json", **headers},
-            body=encode_json_bytes(payload),
-        )
-        if int(resp.status) >= 400:
-            raise RuntimeError(f"ORDS REST POST returned HTTP {int(resp.status)}")
-        if not resp.content:
-            return {}
-        decoded = decode_json(resp.content)
-        return decoded if isinstance(decoded, dict) else {"data": decoded}
+
+        method_headers: dict[str, str] = {"Accept": "application/json"}
+        if send_body:
+            method_headers["Content-Type"] = "application/json"
+
+        for attempt in range(2):
+            failed_gen: int | None = None
+            if auth_provider is not None:
+                auth_headers, failed_gen = await get_auth_headers_and_gen(auth_provider)
+                headers = (
+                    merge_headers_ci(method_headers, auth_headers, base_headers)
+                    if attempt == 0
+                    else merge_headers_ci(method_headers, base_headers, auth_headers)
+                )
+            else:
+                headers = merge_headers_ci(method_headers, base_headers)
+
+            resp = await client.request(method, target_url, headers=headers, body=body_bytes)
+            status = int(resp.status)
+            resp_headers = dict(resp.headers)
+            raw_content = bytes(resp.content)
+            if (
+                status == 401
+                and attempt == 0
+                and auth_provider is not None
+                and await notify_unauthorized(auth_provider, failed_gen)
+            ):
+                continue
+            if not 200 <= status < 300:
+                raise build_ords_error(method, target_url, status, resp_headers, raw_content)
+            if not raw_content:
+                return {}
+            decoded = decode_json(raw_content)
+            return decoded if isinstance(decoded, dict) else {"data": decoded}
+
+        raise ORDSError(status_code=401, method=method, url=target_url)
 
 
 def _deny_policy(reason: str) -> ApexPolicyDecision:
@@ -529,6 +634,22 @@ def _deny_policy(reason: str) -> ApexPolicyDecision:
 
 def _is_valid_nonnegative_number(value: Any) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value >= 0.0
+
+
+def _validate_rest_method(method: str) -> ORDSRestMethod:
+    raw: Any = method
+    normalized = raw.upper() if isinstance(raw, str) else ""
+    if normalized == "GET":
+        return "GET"
+    if normalized == "POST":
+        return "POST"
+    if normalized == "PUT":
+        return "PUT"
+    if normalized == "PATCH":
+        return "PATCH"
+    if normalized == "DELETE":
+        return "DELETE"
+    raise ValueError(f"Unsupported ORDS REST HTTP method: {method!r}; expected one of {sorted(_ALLOWED_REST_METHODS)}")
 
 
 def _with_confirmation_token_schema(input_schema: dict[str, Any], *, is_mutating: bool) -> dict[str, Any]:

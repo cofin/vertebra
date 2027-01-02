@@ -15,7 +15,7 @@ description: Use when implementing or refactoring Python framework routing, cont
 
 # Python Framework & Extensions (`python-framework`)
 
-Implementation guide for the `vertebra` Python package (`python/vertebra/`, distributed on PyPI as `vertebra-core`), including `Vertebra`, `Controller`/`Router`/`Route`/`Procedure`, hierarchical dependency injection (`Provide`, `Inject`, `Container`), server runners, and framework extensions (`litestar`, `starlette`, `fastapi`, `flask`, `django`, `sqlspec`, `alchemy`, `sqlalchemy`, `apex`, `grpc`).
+Implementation guide for the `vertebra` Python package (`python/vertebra/`, distributed on PyPI as `vertebra-core`), including `Vertebra`, `Controller`/`Router`/`Route`/`Procedure`, hierarchical dependency injection (`Provide`, `Inject`, `Container`), server runners, and framework extensions (`litestar`, `starlette`, `fastapi`, `flask`, `django`, `sqlspec`, `alchemy`, `sqlalchemy`, `ords`, `grpc`).
 
 ## Architecture & Domain References
 

@@ -134,7 +134,7 @@ nav = [
         { "Litestar" = "reference/extensions/litestar.md" },
         { "SQLSpec" = "reference/extensions/sqlspec.md" },
         { "SQLAlchemy, Alchemy and Django" = "reference/extensions/sqlalchemy.md" },
-        { "Oracle APEX" = "reference/extensions/apex.md" },
+        { "Oracle ORDS & APEX" = "reference/extensions/ords.md" },
         { "gRPC and SHM Broker" = "reference/extensions/grpc.md" },
       ] },
     ] },
@@ -147,7 +147,7 @@ nav = [
       { "Inertia, HTMX and SSR" = "reference/inertia.md" },
       { "@vertebra/client (TypeScript)" = [
         { "Core, HTTP and Realtime" = "reference/typescript-client/index.md" },
-        { "Agents, APEX and Binary Streams" = "reference/typescript-client/agents-and-data.md" },
+        { "Agents, ORDS and Binary Streams" = "reference/typescript-client/agents-and-data.md" },
         { "Framework Adapters" = "reference/typescript-client/adapters.md" },
       ] },
     ] },

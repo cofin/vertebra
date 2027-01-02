@@ -27,7 +27,7 @@ Practical guides for building, scaling, testing, and deploying applications with
 | **[Overview and Drivers](databases.md)** | Native database drivers, SQLSpec and Litestar integration, pipelining, and error handling across relational, analytical, cloud, and cache engines. |
 | **[Cloud Dialers](cloud-dialers.md)** | Direct mTLS and IAM authentication for Cloud SQL, AlloyDB, AWS RDS, Aurora DSQL, and Azure Entra ID without proxy sidecars. |
 | **[RLS, CDC and Arrow Analytics](analytics-and-cdc.md)** | Multi-tenant row-level security, logical replication and change streams, shared-memory Arrow cursors, DuckDB secret rotation, and DataFusion queries. |
-| **[SQLSpec, SQLAlchemy and Extensions](extensions.md)** | Integrations for Litestar, SQLSpec, SQLAlchemy, Advanced Alchemy, Django, gRPC, Oracle APEX, and shared-memory session brokers. |
+| **[SQLSpec, SQLAlchemy and Extensions](extensions.md)** | Integrations for Litestar, SQLSpec, SQLAlchemy, Advanced Alchemy, Django, gRPC, Oracle ORDS/APEX, and shared-memory session brokers. |
 
 ## Object storage
 

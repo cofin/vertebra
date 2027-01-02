@@ -812,7 +812,7 @@ _SERVER_ONLY_EXTENSION_FILES: tuple[str, ...] = (
 )
 
 _SERVER_ONLY_EXTENSION_PREFIX_SENTINELS: tuple[str, ...] = (
-    "vertebra/extensions/apex/__init__.py",
+    "vertebra/extensions/ords/__init__.py",
     "vertebra/extensions/django/__init__.py",
     "vertebra/extensions/fastapi/__init__.py",
     "vertebra/extensions/flask/__init__.py",

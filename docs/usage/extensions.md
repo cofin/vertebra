@@ -1,6 +1,6 @@
 # Framework Extensions
 
-`vertebra.extensions` connects Vertebra's HTTP server, worker pools, database drivers, and object storage to Litestar, SQLSpec, SQLAlchemy, Advanced Alchemy, Django, gRPC, and Oracle APEX.
+`vertebra.extensions` connects Vertebra's HTTP server, worker pools, database drivers, and object storage to Litestar, SQLSpec, SQLAlchemy, Advanced Alchemy, Django, gRPC, and Oracle ORDS/APEX.
 
 Install the frameworks and libraries your app uses; Vertebra has no extras for them:
 
@@ -434,13 +434,13 @@ app = Vertebra(
 A client that closes a streaming call stops the source iterator within `close_poll_seconds` in both runtime
 topologies, and no trailers are written. Serve the routes over HTTP/2 through TLS or `VERTEBRA_H2C=1`.
 
-## Oracle APEX Gateway
+## Oracle ORDS & APEX Integration
 
-Extend Oracle APEX applications incrementally with `vertebra.extensions.apex` and `@vertebra/client/apex`:
+Build Oracle ORDS services, 26ai JSON Relational Duality View tools, and opt-in Oracle APEX bridges with `vertebra.extensions.ords`, `@vertebra/client/ords`, and `@vertebra/client/ords/apex`:
 
-- **Session and security**: Scope Oracle sessions automatically with `DBMS_SESSION.SET_IDENTIFIER`, verify handoff tokens, and guard PL/SQL mutations with confirmation gates.
-- **Islands and offline sync**: Mount Vite-bundled React, Vue, or Svelte islands inside APEX regions and replay offline mutations with conflict detection.
-- **Federated queries and 26ai Duality Views**: Join Oracle tables with Parquet/S3 datasets through DataFusion, and expose Oracle 26ai JSON Relational Duality Views as OpenAPI endpoints and MCP tools with ETag concurrency checks.
+- **Session and security**: Scope Oracle sessions over `AsyncOraclePool` (`lease()` or `acquire()`/`release(discard=...)`) with `set_session_attrs(...)`, verify HMAC-SHA256 handoff tokens or asymmetric `RS256`/`ES256` JWKS JWTs via `ORDSSessionAuth` / `ApexSessionAuth`, and opt into `APEX_SESSION.ATTACH`/`DETACH` with `ApexSessionManager`.
+- **ORDS server API**: Expose ORDS-compatible REST Data Source collections via `ORDSCollectionHandler` and `build_ords_router` with strict allowlisted QBE (`?q={...}`) SQL compilation, `limit`/`offset`/`orderBy` pagination envelopes, and `Accept: application/vnd.apache.arrow.stream` Arrow IPC negotiation.
+- **Client, Duality Views, and APEX**: Authenticate outbound ORDS and canonical `/ords/<schema>/<view>/` Duality View CRUD calls with `ORDSOAuth2ClientCredentialsAuth`, `ORDSBearerAuth`, or `ORDSCustomHeaderAuth`; persist offline APEX HLC sync state in `AsyncCacheStore` or `SQLSpecStore`; and execute multi-verb (`GET`/`POST`/`PUT`/`PATCH`/`DELETE`) ORDS actions through `ApexGateway`.
 
 ## Shared-Memory Session Broker
 
