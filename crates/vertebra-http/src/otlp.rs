@@ -157,15 +157,19 @@ impl OtlpGuard {
     }
 }
 
+fn shutdown_owned_runtime(rt: tokio::runtime::Runtime, timeout: Duration) {
+    if tokio::runtime::Handle::try_current().is_ok() {
+        rt.shutdown_background();
+    } else {
+        rt.shutdown_timeout(timeout);
+    }
+}
+
 impl Drop for OtlpGuard {
     fn drop(&mut self) {
         self.shutdown();
         if let Some(rt) = self.owned_runtime.take() {
-            if tokio::runtime::Handle::try_current().is_ok() {
-                rt.shutdown_background();
-            } else {
-                rt.shutdown_timeout(self.export_timeout);
-            }
+            shutdown_owned_runtime(rt, self.export_timeout);
         }
     }
 }
@@ -210,9 +214,14 @@ where
         exporter_builder =
             exporter_builder.with_tls_config(ClientTlsConfig::new().with_enabled_roots());
     }
-    let exporter = exporter_builder
-        .build()
-        .map_err(|err| OtlpError::ExporterBuild(err.to_string()))?;
+    let exporter = match exporter_builder.build() {
+        Ok(exporter) => exporter,
+        Err(err) => {
+            drop(_enter);
+            shutdown_owned_runtime(owned_runtime, config.export_timeout);
+            return Err(OtlpError::ExporterBuild(err.to_string()));
+        }
+    };
 
     let resource = Resource::builder()
         .with_service_name(config.service_name.clone())
@@ -223,6 +232,7 @@ where
         .build();
     let tracer = provider.tracer("vertebra-http");
     let layer = tracing_opentelemetry::layer().with_tracer(tracer);
+    drop(_enter);
     ACTIVE_OTLP_GUARDS.fetch_add(1, Ordering::AcqRel);
     let guard = OtlpGuard {
         provider,
@@ -359,5 +369,20 @@ mod tests {
             build_otlp_layer::<tracing_subscriber::Registry>(&cfg).expect("OTLP layer in rt");
         assert!(is_active());
         drop(guard);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn build_otlp_layer_error_inside_current_thread_runtime_does_not_panic() {
+        let cfg = OtlpConfig {
+            endpoint: "http://[::1".to_owned(),
+            service_name: "vertebra-rt-err-test".to_owned(),
+            headers: Vec::new(),
+            export_timeout: Duration::from_millis(250),
+        };
+        let err = match build_otlp_layer::<tracing_subscriber::Registry>(&cfg) {
+            Ok(_) => panic!("malformed endpoint must fail cleanly"),
+            Err(err) => err,
+        };
+        assert!(matches!(err, OtlpError::ExporterBuild(_)));
     }
 }
