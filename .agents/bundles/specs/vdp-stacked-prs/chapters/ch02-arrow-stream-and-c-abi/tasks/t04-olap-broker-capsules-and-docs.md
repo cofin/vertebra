@@ -5,7 +5,7 @@ chapter_id: ch02-arrow-stream-and-c-abi
 title: "Add BigQuery, Databricks, and DuckDB streaming broker parity and sync OKF docs"
 description: "Implement BrokerDialect, GenericBrokerEngine, and broker_engine_capsule() for vertebra-bigquery and vertebra-databricks, add select_arrow_ipc paging on DuckDBBrokerDialect, register bigquery and databricks in Python BrokerEngineDiscovery and BaseBrokerTransport, and update OKF docs."
 status: stable
-state: pending
+state: completed
 priority: P2
 verification_strategy: behavior_tdd
 worksheet_format: full
@@ -58,7 +58,10 @@ plan_revision: 2
 plan_commit: "9e85026a8"
 claimed_by: null
 claimed_at: null
-commit: null
+commit: "5ce076f30"
+last_verified_at: "2027-01-02T01:45:00Z"
+last_verified_commit: "5ce076f30"
+verification_evidence: "Rust broker tests (BigQuery 7/7, Databricks 7/7, DuckDB 12/12), Python broker pytest (163/163), mypy.stubtest (3/3), ruff, mypy --platform linux, flow okf validate (190 files, 0 errors), make review-check"
 sources:
   - id: db-broker-state
     resource: repo:crates/vertebra-db/src/broker_state.rs::BrokerDialect

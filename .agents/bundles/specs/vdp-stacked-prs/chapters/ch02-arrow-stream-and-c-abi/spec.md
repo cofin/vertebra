@@ -6,7 +6,7 @@ chapter_id: ch02-arrow-stream-and-c-abi
 title: "Chapter 2: ArrowStreamSource, Arrow C ABI & OLAP Broker Parity (#733, #736)"
 description: "Define pure-Rust ArrowStreamSource and Arrow C Data Interface boundaries in vertebra-db, implement ArrowStreamSource across all 12 Arrow-capable Rust drivers, and add streaming BrokerEngineCapsule parity for BigQuery, Databricks, and DuckDB."
 status: stable
-state: planned
+state: active
 planning_quality: standard
 planning_degraded_reason: null
 planning_status: complete
@@ -15,8 +15,8 @@ depends_on_chapters:
 replan_trigger: null
 plan_revision: 2
 plan_commit: "9e85026a8"
-current_task: "ch02:t01"
-last_verified_checkpoint: null
+current_task: null
+last_verified_checkpoint: "5ce076f30"
 last_reviewed_commit: null
 generated:
   by: "flow/0.30.1"
@@ -117,7 +117,7 @@ Downstream data-plane chapters (`ch03` streaming `ArrowWireTranscoder`, `ch04` `
 
 #### Pure-Rust `ArrowStreamSource` Contract (`crates/vertebra-db/src/arrow_stream.rs`)
 ```rust
-pub trait ArrowStreamSource: Send {
+pub trait ArrowStreamSource: Send + Unpin {
     fn schema(&self) -> SchemaRef;
     fn poll_next_batch(
         self: Pin<&mut Self>,
@@ -159,7 +159,7 @@ pub trait ArrowStreamSource: Send {
 
 ## 3. Documentation & OKF Knowledge Plan
 
-Status: [0/2 files documented]
+Status: [2/2 files documented]
 
 | Target File | Kind | Owning Task | Update Summary |
 | --- | --- | --- | --- |
@@ -177,10 +177,10 @@ Status: [0/2 files documented]
 
 ## 5. Implementation Plan
 
-- [ ] `ch02:t01` — Define pure-Rust `ArrowStreamSource`, `ArrowStreamBlockingReader`, and `DIALECT_TAG_DATABRICKS`/`MONGODB` (`tasks/t01-arrow-stream-source-and-dialect-tags.md`)
-- [ ] `ch02:t02` — Implement pure-Rust Arrow C Data Interface & raw IPC `Bytes` boundaries in `arrow_c_abi.rs` (`tasks/t02-pure-rust-arrow-c-abi-and-ipc.md`)
-- [ ] `ch02:t03` — Implement pure-Rust `ArrowStreamSource` across all 12 Arrow-capable Rust driver crates (`tasks/t03-driver-arrow-stream-source-impls.md`)
-- [ ] `ch02:t04` — Add streaming broker capsules for BigQuery, Databricks, and DuckDB paging, wire Python discovery, and sync OKF docs (`tasks/t04-olap-broker-capsules-and-docs.md`)
+- [x] [ae0108a88] `ch02:t01` — Define pure-Rust `ArrowStreamSource`, `ArrowStreamBlockingReader`, and `DIALECT_TAG_DATABRICKS`/`MONGODB` (`tasks/t01-arrow-stream-source-and-dialect-tags.md`)
+- [x] [05742f0d7] `ch02:t02` — Implement pure-Rust Arrow C Data Interface & raw IPC `Bytes` boundaries in `arrow_c_abi.rs` (`tasks/t02-pure-rust-arrow-c-abi-and-ipc.md`)
+- [x] [bf14b94e5] `ch02:t03` — Implement pure-Rust `ArrowStreamSource` across all 12 Arrow-capable Rust driver crates (`tasks/t03-driver-arrow-stream-source-impls.md`)
+- [x] [5ce076f30] `ch02:t04` — Add streaming broker capsules for BigQuery, Databricks, and DuckDB paging, wire Python discovery, and sync OKF docs (`tasks/t04-olap-broker-capsules-and-docs.md`)
 
 ### Fast Chapter Gate (`< 60s`)
 
@@ -194,9 +194,9 @@ Reserve full workspace lint/stubtest, companion wheel isolation checks, and live
 
 ## 6. Current State & Remaining Plan Snapshot
 
-- **State**: `planned` (`status: stable`, `plan_revision: 2`, `plan_commit: "9e85026a8"`).
-- **Progress**: `0/4` tasks completed (`ch02:t01` through `ch02:t04` pending; stacked on `ch01-optional-pyo3-and-upgrades`).
-- **Next Action**: Start `ch02:t01` once `ch01:t02` completes (`vertebra_db::runtime` available).
+- **State**: `active` (`status: stable`, `plan_revision: 2`, `plan_commit: "9e85026a8"`, `last_verified_checkpoint: "5ce076f30"`).
+- **Progress**: `4/4` tasks completed (`ch02:t01` `ae0108a88`, `ch02:t02` `05742f0d7`, `ch02:t03` `bf14b94e5`, `ch02:t04` `5ce076f30`), pending independent closeout review.
+- **Next Action**: Complete independent code conformance and quality/debloat reviews across `e37cf7cef..HEAD` and stamp `last_reviewed_commit`.
 
 [^db-cargo]: `crates/vertebra-db/Cargo.toml` — `vertebra-db` Cargo features (`arrow-ffi`, `arrow-shm`, `broker`, `transport`).
 [^db-lib]: `crates/vertebra-db/src/lib.rs` — `vertebra-db` public exports and feature gates.

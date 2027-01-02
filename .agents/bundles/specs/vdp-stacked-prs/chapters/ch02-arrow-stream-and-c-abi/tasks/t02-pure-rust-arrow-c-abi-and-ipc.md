@@ -5,7 +5,7 @@ chapter_id: ch02-arrow-stream-and-c-abi
 title: "Implement pure-Rust Arrow C Data Interface and raw IPC Bytes boundaries"
 description: "Add crates/vertebra-db/src/arrow_c_abi.rs exposing pure-Rust FFI_ArrowArray/FFI_ArrowSchema/FFI_ArrowArrayStream export and import plus raw Arrow IPC Bytes boundaries with zero pyo3 dependencies and leak/drop/nested-type tests."
 status: stable
-state: pending
+state: completed
 priority: P2
 verification_strategy: behavior_tdd
 worksheet_format: full
@@ -26,7 +26,10 @@ plan_revision: 2
 plan_commit: "9e85026a8"
 claimed_by: null
 claimed_at: null
-commit: null
+commit: "05742f0d7"
+last_verified_at: "2027-01-02T01:45:00Z"
+last_verified_commit: "05742f0d7"
+verification_evidence: "cargo test -p vertebra-db --no-default-features --features arrow-ffi arrow_c_abi (5/5) + cargo clippy --all-targets -- -D warnings"
 sources:
   - id: db-cargo
     resource: repo:crates/vertebra-db/Cargo.toml
