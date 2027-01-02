@@ -4,7 +4,7 @@ mod arrow_ipc;
 mod arrow_py;
 mod arrow_wire;
 mod codecs;
-mod cursor;
+pub(crate) mod cursor;
 mod dialers;
 
 use pyo3::prelude::*;

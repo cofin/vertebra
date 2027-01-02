@@ -8,13 +8,12 @@ mod unix;
 mod windows;
 
 use core::ptr::NonNull;
+use std::cell::Cell;
 use std::ffi::{NulError, c_void};
 use std::io;
 use std::sync::Arc;
 use std::sync::Mutex;
-#[cfg(windows)]
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 
 #[cfg(unix)]
 use std::ffi::CString;
@@ -197,6 +196,24 @@ impl ShmError {
     }
 }
 
+thread_local! {
+    static FORCE_OVERFLOW_EPERM_TLS: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Enable or disable simulated permission errors (`EPERM` / `ERROR_ACCESS_DENIED`) in
+/// [`ShmRegion::create_overflow_region`] on the current thread, returning the previous setting.
+#[doc(hidden)]
+pub fn set_force_overflow_eperm(enabled: bool) -> bool {
+    FORCE_OVERFLOW_EPERM_TLS.with(|flag| flag.replace(enabled))
+}
+
+#[cfg(any(unix, windows))]
+pub(crate) fn is_force_overflow_eperm() -> bool {
+    FORCE_OVERFLOW_EPERM_TLS.with(Cell::get)
+        || std::env::var_os("VERTEBRA_SHM_FORCE_EPERM")
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
 /// Represents a mapped shared memory region.
 #[derive(Debug)]
 pub struct ShmRegion {
@@ -209,6 +226,8 @@ pub struct ShmRegion {
     )]
     map_len: usize,
     owner_header_offset: Option<usize>,
+    is_named: bool,
+    unlink_disarmed: AtomicBool,
     #[cfg(unix)]
     handle: ShmHandle,
     #[cfg(unix)]
@@ -233,7 +252,7 @@ unsafe impl Send for ShmRegion {}
 // interior unlink/handle state behind `Mutex` and atomics, so concurrent shared references cannot cause data races.
 unsafe impl Sync for ShmRegion {}
 
-/// C-ABI shared-memory ownership capsule for zero-copy cross-extension handoff.
+/// C-ABI shared-memory ownership capsule for zero-copy cross-extension handoff (`vertebra.ShmCapsule.v2`).
 #[repr(C)]
 #[derive(Debug)]
 pub struct ShmCapsule {
@@ -242,6 +261,9 @@ pub struct ShmCapsule {
     pub ctx: AtomicPtr<c_void>,
     pub drop_fn: unsafe extern "C" fn(*mut c_void),
     pub unlink_fn: Option<unsafe extern "C" fn(*mut c_void) -> bool>,
+    pub disarm_unlink_fn: Option<unsafe extern "C" fn(*mut c_void) -> u8>,
+    pub rearm_unlink_fn: Option<unsafe extern "C" fn(*mut c_void) -> u8>,
+    pub is_named: u8,
 }
 
 // SAFETY: `ShmCapsule` transfers ownership of a thread-safe `Arc<ShmRegion>` mapping (`Send + Sync`).
@@ -280,12 +302,54 @@ unsafe extern "C" fn unlink_shm_region_arc(ctx: *mut c_void) -> bool {
     }
 }
 
+// SAFETY: C-ABI disarm-unlink callback invoked while the caller still owns a live `ctx`
+// pointer produced by `ShmCapsule::from_arc` (or null). Returns `1` if an armed target
+// transitioned to disarmed, `0` otherwise.
+unsafe extern "C" fn disarm_unlink_shm_region_arc(ctx: *mut c_void) -> u8 {
+    if ctx.is_null() {
+        return 0;
+    }
+    #[cfg(any(unix, windows))]
+    {
+        // SAFETY: `ctx` points to a live `ShmRegion` inside an `Arc<ShmRegion>` whose strong
+        // count remains non-zero while the caller holds ownership of `ctx`.
+        let region = unsafe { &*(ctx as *const ShmRegion) };
+        u8::from(region.disarm_unlink())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        0
+    }
+}
+
+// SAFETY: C-ABI rearm-unlink callback invoked while the caller still owns a live `ctx`
+// pointer produced by `ShmCapsule::from_arc` (or null). Returns `1` if a disarmed target
+// transitioned back to armed, `0` otherwise.
+unsafe extern "C" fn rearm_unlink_shm_region_arc(ctx: *mut c_void) -> u8 {
+    if ctx.is_null() {
+        return 0;
+    }
+    #[cfg(any(unix, windows))]
+    {
+        // SAFETY: `ctx` points to a live `ShmRegion` inside an `Arc<ShmRegion>` whose strong
+        // count remains non-zero while the caller holds ownership of `ctx`.
+        let region = unsafe { &*(ctx as *const ShmRegion) };
+        u8::from(region.rearm_unlink())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        0
+    }
+}
+
 impl ShmCapsule {
-    /// Wrap an [`Arc<ShmRegion>`] into a C-ABI [`ShmCapsule`] whose `drop_fn` releases the `Arc`
-    /// and whose `unlink_fn` invokes [`ShmRegion::unlink_now`] once.
+    /// Wrap an [`Arc<ShmRegion>`] into a C-ABI [`ShmCapsule`] whose `drop_fn` releases the `Arc`,
+    /// whose `unlink_fn` invokes [`ShmRegion::unlink_now`] once, and whose `disarm_unlink_fn` /
+    /// `rearm_unlink_fn` invoke [`ShmRegion::disarm_unlink`] and [`ShmRegion::rearm_unlink`].
     pub fn from_arc(region: Arc<ShmRegion>) -> Self {
         let ptr = region.as_ptr();
         let len = region.len();
+        let is_named = u8::from(region.is_named());
         let ctx = AtomicPtr::new(Arc::into_raw(region) as *mut c_void);
         Self {
             ptr,
@@ -293,6 +357,9 @@ impl ShmCapsule {
             ctx,
             drop_fn: drop_shm_region_arc,
             unlink_fn: Some(unlink_shm_region_arc),
+            disarm_unlink_fn: Some(disarm_unlink_shm_region_arc),
+            rearm_unlink_fn: Some(rearm_unlink_shm_region_arc),
+            is_named,
         }
     }
 }
@@ -428,6 +495,8 @@ impl ShmRegion {
                 map_ptr: nn_ptr,
                 map_len: size,
                 owner_header_offset: None,
+                is_named: false,
+                unlink_disarmed: AtomicBool::new(false),
                 handle: INVALID_HANDLE,
                 owns_handle: false,
                 owns_mapping: true,
@@ -570,6 +639,8 @@ impl ShmRegion {
             map_ptr: ptr,
             map_len: len,
             owner_header_offset: None,
+            is_named: false,
+            unlink_disarmed: AtomicBool::new(false),
             #[cfg(unix)]
             handle: INVALID_HANDLE,
             #[cfg(unix)]
@@ -586,6 +657,13 @@ impl ShmRegion {
             #[cfg(windows)]
             unlink_state: Mutex::new(None),
         }
+    }
+
+    /// Return `true` when this region is backed by a named SHM object or named overflow file
+    /// that peer processes can open by name.
+    #[inline]
+    pub fn is_named(&self) -> bool {
+        self.is_named
     }
 
     pub fn len(&self) -> usize {
@@ -669,11 +747,14 @@ impl Drop for ShmRegion {
                 if self.owns_handle && self.handle != INVALID_HANDLE {
                     libc::close(self.handle);
                 }
-                let unlink_opt = self
-                    .unlink_name
-                    .get_mut()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .take();
+                let unlink_opt = if self.unlink_disarmed.load(Ordering::Acquire) {
+                    None
+                } else {
+                    self.unlink_name
+                        .get_mut()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take()
+                };
                 if let Some(name) = unlink_opt {
                     if let Ok(s) = name.to_str() {
                         crate::cleanup::unregister_owned(s);
@@ -710,11 +791,14 @@ impl Drop for ShmRegion {
                 if owns_handle && !handle.is_null() {
                     CloseHandle(handle);
                 }
-                let unlink_opt = self
-                    .unlink_state
-                    .get_mut()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .take();
+                let unlink_opt = if self.unlink_disarmed.load(Ordering::Acquire) {
+                    None
+                } else {
+                    self.unlink_state
+                        .get_mut()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take()
+                };
                 if let Some(target) = unlink_opt {
                     match target {
                         windows::WindowsUnlinkTarget::Section { reg_name } => {

@@ -8,6 +8,181 @@ pub const FLAG_TRAILERS: u16 = 1 << 5;
 pub const FLAG_SSE_PUBLISH: u16 = 1 << 6;
 /// First-and-final stream frame that completes `request_id` with an ingress SSE hub subscription.
 pub const FLAG_SSE_ATTACH: u16 = 1 << 7;
+/// Frame payload carries an encoded [`ArrowShmRefFrame`] (`VASR`) referencing a named SHM region.
+pub const FLAG_ARROW_SHM_REF: u16 = 1 << 8;
+
+/// 4-byte magic prefixing every [`ArrowShmRefFrame`] descriptor (`"VASR"`).
+pub const ARROW_SHM_REF_MAGIC: [u8; 4] = *b"VASR";
+/// Current wire version of [`ArrowShmRefFrame`].
+pub const ARROW_SHM_REF_VERSION: u16 = 1;
+/// Descriptor flag requesting ingress to unlink the named SHM segment after opening.
+pub const ARROW_SHM_REF_FLAG_UNLINK_ON_OPEN: u16 = 1 << 0;
+/// Fixed header width in bytes for [`ArrowShmRefFrame`] (`magic + version + flags + offset + len + name_len`).
+pub const ARROW_SHM_REF_HEADER_BYTES: usize = 26;
+
+/// Descriptor referencing an immutable payload slice inside a named shared-memory segment.
+///
+/// Wire layout (little-endian, 26-byte fixed header + UTF-8 `shm_name`):
+/// `[magic: 4][version: u16][flags: u16][payload_offset: u64][payload_len: u64][name_len: u16][shm_name]`
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArrowShmRefFrame {
+    pub payload_offset: u64,
+    pub payload_len: u64,
+    pub unlink_on_open: bool,
+    pub shm_name: String,
+}
+
+/// Validation and codec error for [`ArrowShmRefFrame`] (`VASR`) descriptors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum ArrowShmRefError {
+    #[error("VASR descriptor is truncated")]
+    Truncated,
+    #[error("VASR descriptor has invalid magic")]
+    BadMagic,
+    #[error("VASR descriptor has unsupported version {0}")]
+    UnsupportedVersion(u16),
+    #[error("VASR descriptor has unknown flag bits 0x{0:04x}")]
+    InvalidFlags(u16),
+    #[error("VASR descriptor has empty shm_name")]
+    EmptyName,
+    #[error("VASR descriptor has invalid shm_name")]
+    InvalidName,
+    #[error("VASR descriptor shm_name length {0} exceeds u16::MAX")]
+    NameTooLong(usize),
+    #[error("VASR descriptor shm_name is not valid UTF-8")]
+    InvalidUtf8,
+    #[error("VASR descriptor contains trailing bytes")]
+    TrailingBytes,
+    #[error("VASR descriptor payload_offset + payload_len overflows u64")]
+    RangeOverflow,
+}
+
+fn is_valid_vasr_segment(segment: &str) -> bool {
+    !segment.is_empty()
+        && segment != "."
+        && segment != ".."
+        && segment
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+/// Validate a `VASR` shared-memory segment name across Unix and Windows targets.
+pub fn validate_vasr_shm_name(name: &str) -> Result<(), ArrowShmRefError> {
+    if name.is_empty() {
+        return Err(ArrowShmRefError::EmptyName);
+    }
+    if name.len() > u16::MAX as usize {
+        return Err(ArrowShmRefError::NameTooLong(name.len()));
+    }
+    if name.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(ArrowShmRefError::InvalidName);
+    }
+    if let Some(rest) = name.strip_prefix("/tmp/vtb-") {
+        return if name.len() <= 255 && is_valid_vasr_segment(rest) {
+            Ok(())
+        } else {
+            Err(ArrowShmRefError::InvalidName)
+        };
+    }
+    if let Some(rest) = name.strip_prefix('/') {
+        #[cfg(unix)]
+        let max_len = crate::shm::SHM_NAME_MAX_LEN;
+        #[cfg(not(unix))]
+        let max_len = 255;
+        return if name.len() <= max_len && is_valid_vasr_segment(rest) {
+            Ok(())
+        } else {
+            Err(ArrowShmRefError::InvalidName)
+        };
+    }
+    #[cfg(windows)]
+    if crate::shm::is_windows_temp_vtb_path(name) {
+        if let Some(file_name) = std::path::Path::new(name)
+            .file_name()
+            .and_then(|f| f.to_str())
+            && let Some(rest) = file_name.strip_prefix("vtb-")
+            && is_valid_vasr_segment(rest)
+        {
+            return Ok(());
+        }
+        return Err(ArrowShmRefError::InvalidName);
+    }
+    Err(ArrowShmRefError::InvalidName)
+}
+
+/// Encode an [`ArrowShmRefFrame`] into its little-endian `VASR` wire representation.
+pub fn encode_arrow_shm_ref(frame: &ArrowShmRefFrame) -> Result<Vec<u8>, ArrowShmRefError> {
+    validate_vasr_shm_name(&frame.shm_name)?;
+    let name_bytes = frame.shm_name.as_bytes();
+    if frame
+        .payload_offset
+        .checked_add(frame.payload_len)
+        .is_none()
+    {
+        return Err(ArrowShmRefError::RangeOverflow);
+    }
+    let flags = if frame.unlink_on_open {
+        ARROW_SHM_REF_FLAG_UNLINK_ON_OPEN
+    } else {
+        0
+    };
+    let mut out = Vec::with_capacity(ARROW_SHM_REF_HEADER_BYTES + name_bytes.len());
+    out.extend_from_slice(&ARROW_SHM_REF_MAGIC);
+    out.extend_from_slice(&ARROW_SHM_REF_VERSION.to_le_bytes());
+    out.extend_from_slice(&flags.to_le_bytes());
+    out.extend_from_slice(&frame.payload_offset.to_le_bytes());
+    out.extend_from_slice(&frame.payload_len.to_le_bytes());
+    out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+    out.extend_from_slice(name_bytes);
+    Ok(out)
+}
+
+/// Decode and strictly validate a `VASR` wire frame into an [`ArrowShmRefFrame`].
+pub fn decode_arrow_shm_ref(raw: &[u8]) -> Result<ArrowShmRefFrame, ArrowShmRefError> {
+    if raw.len() < ARROW_SHM_REF_HEADER_BYTES {
+        return Err(ArrowShmRefError::Truncated);
+    }
+    if raw[0..4] != ARROW_SHM_REF_MAGIC {
+        return Err(ArrowShmRefError::BadMagic);
+    }
+    let version = u16::from_le_bytes([raw[4], raw[5]]);
+    if version != ARROW_SHM_REF_VERSION {
+        return Err(ArrowShmRefError::UnsupportedVersion(version));
+    }
+    let flags = u16::from_le_bytes([raw[6], raw[7]]);
+    if flags & !ARROW_SHM_REF_FLAG_UNLINK_ON_OPEN != 0 {
+        return Err(ArrowShmRefError::InvalidFlags(flags));
+    }
+    let payload_offset = u64::from_le_bytes([
+        raw[8], raw[9], raw[10], raw[11], raw[12], raw[13], raw[14], raw[15],
+    ]);
+    let payload_len = u64::from_le_bytes([
+        raw[16], raw[17], raw[18], raw[19], raw[20], raw[21], raw[22], raw[23],
+    ]);
+    if payload_offset.checked_add(payload_len).is_none() {
+        return Err(ArrowShmRefError::RangeOverflow);
+    }
+    let name_len = u16::from_le_bytes([raw[24], raw[25]]) as usize;
+    if name_len == 0 {
+        return Err(ArrowShmRefError::EmptyName);
+    }
+    let expected_len = ARROW_SHM_REF_HEADER_BYTES + name_len;
+    if raw.len() < expected_len {
+        return Err(ArrowShmRefError::Truncated);
+    }
+    if raw.len() > expected_len {
+        return Err(ArrowShmRefError::TrailingBytes);
+    }
+    let shm_name = std::str::from_utf8(&raw[ARROW_SHM_REF_HEADER_BYTES..])
+        .map_err(|_| ArrowShmRefError::InvalidUtf8)?;
+    validate_vasr_shm_name(shm_name)?;
+    Ok(ArrowShmRefFrame {
+        payload_offset,
+        payload_len,
+        unlink_on_open: (flags & ARROW_SHM_REF_FLAG_UNLINK_ON_OPEN) != 0,
+        shm_name: shm_name.to_owned(),
+    })
+}
 
 /// Reserved stream request id that carries worker pub/sub publications to the ingress.
 pub const PUBSUB_STREAM_ID: u64 = u64::MAX - 1;
@@ -410,5 +585,165 @@ mod tests {
         bad_utf8.extend_from_slice(&2_u16.to_le_bytes());
         bad_utf8.extend_from_slice(&[0xFF, 0xFE]);
         assert_eq!(decode_shm_pubsub_channel_frame(&bad_utf8), None);
+    }
+
+    #[test]
+    fn arrow_shm_ref_codec_round_trips_and_rejects_malformed_frames() {
+        let frame = ArrowShmRefFrame {
+            payload_offset: 16,
+            payload_len: 104 * 1024 * 1024,
+            unlink_on_open: true,
+            shm_name: "/vtb-arrow-01".to_owned(),
+        };
+        let encoded = encode_arrow_shm_ref(&frame).unwrap();
+        assert_eq!(
+            encoded.len(),
+            ARROW_SHM_REF_HEADER_BYTES + frame.shm_name.len()
+        );
+        assert_eq!(decode_arrow_shm_ref(&encoded).unwrap(), frame);
+
+        let no_unlink = ArrowShmRefFrame {
+            payload_offset: 0,
+            payload_len: 0,
+            unlink_on_open: false,
+            shm_name: "/tmp/vtb-zero".to_owned(),
+        };
+        let encoded_zero = encode_arrow_shm_ref(&no_unlink).unwrap();
+        assert_eq!(decode_arrow_shm_ref(&encoded_zero).unwrap(), no_unlink);
+
+        // Encode rejections
+        assert_eq!(
+            encode_arrow_shm_ref(&ArrowShmRefFrame {
+                payload_offset: 0,
+                payload_len: 10,
+                unlink_on_open: true,
+                shm_name: String::new(),
+            }),
+            Err(ArrowShmRefError::EmptyName)
+        );
+        assert_eq!(
+            encode_arrow_shm_ref(&ArrowShmRefFrame {
+                payload_offset: u64::MAX,
+                payload_len: 1,
+                unlink_on_open: true,
+                shm_name: "/vtb-ovf".to_owned(),
+            }),
+            Err(ArrowShmRefError::RangeOverflow)
+        );
+        assert_eq!(
+            encode_arrow_shm_ref(&ArrowShmRefFrame {
+                payload_offset: 0,
+                payload_len: 1,
+                unlink_on_open: true,
+                shm_name: "a".repeat(u16::MAX as usize + 1),
+            }),
+            Err(ArrowShmRefError::NameTooLong(u16::MAX as usize + 1))
+        );
+
+        // Decode rejections: truncated, bad magic, bad version, unknown flags, zero name, trailing, invalid UTF-8, overflow
+        assert_eq!(
+            decode_arrow_shm_ref(&encoded[..ARROW_SHM_REF_HEADER_BYTES - 1]),
+            Err(ArrowShmRefError::Truncated)
+        );
+        assert_eq!(
+            decode_arrow_shm_ref(&encoded[..encoded.len() - 1]),
+            Err(ArrowShmRefError::Truncated)
+        );
+
+        let mut bad_magic = encoded.clone();
+        bad_magic[0] = b'X';
+        assert_eq!(
+            decode_arrow_shm_ref(&bad_magic),
+            Err(ArrowShmRefError::BadMagic)
+        );
+
+        let mut bad_version = encoded.clone();
+        bad_version[4..6].copy_from_slice(&2u16.to_le_bytes());
+        assert_eq!(
+            decode_arrow_shm_ref(&bad_version),
+            Err(ArrowShmRefError::UnsupportedVersion(2))
+        );
+
+        let mut bad_flags = encoded.clone();
+        bad_flags[6..8].copy_from_slice(&0x0002u16.to_le_bytes());
+        assert_eq!(
+            decode_arrow_shm_ref(&bad_flags),
+            Err(ArrowShmRefError::InvalidFlags(0x0002))
+        );
+
+        let mut zero_name = encoded[..ARROW_SHM_REF_HEADER_BYTES].to_vec();
+        zero_name[24..26].copy_from_slice(&0u16.to_le_bytes());
+        assert_eq!(
+            decode_arrow_shm_ref(&zero_name),
+            Err(ArrowShmRefError::EmptyName)
+        );
+
+        let mut trailing = encoded.clone();
+        trailing.push(0);
+        assert_eq!(
+            decode_arrow_shm_ref(&trailing),
+            Err(ArrowShmRefError::TrailingBytes)
+        );
+
+        let mut invalid_utf8 = encoded.clone();
+        let last = invalid_utf8.len() - 1;
+        invalid_utf8[last] = 0xFF;
+        assert_eq!(
+            decode_arrow_shm_ref(&invalid_utf8),
+            Err(ArrowShmRefError::InvalidUtf8)
+        );
+
+        let mut range_ovf = encoded;
+        range_ovf[8..16].copy_from_slice(&u64::MAX.to_le_bytes());
+        range_ovf[16..24].copy_from_slice(&16u64.to_le_bytes());
+        assert_eq!(
+            decode_arrow_shm_ref(&range_ovf),
+            Err(ArrowShmRefError::RangeOverflow)
+        );
+
+        // Invalid shm_name rejections on both encode and decode
+        let over_posix = format!("/{}", "a".repeat(crate::shm::SHM_NAME_MAX_LEN));
+        let over_tmp = format!("/tmp/vtb-{}", "b".repeat(250));
+        for bad_name in [
+            "/",
+            "/.",
+            "/..",
+            "/a/b",
+            "/vtb\0bad",
+            "/vtb\nbad",
+            "/vtb bad",
+            "/tmp/other-1",
+            "/tmp/vtb-",
+            "/tmp/vtb-.",
+            "/tmp/vtb-..",
+            "/tmp/vtb-a/b",
+            "relative-name",
+            over_posix.as_str(),
+            over_tmp.as_str(),
+        ] {
+            assert_eq!(
+                encode_arrow_shm_ref(&ArrowShmRefFrame {
+                    payload_offset: 16,
+                    payload_len: 32,
+                    unlink_on_open: true,
+                    shm_name: bad_name.to_owned(),
+                }),
+                Err(ArrowShmRefError::InvalidName),
+                "encode should reject {bad_name:?}"
+            );
+            let mut raw = Vec::with_capacity(ARROW_SHM_REF_HEADER_BYTES + bad_name.len());
+            raw.extend_from_slice(&ARROW_SHM_REF_MAGIC);
+            raw.extend_from_slice(&ARROW_SHM_REF_VERSION.to_le_bytes());
+            raw.extend_from_slice(&ARROW_SHM_REF_FLAG_UNLINK_ON_OPEN.to_le_bytes());
+            raw.extend_from_slice(&16u64.to_le_bytes());
+            raw.extend_from_slice(&32u64.to_le_bytes());
+            raw.extend_from_slice(&(bad_name.len() as u16).to_le_bytes());
+            raw.extend_from_slice(bad_name.as_bytes());
+            assert_eq!(
+                decode_arrow_shm_ref(&raw),
+                Err(ArrowShmRefError::InvalidName),
+                "decode should reject {bad_name:?}"
+            );
+        }
     }
 }

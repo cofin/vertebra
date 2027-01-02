@@ -141,6 +141,10 @@ fn populate_vertebra_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     )?;
     m.add("STREAM_FLAG_TRAILERS", vertebra_core::ipc::FLAG_TRAILERS)?;
     m.add(
+        "STREAM_FLAG_ARROW_SHM_REF",
+        vertebra_core::ipc::FLAG_ARROW_SHM_REF,
+    )?;
+    m.add(
         "DISCOVERY_HANDLER_ID",
         vertebra_core::router::DISCOVERY_HANDLER_ID,
     )?;

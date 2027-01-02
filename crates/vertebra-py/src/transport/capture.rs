@@ -197,6 +197,7 @@ fn response_objects(py: Python<'_>, records: Vec<BridgeResponse>) -> PyResult<Ve
                     status: record.status,
                     headers: decode_headers_raw(&record.headers_raw),
                     body: record.body,
+                    arrow_shm_handoff: None,
                 },
             )
         })

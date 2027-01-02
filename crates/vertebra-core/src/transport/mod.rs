@@ -103,6 +103,7 @@ impl Backend {
 fn map_ring_pair_error(error: RingPairError) -> TransportError {
     match error {
         RingPairError::ResponseTooLarge(_) => TransportError::ResponseTooLarge,
+        RingPairError::Shm(err) if err.is_permission_error() => TransportError::ShmPermissionDenied,
         RingPairError::Channel(ChannelError::Full) => TransportError::RingFull,
         _ => TransportError::Disconnected,
     }
@@ -281,6 +282,47 @@ impl Transport {
         }
     }
 
+    /// Send a zero-copy `FLAG_FINAL | FLAG_ARROW_SHM_REF` descriptor frame through shared memory.
+    pub fn send_arrow_shm_ref(
+        &self,
+        correlation_id: u64,
+        status: u16,
+        headers_raw: &[u8],
+        shm_ref: &crate::ipc::ArrowShmRefFrame,
+    ) -> Result<(), TransportError> {
+        let encoded = crate::ipc::encode_arrow_shm_ref(shm_ref)
+            .map_err(|_| TransportError::InvalidRequest("invalid ArrowShmRefFrame"))?;
+        match &self.backend {
+            Backend::InProcess(_) => Ok(()),
+            Backend::SharedMemory(ring_pair) => {
+                let flags = crate::ipc::FLAG_FINAL | crate::ipc::FLAG_ARROW_SHM_REF;
+                match ring_pair.response_rings.send_response_with_flags(
+                    correlation_id,
+                    status,
+                    flags,
+                    headers_raw,
+                    &encoded,
+                ) {
+                    Ok(()) => Ok(()),
+                    Err(RingPairError::Channel(ChannelError::Full)) => {
+                        let _ = ring_pair.response_notifier.notify();
+                        ring_pair
+                            .response_rings
+                            .send_response_with_flags_blocking(
+                                correlation_id,
+                                status,
+                                flags,
+                                headers_raw,
+                                &encoded,
+                            )
+                            .map_err(map_ring_pair_error)
+                    }
+                    Err(err) => Err(map_ring_pair_error(err)),
+                }
+            }
+        }
+    }
+
     pub fn max_stream_frame_payload(&self) -> Option<usize> {
         match &self.backend {
             Backend::InProcess(_) => None,
@@ -372,6 +414,8 @@ pub enum TransportError {
     RingFull,
     #[error("response too large")]
     ResponseTooLarge,
+    #[error("shared-memory permission denied")]
+    ShmPermissionDenied,
     #[error("batch deserialization failed: {0}")]
     DeserializeFailed(&'static str),
     #[error("corrupt transport segment: {0}")]

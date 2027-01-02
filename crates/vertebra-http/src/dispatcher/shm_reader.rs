@@ -26,16 +26,182 @@ use tracing::{debug, error, warn};
 use tokio::io::unix::AsyncFd;
 
 use vertebra_core::bridge::{ResponseStreamFrame, StreamDelivery};
+use vertebra_core::shm::ShmRegion;
 use vertebra_core::transport::ring_pair::RingPair;
 
 use super::streams::{FrameSender, ResponseStreamRegistry};
-use crate::body::PendingResponse;
+use crate::body::{PendingResponse, shm_region_chunks};
 use crate::dispatcher::Dispatcher;
 
 pub use vertebra_core::ipc::{
-    FLAG_ERROR, FLAG_FINAL, FLAG_HEADERS_SENT, FLAG_STREAMING, FLAG_TRAILERS,
+    FLAG_ARROW_SHM_REF, FLAG_ERROR, FLAG_FINAL, FLAG_HEADERS_SENT, FLAG_STREAMING, FLAG_TRAILERS,
 };
-use vertebra_core::ipc::{MAX_PUBSUB_MESSAGE_BYTES, PUBSUB_STREAM_ID, decode_pubsub_message};
+use vertebra_core::ipc::{
+    MAX_PUBSUB_MESSAGE_BYTES, PUBSUB_STREAM_ID, decode_arrow_shm_ref, decode_pubsub_message,
+};
+
+const VTBARROW_MAGIC: &[u8; 8] = b"VTBARROW";
+const VTBARROW_HEADER_SIZE: usize = 16;
+const ERROR_500_HEADERS: &[u8] = b"\x0ccontent-type\x0a\x00text/plain";
+const ERROR_500_BODY: &[u8] = b"Internal Server Error";
+
+enum OpenedArrowShmRef {
+    Empty,
+    Mapped {
+        region: Arc<ShmRegion>,
+        start: usize,
+        end: usize,
+        unlink_on_drop: Option<String>,
+    },
+}
+
+fn has_vtbarrow_magic(region: &ShmRegion) -> bool {
+    if region.len() < VTBARROW_HEADER_SIZE {
+        return false;
+    }
+    // SAFETY: `region` is freshly opened, immutable, and at least 16 bytes long.
+    let slice = unsafe { region.as_slice() };
+    &slice[..8] == VTBARROW_MAGIC
+}
+
+fn validate_vtbarrow_bounds(region: &ShmRegion, start: usize, end: usize) -> Result<(), String> {
+    if start < VTBARROW_HEADER_SIZE {
+        return Err("VASR payload_offset overlaps VTBARROW header".to_owned());
+    }
+    // SAFETY: caller verified `has_vtbarrow_magic(region)` (`region.len() >= VTBARROW_HEADER_SIZE`).
+    let slice = unsafe { region.as_slice() };
+    let declared_len = u64::from_le_bytes([
+        slice[8], slice[9], slice[10], slice[11], slice[12], slice[13], slice[14], slice[15],
+    ]);
+    let declared_usize = usize::try_from(declared_len)
+        .map_err(|_| "VASR VTBARROW declared length overflows usize".to_owned())?;
+    let frame_end = VTBARROW_HEADER_SIZE
+        .checked_add(declared_usize)
+        .ok_or_else(|| "VASR VTBARROW frame end overflow".to_owned())?;
+    if end > region.len() || end > frame_end {
+        return Err("VASR payload range exceeds VTBARROW frame bounds".to_owned());
+    }
+    Ok(())
+}
+
+fn open_arrow_shm_ref(raw_body: &[u8]) -> Result<OpenedArrowShmRef, String> {
+    let desc =
+        decode_arrow_shm_ref(raw_body).map_err(|e| format!("invalid VASR descriptor: {e}"))?;
+    let end_u64 = desc
+        .payload_offset
+        .checked_add(desc.payload_len)
+        .ok_or_else(|| "VASR payload_offset + payload_len overflow".to_owned())?;
+    let start = usize::try_from(desc.payload_offset)
+        .map_err(|_| "VASR payload_offset overflows usize".to_owned())?;
+    let end =
+        usize::try_from(end_u64).map_err(|_| "VASR payload end overflows usize".to_owned())?;
+
+    #[cfg(unix)]
+    {
+        let region = ShmRegion::open_named_full(&desc.shm_name)
+            .map_err(|e| format!("failed to open VASR SHM `{}`: {e}", desc.shm_name))?;
+        if !has_vtbarrow_magic(&region) {
+            drop(region);
+            return Err("VASR segment missing VTBARROW header".to_owned());
+        }
+        if desc.unlink_on_open {
+            let _ = vertebra_core::shm::shm_unlink_named(&desc.shm_name);
+        }
+        validate_vtbarrow_bounds(&region, start, end)?;
+        if desc.payload_len == 0 {
+            return Ok(OpenedArrowShmRef::Empty);
+        }
+        Ok(OpenedArrowShmRef::Mapped {
+            region: Arc::new(region),
+            start,
+            end,
+            unlink_on_drop: None,
+        })
+    }
+    #[cfg(windows)]
+    {
+        let open_len = end.max(VTBARROW_HEADER_SIZE);
+        let region = match ShmRegion::open_named(&desc.shm_name, open_len) {
+            Ok(region) => region,
+            Err(vertebra_core::shm::ShmError::InvalidSize) if open_len > VTBARROW_HEADER_SIZE => {
+                ShmRegion::open_named(&desc.shm_name, VTBARROW_HEADER_SIZE)
+                    .map_err(|e| format!("failed to open VASR SHM `{}`: {e}", desc.shm_name))?
+            }
+            Err(e) => return Err(format!("failed to open VASR SHM `{}`: {e}", desc.shm_name)),
+        };
+        if !has_vtbarrow_magic(&region) {
+            drop(region);
+            return Err("VASR segment missing VTBARROW header".to_owned());
+        }
+        if let Err(err) = validate_vtbarrow_bounds(&region, start, end) {
+            drop(region);
+            if desc.unlink_on_open {
+                let _ = vertebra_core::shm::shm_unlink_named(&desc.shm_name);
+            }
+            return Err(err);
+        }
+        if desc.payload_len == 0 {
+            drop(region);
+            if desc.unlink_on_open {
+                let _ = vertebra_core::shm::shm_unlink_named(&desc.shm_name);
+            }
+            return Ok(OpenedArrowShmRef::Empty);
+        }
+        Ok(OpenedArrowShmRef::Mapped {
+            region: Arc::new(region),
+            start,
+            end,
+            unlink_on_drop: desc.unlink_on_open.then_some(desc.shm_name),
+        })
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (start, end, desc);
+        Err("VASR SHM handoff is unsupported on this platform".to_owned())
+    }
+}
+
+fn cleanup_dropped_vasr_frame(frame: &ResponseStreamFrame) {
+    if !frame.is_arrow_shm_ref() {
+        return;
+    }
+    let Ok(desc) = decode_arrow_shm_ref(&frame.body) else {
+        return;
+    };
+    if !desc.unlink_on_open {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        let Ok(region) = ShmRegion::open_named_full(&desc.shm_name) else {
+            return;
+        };
+        let is_vtbarrow = has_vtbarrow_magic(&region);
+        drop(region);
+        if is_vtbarrow {
+            let _ = vertebra_core::shm::shm_unlink_named(&desc.shm_name);
+        }
+    }
+    #[cfg(windows)]
+    {
+        let Ok(region) = ShmRegion::open_named(&desc.shm_name, VTBARROW_HEADER_SIZE) else {
+            return;
+        };
+        let is_vtbarrow = has_vtbarrow_magic(&region);
+        drop(region);
+        if is_vtbarrow {
+            let _ = vertebra_core::shm::shm_unlink_named(&desc.shm_name);
+        }
+    }
+}
+
+fn error_500_pending() -> PendingResponse {
+    PendingResponse::unary(
+        500,
+        Bytes::from_static(ERROR_500_HEADERS),
+        Bytes::from_static(ERROR_500_BODY),
+    )
+}
 
 const DRAIN_SLAB_DEFAULT_CAPACITY: usize = 64 * 1024;
 const EMPTY_SLEEP_RETRY_YIELD_THRESHOLD: u32 = 4;
@@ -377,12 +543,39 @@ fn push_response_frame(
     pending: &mut VecDeque<QueuedFrame>,
     received: &mut u64,
     queued_data: &mut u64,
-) -> bool {
+) -> Result<bool, String> {
     let terminal = frame.is_terminal();
     let has_trailers = frame.has_trailers();
     let trailers = has_trailers.then(|| ResponseStreamRegistry::decode_trailers(&frame));
-    let body_non_empty = !frame.body.is_empty();
-    if body_non_empty {
+    let mut emitted_data = false;
+
+    if frame.is_arrow_shm_ref() {
+        match open_arrow_shm_ref(&frame.body)? {
+            OpenedArrowShmRef::Empty => {}
+            OpenedArrowShmRef::Mapped {
+                region,
+                start,
+                end,
+                unlink_on_drop,
+            } => {
+                let mut chunks = shm_region_chunks(region, start, end, unlink_on_drop).peekable();
+                if chunks.peek().is_some() {
+                    emitted_data = true;
+                    *received = received.saturating_add(1);
+                    *queued_data = queued_data.saturating_add(1);
+                    while let Some(chunk) = chunks.next() {
+                        let is_last_chunk = chunks.peek().is_none();
+                        pending.push_back(QueuedFrame {
+                            frame: Frame::data(chunk),
+                            counts_credit: is_last_chunk,
+                            terminal_after: is_last_chunk && terminal && trailers.is_none(),
+                        });
+                    }
+                }
+            }
+        }
+    } else if !frame.body.is_empty() {
+        emitted_data = true;
         *received = received.saturating_add(1);
         *queued_data = queued_data.saturating_add(1);
         pending.push_back(QueuedFrame {
@@ -398,7 +591,7 @@ fn push_response_frame(
             terminal_after: terminal,
         });
     }
-    !body_non_empty && !has_trailers && terminal
+    Ok(!emitted_data && !has_trailers && terminal)
 }
 
 fn spawn_shm_stream_pump(
@@ -442,11 +635,30 @@ fn spawn_shm_stream_pump(
                             saw_terminal: &mut bool|
          -> bool {
             if frame.is_error() {
+                cleanup_dropped_vasr_frame(&frame);
                 let _ = registry.handle_error_frame(&frame);
                 return false;
             }
             let terminal = frame.is_terminal();
-            let empty_terminal = push_response_frame(frame, pending, received, queued_data);
+            let empty_terminal = match push_response_frame(frame, pending, received, queued_data) {
+                Ok(empty_terminal) => empty_terminal,
+                Err(err) => {
+                    warn!(
+                        request_id,
+                        error = %err,
+                        "aborting stream after invalid FLAG_ARROW_SHM_REF frame"
+                    );
+                    let err_frame = ResponseStreamFrame {
+                        request_id,
+                        status: 500,
+                        flags: FLAG_STREAMING | FLAG_ERROR,
+                        headers_raw: Bytes::new(),
+                        body: Bytes::new(),
+                    };
+                    let _ = registry.handle_error_frame(&err_frame);
+                    return false;
+                }
+            };
             if terminal {
                 *saw_terminal = true;
             }
@@ -457,7 +669,7 @@ fn spawn_shm_stream_pump(
             true
         };
 
-        loop {
+        'pump: loop {
             while !saw_terminal {
                 match rx.try_recv() {
                     Ok(frame) => {
@@ -468,13 +680,13 @@ fn spawn_shm_stream_pump(
                             &mut queued_data,
                             &mut saw_terminal,
                         ) {
-                            return;
+                            break 'pump;
                         }
                     }
                     Err(mpsc::error::TryRecvError::Empty) => break,
                     Err(mpsc::error::TryRecvError::Disconnected) => {
                         if pending.is_empty() {
-                            return;
+                            break 'pump;
                         }
                         break;
                     }
@@ -576,6 +788,11 @@ fn spawn_shm_stream_pump(
                 }
             }
         }
+
+        rx.close();
+        while let Ok(frame) = rx.try_recv() {
+            cleanup_dropped_vasr_frame(&frame);
+        }
     })
 }
 
@@ -605,6 +822,87 @@ impl StreamPumpTable {
         if frame.is_first() {
             let request_id = frame.request_id;
             let terminal = frame.is_terminal();
+            if frame.is_arrow_shm_ref() {
+                if terminal {
+                    let response = match open_arrow_shm_ref(&frame.body) {
+                        Ok(OpenedArrowShmRef::Empty) => {
+                            PendingResponse::unary(frame.status, frame.headers_raw, Bytes::new())
+                        }
+                        Ok(OpenedArrowShmRef::Mapped {
+                            region,
+                            start,
+                            end,
+                            unlink_on_drop,
+                        }) => PendingResponse::from_shm_region(
+                            frame.status,
+                            frame.headers_raw,
+                            region,
+                            start,
+                            end,
+                            unlink_on_drop,
+                        ),
+                        Err(err) => {
+                            warn!(
+                                request_id,
+                                error = %err,
+                                "rejecting invalid terminal streaming FLAG_ARROW_SHM_REF frame"
+                            );
+                            error_500_pending()
+                        }
+                    };
+                    dispatcher.complete(request_id, response);
+                    return;
+                }
+
+                // Non-terminal first frame carrying VASR: register stream first, then pump VASR
+                // chunks through the bounded per-stream pump.
+                let first_open = ResponseStreamFrame {
+                    request_id,
+                    status: frame.status,
+                    flags: frame.flags & !FLAG_ARROW_SHM_REF,
+                    headers_raw: frame.headers_raw,
+                    body: Bytes::new(),
+                };
+                let vasr_continuation = ResponseStreamFrame {
+                    request_id,
+                    status: frame.status,
+                    flags: (frame.flags & !FLAG_HEADERS_SENT) | FLAG_STREAMING | FLAG_ARROW_SHM_REF,
+                    headers_raw: Bytes::new(),
+                    body: frame.body,
+                };
+                let delivery = dispatcher.deliver_stream_frame(first_open).await;
+                if delivery == StreamDelivery::Accepted {
+                    if let Some(shm) = dispatcher.shm_dispatcher() {
+                        let registry = shm.stream_registry().clone();
+                        if let Some((sender, cancelled)) = registry.stream_handles(request_id) {
+                            let (tx, rx) = mpsc::unbounded_channel();
+                            if let Err(err) = tx.send(vasr_continuation) {
+                                cleanup_dropped_vasr_frame(&err.0);
+                            }
+                            let handle = spawn_shm_stream_pump(
+                                request_id,
+                                false,
+                                registry,
+                                sender,
+                                cancelled,
+                                shutdown.clone(),
+                                rx,
+                            );
+                            self.streams
+                                .insert(request_id, Some(StreamPump { tx, handle }));
+                        } else {
+                            cleanup_dropped_vasr_frame(&vasr_continuation);
+                            let _ = registry.close_stream_on_disconnect(request_id);
+                        }
+                    } else {
+                        cleanup_dropped_vasr_frame(&vasr_continuation);
+                        self.streams.insert(request_id, None);
+                    }
+                } else {
+                    cleanup_dropped_vasr_frame(&vasr_continuation);
+                }
+                return;
+            }
             let first_had_body = !frame.body.is_empty();
             let delivery = dispatcher.deliver_stream_frame(frame).await;
             if !terminal && delivery == StreamDelivery::Accepted {
@@ -636,11 +934,13 @@ impl StreamPumpTable {
         let request_id = frame.request_id;
         let terminal_or_error = frame.is_terminal() || frame.is_error();
         let Some(slot) = self.streams.get_mut(&request_id) else {
+            cleanup_dropped_vasr_frame(&frame);
             return;
         };
 
         if let Some(pump) = slot {
-            if pump.tx.send(frame).is_err() {
+            if let Err(err) = pump.tx.send(frame) {
+                cleanup_dropped_vasr_frame(&err.0);
                 self.streams.remove(&request_id);
             } else if terminal_or_error && let Some(Some(pump)) = self.streams.remove(&request_id) {
                 drop(pump.tx);
@@ -650,6 +950,7 @@ impl StreamPumpTable {
         }
 
         if frame.is_error() {
+            cleanup_dropped_vasr_frame(&frame);
             self.streams.remove(&request_id);
             let _ = dispatcher.deliver_stream_frame(frame).await;
             return;
@@ -672,6 +973,10 @@ impl StreamPumpTable {
                         }
                     },
                 };
+                if task_shutdown.is_cancelled() {
+                    cleanup_dropped_vasr_frame(&current);
+                    break;
+                }
                 let closed = tokio::select! {
                     biased;
                     _ = task_shutdown.cancelled() => true,
@@ -682,6 +987,10 @@ impl StreamPumpTable {
                 if closed {
                     break;
                 }
+            }
+            rx.close();
+            while let Ok(dropped) = rx.try_recv() {
+                cleanup_dropped_vasr_frame(&dropped);
             }
         });
 
@@ -1108,6 +1417,38 @@ pub(super) async fn drain_worker(
                 headers_raw: Bytes::copy_from_slice(frame.headers_raw),
                 body: Bytes::copy_from_slice(frame.body),
             });
+        } else if frame.flags & FLAG_ARROW_SHM_REF != 0 {
+            let response = match open_arrow_shm_ref(frame.body) {
+                Ok(OpenedArrowShmRef::Empty) => {
+                    let headers = copy_into_slab(&mut scratch.slab, frame.headers_raw);
+                    PendingResponse::unary(frame.status, headers, Bytes::new())
+                }
+                Ok(OpenedArrowShmRef::Mapped {
+                    region,
+                    start,
+                    end,
+                    unlink_on_drop,
+                }) => {
+                    let headers = copy_into_slab(&mut scratch.slab, frame.headers_raw);
+                    PendingResponse::from_shm_region(
+                        frame.status,
+                        headers,
+                        region,
+                        start,
+                        end,
+                        unlink_on_drop,
+                    )
+                }
+                Err(err) => {
+                    warn!(
+                        request_id = frame.correlation_id,
+                        error = %err,
+                        "rejecting invalid FLAG_ARROW_SHM_REF unary frame"
+                    );
+                    error_500_pending()
+                }
+            };
+            scratch.completions.push((frame.correlation_id, response));
         } else {
             let headers = copy_into_slab(&mut scratch.slab, frame.headers_raw);
             let body = copy_into_slab(&mut scratch.slab, frame.body);
@@ -1134,7 +1475,9 @@ pub(super) async fn drain_worker(
         dispatcher.complete_many(&mut scratch.completions);
     }
     if shutdown.is_cancelled() {
-        scratch.stream_frames.clear();
+        for frame in scratch.stream_frames.drain(..) {
+            cleanup_dropped_vasr_frame(&frame);
+        }
         return (had_completions || publication_chunks) && !had_stream_frames;
     }
     if had_stream_frames {

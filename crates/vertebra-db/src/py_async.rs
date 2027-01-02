@@ -157,7 +157,7 @@ pub fn vec_to_raw_response(
 }
 
 /// Canonical `PyCapsule` name used for cross-extension [`ShmCapsule`] transfers.
-pub const SHM_CAPSULE_NAME: &CStr = c"vertebra.ShmCapsule";
+pub const SHM_CAPSULE_NAME: &CStr = c"vertebra.ShmCapsule.v2";
 
 unsafe extern "C" fn shm_pycapsule_destructor(capsule_obj: *mut ffi::PyObject) {
     // SAFETY: `capsule_obj` is a valid `PyCapsule` being finalized by CPython.
@@ -191,7 +191,7 @@ unsafe extern "C" fn shm_pycapsule_destructor(capsule_obj: *mut ffi::PyObject) {
     }
 }
 
-/// Wrap an [`Arc<ShmRegion>`] in a CPython `PyCapsule` (`c"vertebra.ShmCapsule"`) holding a
+/// Wrap an [`Arc<ShmRegion>`] in a CPython `PyCapsule` (`c"vertebra.ShmCapsule.v2"`) holding a
 /// `#[repr(C)]` [`ShmCapsule`].
 pub fn wrap_shm_region_capsule(
     py: Python<'_>,
@@ -225,7 +225,7 @@ pub fn wrap_shm_region_capsule(
 }
 
 /// Construct a `vertebra._vertebra.ArrowCursor` from an unregistered [`Arc<ShmRegion>`] via
-/// `PyCapsule` (`c"vertebra.ShmCapsule"`) without cross-linking `cdylib` crates.
+/// `PyCapsule` (`c"vertebra.ShmCapsule.v2"`) without cross-linking `cdylib` crates.
 pub fn construct_py_arrow_cursor(
     py: Python<'_>,
     shm_name: &str,

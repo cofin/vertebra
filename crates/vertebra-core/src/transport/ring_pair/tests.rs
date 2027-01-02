@@ -483,7 +483,7 @@ fn ring_pair_compact_profile_and_slot_reconstruction() {
 #[cfg(unix)]
 #[test]
 fn file_backed_overflow_round_trip() {
-    let mut region = crate::shm::ShmRegion::create_file_backed("/tmp/vtb-test-ovf", 8192)
+    let region = crate::shm::ShmRegion::create_file_backed("/tmp/vtb-test-ovf", 8192)
         .expect("create file-backed overflow");
     region.disarm_unlink();
     // SAFETY: `region` was freshly created with 8192 bytes, and 18 bytes fit within it.

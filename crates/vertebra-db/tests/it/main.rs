@@ -6,6 +6,8 @@ mod arrow_ffi;
 mod arrow_shm_stream;
 #[cfg(all(feature = "arrow-shm", feature = "arrow-ffi"))]
 mod arrow_slab_ring;
+#[cfg(feature = "arrow-ffi")]
+mod arrow_wire;
 #[cfg(feature = "broker")]
 mod broker_engine_capsule;
 #[cfg(feature = "gcp")]

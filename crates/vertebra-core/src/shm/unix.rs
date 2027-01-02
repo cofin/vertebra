@@ -3,7 +3,7 @@ use std::ffi::CString;
 use std::io;
 use std::os::fd::RawFd;
 use std::sync::Mutex;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::{
     INIT_WAIT_TIMEOUT_MS, NamedAttach, PeerAuthPolicy, SHM_INIT_PENDING, SHM_INIT_READY,
@@ -342,6 +342,7 @@ impl ShmRegion {
                     continue;
                 }
             }
+            region.is_named = true;
             return Ok(region);
         }
     }
@@ -588,6 +589,7 @@ impl ShmRegion {
 
         region.len = user_len;
         region.owner_header_offset = Some(trailer_off);
+        region.is_named = true;
         region.owns_handle = true;
         region.owns_mapping = true;
         *region.unlink_name.get_mut().expect("unlink_name mutex") = Some(cname.clone());
@@ -845,30 +847,56 @@ impl ShmRegion {
         }
         region.len = user_len;
         region.owner_header_offset = Some(trailer_off);
+        region.is_named = true;
         Ok(Some(region))
     }
 
     /// Disarm automatic `shm_unlink` on drop so a peer process can open the named region.
-    pub fn disarm_unlink(&mut self) {
-        if let Some(name) = self
-            .unlink_name
-            .get_mut()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-            && let Ok(s) = name.to_str()
-        {
+    ///
+    /// Returns `true` strictly when an armed unlink target transitions to disarmed.
+    pub fn disarm_unlink(&self) -> bool {
+        let guard = self.unlink_name.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(ref name) = *guard else {
+            return false;
+        };
+        if self.unlink_disarmed.load(Ordering::Acquire) {
+            return false;
+        }
+        self.unlink_disarmed.store(true, Ordering::Release);
+        if let Ok(s) = name.to_str() {
             crate::cleanup::unregister_owned(s);
         }
+        true
+    }
+
+    /// Re-arm automatic `shm_unlink` on drop after a previously disarmed handoff is aborted.
+    ///
+    /// Returns `true` strictly when a disarmed unlink target transitions back to armed.
+    pub fn rearm_unlink(&self) -> bool {
+        let guard = self.unlink_name.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(ref name) = *guard else {
+            return false;
+        };
+        if !self.unlink_disarmed.load(Ordering::Acquire) {
+            return false;
+        }
+        self.unlink_disarmed.store(false, Ordering::Release);
+        if let Ok(s) = name.to_str() {
+            crate::cleanup::register_owned(s);
+        }
+        true
     }
 
     /// Unlink the named POSIX `/dev/shm` segment or `/tmp/vtb-*` backing file immediately
     /// while keeping the virtual-memory mapping valid until [`ShmRegion`] drops.
     pub fn unlink_now(&self) -> bool {
-        let name = self
-            .unlink_name
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
+        let name = {
+            let mut guard = self.unlink_name.lock().unwrap_or_else(|e| e.into_inner());
+            if self.unlink_disarmed.load(Ordering::Acquire) {
+                return false;
+            }
+            guard.take()
+        };
         let Some(name) = name else {
             return false;
         };
@@ -930,6 +958,7 @@ impl ShmRegion {
                 return Err(err);
             }
         };
+        region.is_named = true;
         region.owns_handle = true;
         region.owns_mapping = true;
         *region.unlink_name.get_mut().expect("unlink_name mutex") = Some(cname);
@@ -944,7 +973,26 @@ impl ShmRegion {
     /// The consumer is responsible for calling [`shm_unlink_named`] after opening the region.
     pub fn create_overflow_region(prefix: &str, size: usize) -> Result<(String, Self), ShmError> {
         let backend = std::env::var("VERTEBRA_OVERFLOW_BACKEND").ok();
-        Self::create_overflow_region_with_backend(prefix, size, backend.as_deref())
+        Self::create_overflow_region_with_options(
+            prefix,
+            size,
+            backend.as_deref(),
+            super::is_force_overflow_eperm(),
+        )
+    }
+
+    /// Create a uniquely named one-shot overflow shared memory region with explicit backend and
+    /// fault-injection controls.
+    pub fn create_overflow_region_with_options(
+        prefix: &str,
+        size: usize,
+        backend: Option<&str>,
+        force_eperm: bool,
+    ) -> Result<(String, Self), ShmError> {
+        if force_eperm {
+            return Err(io::Error::from_raw_os_error(libc::EPERM).into());
+        }
+        Self::create_overflow_region_with_backend(prefix, size, backend)
     }
 
     fn create_overflow_region_with_backend(
@@ -966,7 +1014,7 @@ impl ShmRegion {
             for _ in 0..4 {
                 let nonce = random_nonce_u64();
                 let name = format!("/vtb-{compact_prefix}-{nonce:016x}");
-                if let Ok(mut region) = Self::create_named(&name, size) {
+                if let Ok(region) = Self::create_named(&name, size) {
                     region.disarm_unlink();
                     return Ok((name, region));
                 }
@@ -977,7 +1025,7 @@ impl ShmRegion {
             let nonce = random_nonce_u64();
             let tmp_name = format!("/tmp/vtb-{prefix}-{pid:x}-{seq:x}-{nonce:016x}");
             match Self::create_file_backed(&tmp_name, size) {
-                Ok(mut region) => {
+                Ok(region) => {
                     region.disarm_unlink();
                     return Ok((tmp_name, region));
                 }
@@ -1212,6 +1260,8 @@ pub(super) unsafe fn map_fd_region(fd: RawFd, size: usize) -> Result<ShmRegion, 
         map_ptr: ptr,
         map_len: size,
         owner_header_offset: None,
+        is_named: false,
+        unlink_disarmed: AtomicBool::new(false),
         handle: fd,
         owns_handle: true,
         owns_mapping: true,
@@ -1530,7 +1580,12 @@ fn validate_shm_name(name: &str) -> Result<(), ShmError> {
     let Some(rest) = name.strip_prefix('/') else {
         return Err(ShmError::InvalidName);
     };
-    if rest.is_empty() || rest.contains('/') || rest.contains('\0') || name.len() > SHM_NAME_MAX_LEN
+    if rest.is_empty()
+        || rest == "."
+        || rest == ".."
+        || rest.contains('/')
+        || rest.contains('\0')
+        || name.len() > SHM_NAME_MAX_LEN
     {
         return Err(ShmError::InvalidName);
     }
@@ -1882,6 +1937,94 @@ mod tests {
         assert!(matches!(
             anon_kind,
             ShmBackingKind::PosixShm | ShmBackingKind::SpillFile
+        ));
+    }
+
+    #[test]
+    fn disarm_unlink_via_shared_arc_prevents_drop_and_unlink_now() {
+        let unique = super::super::unique_test_shm_name("disarm");
+        let path = format!("/tmp/vtb-{unique}");
+
+        let region = std::sync::Arc::new(
+            ShmRegion::create_file_backed(&path, 4096).expect("create_file_backed"),
+        );
+        assert!(region.is_named());
+        assert!(Path::new(&path).exists());
+
+        assert!(
+            region.disarm_unlink(),
+            "first disarm_unlink must transition armed target to disarmed"
+        );
+        assert!(
+            !region.disarm_unlink(),
+            "second disarm_unlink must return false"
+        );
+        assert!(
+            !region.unlink_now(),
+            "unlink_now must be a no-op after disarm_unlink"
+        );
+        assert!(
+            region.rearm_unlink(),
+            "rearm_unlink must restore armed target"
+        );
+        assert!(
+            !region.rearm_unlink(),
+            "second rearm_unlink must return false"
+        );
+        assert!(
+            region.disarm_unlink(),
+            "disarm_unlink must succeed again after rearm_unlink"
+        );
+        drop(region);
+        assert!(
+            Path::new(&path).exists(),
+            "disarmed backing file {path} must survive Drop"
+        );
+        shm_unlink_named(&path).expect("explicit cleanup");
+        assert!(!Path::new(&path).exists());
+
+        let rearm_unique = super::super::unique_test_shm_name("rearm");
+        let rearm_path = format!("/tmp/vtb-{rearm_unique}");
+        let rearm_region =
+            ShmRegion::create_file_backed(&rearm_path, 4096).expect("create_file_backed");
+        assert!(rearm_region.disarm_unlink());
+        assert!(rearm_region.rearm_unlink());
+        drop(rearm_region);
+        assert!(
+            !Path::new(&rearm_path).exists(),
+            "re-armed backing file {rearm_path} must be unlinked on Drop"
+        );
+
+        let anon = ShmRegion::create_in_process(4096).expect("create_in_process");
+        assert!(!anon.disarm_unlink());
+        assert!(!anon.rearm_unlink());
+    }
+
+    #[test]
+    fn validate_shm_name_rejects_dot_and_dotdot() {
+        for invalid in ["/.", "/..", "/"] {
+            assert!(
+                matches!(shm_unlink_named(invalid), Err(ShmError::InvalidName)),
+                "expected InvalidName for {invalid:?}"
+            );
+            assert!(
+                matches!(
+                    ShmRegion::open_named_full(invalid),
+                    Err(ShmError::InvalidName)
+                ),
+                "expected InvalidName for open_named_full({invalid:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn create_overflow_region_force_eperm_returns_permission_error() {
+        let err = ShmRegion::create_overflow_region_with_options("ovf", 4096, Some("tmp"), true)
+            .expect_err("forced EPERM must fail");
+        assert!(err.is_permission_error());
+        assert!(matches!(
+            err,
+            ShmError::Sys(ref io_err) if io_err.raw_os_error() == Some(libc::EPERM)
         ));
     }
 }

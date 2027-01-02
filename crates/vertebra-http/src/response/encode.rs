@@ -700,6 +700,14 @@ pub(super) async fn build_response_with_offloads(
     match resp.stream_rx {
         Some(stream_rx) => {
             if is_head {
+                if !response.headers().contains_key(header::CONTENT_LENGTH)
+                    && let Some(exact) = stream_rx.size_hint().exact()
+                    && exact > 0
+                {
+                    response
+                        .headers_mut()
+                        .insert(header::CONTENT_LENGTH, HeaderValue::from(exact));
+                }
                 drop(stream_rx);
                 *response.body_mut() = full_body(Bytes::new());
             } else {
@@ -783,4 +791,31 @@ fn is_multipart_content_type(ct: &str) -> bool {
 /// Format per header: `[name_len: u8][name: bytes][value_len: u16 LE][value: bytes]`
 pub fn encode_response_headers(headers: &[(Vec<u8>, Vec<u8>)]) -> Bytes {
     Bytes::from(encode_headers_compact(headers))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use http_body_util::BodyExt;
+    use vertebra_core::shm::ShmRegion;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn head_response_preserves_exact_content_length_for_shm_region_body() {
+        let region = Arc::new(ShmRegion::create_in_process(4096).expect("create_in_process"));
+        let pending =
+            PendingResponse::from_shm_region(200, Bytes::new(), region, 16, 16 + 1234, None);
+        let resp = build_response_with_offloads(pending, true, None, None, None, None, None).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get(header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok()),
+            Some("1234")
+        );
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        assert!(body.is_empty());
+    }
 }
