@@ -140,3 +140,75 @@ assert to_ib.bytes_copied == 0
 ```
 
 When projecting from DuckLake to Iceberg while un-flushed inlined SQL rows exist, `project_ducklake_to_iceberg` fails closed with `NotSupportedError` unless you pass `flush_inlined=True`.
+
+## Federated SQL with Apache DataFusion
+
+`DataFusionEngine` (`vertebra.db.adapters.datafusion`) joins native object-store `ListingTable` prefixes (`AmazonS3`, `GoogleCloud`, `MicrosoftAzure`, `Http`, `LocalFileSystem`), `vertebra.db.lake` Iceberg and DuckLake tables, and live relational tables (`oracle`, `postgres`, `duckdb`, `bigquery`, `snowflake`, `spanner`) inside a single in-process Apache DataFusion session with zero-copy Arrow C Stream transfer.
+
+### Partitioned Object Stores & Lakehouse Tables
+
+Register native object stores and Hive-partitioned prefixes via `register_object_store()` and `TableRegistration(table_partition_cols=...)` so DataFusion prunes partitions directly in Rust without eager full-dataset PyArrow downloads, and register `SyncLakeTable` or catalog-backed lakehouse tables with optional `snapshot_id` time travel:
+
+```python
+from vertebra.db.adapters.datafusion import DataFusionConfig, DataFusionEngine, TableRegistration
+
+engine = DataFusionEngine(DataFusionConfig())
+engine.register_object_store("s3://analytics-bucket", {"region": "us-east-1"})
+engine.register_table(
+    TableRegistration(
+        name="raw_events",
+        uri="s3://analytics-bucket/events/",
+        format="parquet",
+        table_partition_cols=(("year", "int32"), ("region", "utf8")),
+    )
+)
+engine.register_lake_table("clicks", ib_catalog.load_table("events.clicks"), snapshot_id=s1.snapshot_id)
+engine.register_table(
+    TableRegistration(
+        name="metrics",
+        uri="file:///tmp/lakehouse-shared",
+        catalog_uri="sqlite:////tmp/ducklake-catalog.sqlite",
+        source_table="main.metrics",
+        format="ducklake",
+    )
+)
+```
+
+Unregistered bare `http://` and `https://` URIs fail closed with `NotSupportedError` until explicitly opted in via `engine.register_object_store("https://host.example", ...)`.
+
+### Relational Pushdown `TableProvider`s
+
+Register any sync or async Vertebra database driver (or registry URL) via `register_relational_table()` or `TableRegistration(format="postgres" | "oracle" | "duckdb" | "bigquery" | "snowflake" | "spanner")`. `RelationalTableDataset` translates projected columns and `pyarrow.compute.Expression` predicates into dialect-parameterized SQL (`:1`, `$1`, `?`, `@pN`), defers execution until DataFusion pulls batches (`explain_plan()` issues zero remote queries), applies exact residual PyArrow filters for unpushable predicates, and closes streaming cursors early under `LIMIT`:
+
+```python
+from vertebra.db.adapters.duckdb import DuckDBConfig, SyncDuckDBDriver
+
+duck = SyncDuckDBDriver(DuckDBConfig(database=":memory:"))
+engine.register_relational_table("accounts", duck, table="accounts", dialect="duckdb")
+
+plan = engine.explain_plan(
+    "SELECT c.id, a.tier FROM clicks c JOIN accounts a ON c.id = a.id WHERE a.active = true LIMIT 10"
+)
+result = engine.execute_arrow(
+    "SELECT c.id, a.tier FROM clicks c JOIN accounts a ON c.id = a.id WHERE a.active = true LIMIT 10"
+)
+```
+
+When federating over an `AsyncDatabaseDriver` inside an active event loop, call `await engine.aexecute_arrow(...)` or `await engine.astream_arrow_ipc(...)` (synchronous `execute_arrow()` fails fast with `ImproperConfigurationError` instead of deadlocking the loop). Call `engine.close()` when finished to release any internally opened catalogs or drivers.
+
+### Parameterized `ApexFederatedQuery` Execution
+
+`ApexFederatedQuery` (`vertebra.extensions.ords.apex`) wires relational, lakehouse, and partitioned object-store sources into `DataFusionEngine` and binds APEX session variables (`:APP_ID`, `:APP_PAGE_ID`, `:APP_SESSION`, `:APP_USER`, and page items) safely through DataFusion `param_values` without string interpolation:
+
+```python
+from vertebra.extensions.ords.apex import ApexFederatedQuery, ApexFederatedSource, ApexSessionContext
+
+fed = ApexFederatedQuery()
+fed.register_source(ApexFederatedSource(name="accounts", uri="duckdb:///:memory:", format="duckdb", source_table="accounts"), driver=duck)
+fed.register_source(ApexFederatedSource(name="clicks", uri="/tmp/events/", format="parquet"))
+
+ctx = ApexSessionContext(app_id=100, page_id=12, session_id="sess-1", app_user="ALICE", page_items={"P12_TIER": "gold"})
+plan = fed.build_federated_plan(ctx, "SELECT a.id, c.amount FROM accounts a JOIN clicks c ON a.id = c.id WHERE a.tier = :P12_TIER AND a.owner = :APP_USER")
+arrow_table = fed.execute_arrow(ctx, "SELECT a.id, c.amount FROM accounts a JOIN clicks c ON a.id = c.id WHERE a.tier = :P12_TIER AND a.owner = :APP_USER")
+ipc_bytes = fed.stream_arrow_ipc(ctx, "SELECT a.id, c.amount FROM accounts a JOIN clicks c ON a.id = c.id WHERE a.tier = :P12_TIER")
+```

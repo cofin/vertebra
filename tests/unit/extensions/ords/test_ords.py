@@ -3,8 +3,11 @@
 import asyncio
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Any
 
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 
 import vertebra.extensions.ords as ords_mod
@@ -207,14 +210,30 @@ async def test_apex_offline_sync_engine_hlc_lww_and_etag_conflicts() -> None:
     assert "APEX_SESSION.DETACH;" in pool.conn.executed[2][0]
 
 
-def test_apex_federated_query_plan_with_session_bindings() -> None:
-    """Verify ApexFederatedQuery registers multi-engine sources and injects APEX session bindings."""
+def test_apex_federated_query_plan_with_session_bindings(tmp_path: Path) -> None:
+    """Verify ApexFederatedQuery registers multi-engine sources, builds real plans, and injects APEX session bindings."""
+    orders_schema = pa.schema([pa.field("id", pa.int64()), pa.field("order_id", pa.int64())])
+
+    class _StubOracleDriver:
+        dialect = "oracle"
+
+        def stream_arrow_batches(self, sql: str, parameters: Any = None, *, batch_size: int = 8192) -> Any:
+            _ = (sql, parameters, batch_size)
+            yield pa.RecordBatch.from_pylist([{"id": 1, "order_id": 1001}], schema=orders_schema)
+
+    shipments_path = tmp_path / "shipments.parquet"
+    pq.write_table(pa.Table.from_pylist([{"order_id": 1, "tracking_no": "TRK-001"}]), shipments_path)
+
     federated = ApexFederatedQuery()
-    federated.register_source(ApexFederatedSource(alias="APEX_ORDERS", uri="oracle://orders_dv", format="oracle"))
+    federated.register_source(
+        ApexFederatedSource(alias="APEX_ORDERS", uri="oracle://orders_dv", format="oracle", source_table="ORDERS_DV"),
+        driver=_StubOracleDriver(),
+        schema=orders_schema,
+    )
     federated.register_source(
         ApexFederatedSource(
             alias="ARCHIVE_SHIPMENTS",
-            uri="gs://warehouse/shipments.parquet",
+            uri=shipments_path.as_uri(),
             format="parquet",
         )
     )
@@ -227,11 +246,13 @@ def test_apex_federated_query_plan_with_session_bindings() -> None:
     )
     plan = federated.build_federated_plan(
         ctx,
-        "SELECT o.order_id, s.tracking_no FROM APEX_ORDERS o JOIN ARCHIVE_SHIPMENTS s ON o.id = s.order_id",
+        "SELECT o.order_id, s.tracking_no, :APP_USER AS active_user, :P12_WAREHOUSE_ID AS wh "
+        "FROM APEX_ORDERS o JOIN ARCHIVE_SHIPMENTS s ON o.id = s.order_id",
     )
+    assert plan["logical_plan"]
+    assert plan["physical_plan"]
     assert plan["referenced_tables"] == ["APEX_ORDERS", "ARCHIVE_SHIPMENTS"]
-    assert plan["session_binds"]["APP_USER"] == "CODY.FINCHER"
-    assert plan["session_binds"]["P12_WAREHOUSE_ID"] == "WH_WEST"
+    assert plan["session_binds"] == {"APP_USER": "CODY.FINCHER", "P12_WAREHOUSE_ID": "WH_WEST"}
 
 
 def test_apex_confirmation_gate_unification_and_clean_break_exports() -> None:
