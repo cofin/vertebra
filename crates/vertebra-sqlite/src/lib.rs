@@ -11,6 +11,7 @@ pub mod errors;
 pub mod value;
 pub mod worker;
 
+pub use arrow_bridge::{SqliteArrowStream, SqliteCancelHandle};
 pub use broker::SqliteBrokerBackend;
 #[cfg(feature = "pyo3")]
 pub use broker::broker_engine_capsule;

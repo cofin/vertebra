@@ -4,7 +4,9 @@
 //! `RecordBatch` streams into Arrow IPC stream bytes (`(Vec<u8>, usize)`), which are then framed
 //! into 16-byte `VTBARROW` shared-memory segments via `vertebra-db`.
 
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 
 use arrow_array::builder::{
     BinaryBuilder, BooleanBuilder, Float64Builder, Int64Builder, StringBuilder,
@@ -13,15 +15,21 @@ use arrow_array::{
     Array, ArrayRef, Decimal128Array, Float64Array, Int8Array, Int16Array, Int32Array, RecordBatch,
 };
 use arrow_ipc::writer::StreamWriter;
-use arrow_schema::{DataType, Field, Schema};
+use arrow_schema::{DataType, Field, Schema, SchemaRef};
+use tokio::sync::mpsc;
 use vertebra_db::arrow_ffi::{ArrowFfiInput, project_record_batch, unpack_dictionary_batch};
 use vertebra_db::arrow_shm::next_shm_name;
 use vertebra_db::arrow_shm::{
     ArrowIpcDelivery, MAX_INLINE_ARROW_IPC_BYTES, ThresholdArrowBatchWriter,
 };
 use vertebra_db::civil::format_iso_date_ymd;
+use vertebra_db::{
+    ArrowStreamSource, BoxFuture, CancelHandle, ChannelArrowStreamSource, TransportError,
+    VecArrowStreamSource,
+};
 
-use crate::errors::OracleError;
+use crate::client::OracleBreakHandle;
+use crate::errors::{OracleError, OracleErrorKind};
 use crate::types::{OracleCellValue, OracleColumn};
 
 /// Normalize an Arrow 60 [`Schema`] by lowercasing field names when `lowercase_column_names` is `true`.
@@ -264,15 +272,13 @@ pub fn rows_to_arrow_ipc(
     rows_to_arrow_ipc_chunked(columns, rows, lowercase_column_names, 8192)
 }
 
-/// Convert decoded [`OracleColumn`] metadata and [`OracleCellValue`] rows into a chunked Arrow 59 IPC stream.
-pub fn rows_to_arrow_ipc_chunked(
+fn resolve_columns_schema_and_kinds(
     columns: &[OracleColumn],
     rows: &[Vec<OracleCellValue>],
     lowercase_column_names: bool,
-    batch_size: usize,
-) -> Result<(Vec<u8>, usize), OracleError> {
+) -> (SchemaRef, Vec<ColumnArrowKind>) {
     if columns.is_empty() && rows.is_empty() {
-        return batches_to_arrow_ipc(&[], lowercase_column_names);
+        return (Arc::new(Schema::empty()), Vec::new());
     }
 
     let effective_cols: Vec<OracleColumn> = if !columns.is_empty() {
@@ -321,7 +327,21 @@ pub fn rows_to_arrow_ipc_chunked(
         })
         .collect();
 
-    let schema = Arc::new(Schema::new(fields));
+    (Arc::new(Schema::new(fields)), kinds)
+}
+
+/// Convert decoded [`OracleColumn`] metadata and [`OracleCellValue`] rows into a chunked Arrow 59 IPC stream.
+pub fn rows_to_arrow_ipc_chunked(
+    columns: &[OracleColumn],
+    rows: &[Vec<OracleCellValue>],
+    lowercase_column_names: bool,
+    batch_size: usize,
+) -> Result<(Vec<u8>, usize), OracleError> {
+    if columns.is_empty() && rows.is_empty() {
+        return batches_to_arrow_ipc(&[], lowercase_column_names);
+    }
+
+    let (schema, kinds) = resolve_columns_schema_and_kinds(columns, rows, lowercase_column_names);
     let chunk_len = batch_size.max(1);
     let mut batches = Vec::new();
     if rows.is_empty() {
@@ -463,53 +483,7 @@ pub fn rows_to_arrow_delivery(
         });
     }
 
-    let effective_cols: Vec<OracleColumn> = if !columns.is_empty() {
-        columns.to_vec()
-    } else if let Some(first) = rows.first() {
-        (0..first.len())
-            .map(|i| {
-                OracleColumn::new(
-                    format!("col_{i}"),
-                    "VARCHAR2".to_owned(),
-                    1,
-                    None,
-                    None,
-                    None,
-                    true,
-                )
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
-
-    let kinds: Vec<ColumnArrowKind> = effective_cols
-        .iter()
-        .enumerate()
-        .map(|(idx, col)| infer_column_kind(col, rows, idx))
-        .collect();
-
-    let fields: Vec<Field> = effective_cols
-        .iter()
-        .zip(kinds.iter())
-        .map(|(col, kind)| {
-            let dt = match kind {
-                ColumnArrowKind::Int64 => DataType::Int64,
-                ColumnArrowKind::Float64 => DataType::Float64,
-                ColumnArrowKind::Boolean => DataType::Boolean,
-                ColumnArrowKind::Binary => DataType::Binary,
-                ColumnArrowKind::Utf8 => DataType::Utf8,
-            };
-            let name = if lowercase_column_names {
-                col.name.to_ascii_lowercase()
-            } else {
-                col.name.clone()
-            };
-            Field::new(name, dt, col.nullable)
-        })
-        .collect();
-
-    let schema = Arc::new(Schema::new(fields));
+    let (schema, kinds) = resolve_columns_schema_and_kinds(columns, rows, lowercase_column_names);
     let (threshold_rows, max_inline_bytes) = resolve_delivery_limits(force_shm);
     let shm_name = next_shm_name("/vtb-ora-arrow", '-');
     let mut writer = ThresholdArrowBatchWriter::create_with_max_inline_bytes(
@@ -539,6 +513,35 @@ pub fn rows_to_arrow_delivery(
     writer
         .finish()
         .map_err(|e| OracleError::data_error(format!("Arrow 60 delivery finish error: {e}")))
+}
+
+fn normalize_oracledb_batch(
+    batch: &RecordBatch,
+    lowercase_column_names: bool,
+) -> Result<(SchemaRef, RecordBatch), OracleError> {
+    let orig_schema = batch.schema();
+    let mut fields = Vec::with_capacity(orig_schema.fields().len());
+    let mut columns = Vec::with_capacity(batch.num_columns());
+    for (idx, field_arc) in orig_schema.fields().iter().enumerate() {
+        let col = batch.column(idx);
+        if let Some((new_field, new_col)) = try_promote_column_to_int64(field_arc.as_ref(), col) {
+            fields.push(new_field);
+            columns.push(new_col);
+        } else {
+            fields.push(field_arc.as_ref().clone());
+            columns.push(Arc::clone(col));
+        }
+    }
+
+    let promoted_schema = Arc::new(Schema::new_with_metadata(
+        fields,
+        orig_schema.metadata().clone(),
+    ));
+    let delivery_schema = normalize_arrow59_schema(&promoted_schema, lowercase_column_names);
+    let norm_batch = RecordBatch::try_new(Arc::clone(&delivery_schema), columns).map_err(|e| {
+        OracleError::data_error(format!("Arrow 59 RecordBatch normalize error: {e}"))
+    })?;
+    Ok((delivery_schema, norm_batch))
 }
 
 /// Normalize a native `oracledb` Arrow 59 [`RecordBatch`] and stream directly into an [`ArrowIpcDelivery`].
@@ -748,6 +751,266 @@ pub fn prepare_batch_for_oracledb(
         .map_err(|e| OracleError::data_error(format!("Arrow dictionary unpack failed: {e}")))
 }
 
+/// Map an [`OracleError`] onto a canonical [`TransportError`] without panicking.
+#[must_use]
+pub fn oracle_error_to_transport(err: OracleError) -> TransportError {
+    let classified = err.classify();
+    match err {
+        OracleError::Cancelled(_) => TransportError::Cancelled,
+        OracleError::Config(msg)
+        | OracleError::Interface(msg)
+        | OracleError::InvalidIdentifier(msg) => TransportError::InvalidConfig(msg),
+        OracleError::Server { code, message } => {
+            if code == 1013 || classified.kind == OracleErrorKind::QueryCancelled {
+                TransportError::Cancelled
+            } else if matches!(code, 3113 | 3114 | 3135 | 12537) {
+                TransportError::Closed
+            } else if classified.kind == OracleErrorKind::Data {
+                TransportError::InvalidConfig(message)
+            } else {
+                TransportError::Io(std::io::Error::other(message))
+            }
+        }
+        OracleError::Transport { code, message } => {
+            if code == Some(1013) || classified.kind == OracleErrorKind::QueryCancelled {
+                TransportError::Cancelled
+            } else if matches!(code, Some(3113 | 3114 | 3135 | 12537))
+                || message.to_ascii_lowercase().contains("closed")
+                || message.to_ascii_lowercase().contains("eof")
+            {
+                TransportError::Closed
+            } else {
+                TransportError::Io(std::io::Error::other(message))
+            }
+        }
+        OracleError::PoolExhausted(msg) | OracleError::Auth(msg) => {
+            TransportError::Io(std::io::Error::other(msg))
+        }
+    }
+}
+
+impl CancelHandle for OracleBreakHandle {
+    fn cancel(&self) -> BoxFuture<'_, Result<(), TransportError>> {
+        self.break_execution();
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// [`CancelHandle`] adapter wrapping [`OracleBreakHandle`] for out-of-band Oracle statement break.
+#[derive(Clone)]
+pub struct OracleCancelHandle {
+    break_handle: Arc<OracleBreakHandle>,
+}
+
+impl std::fmt::Debug for OracleCancelHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OracleCancelHandle")
+            .field("is_cancelled", &self.break_handle.is_cancelled())
+            .finish()
+    }
+}
+
+impl OracleCancelHandle {
+    /// Wrap an [`OracleBreakHandle`] as an [`OracleCancelHandle`].
+    #[must_use]
+    pub fn new(break_handle: Arc<OracleBreakHandle>) -> Self {
+        Self { break_handle }
+    }
+
+    /// Borrow the underlying [`OracleBreakHandle`].
+    #[must_use]
+    pub fn break_handle(&self) -> &Arc<OracleBreakHandle> {
+        &self.break_handle
+    }
+}
+
+impl CancelHandle for OracleCancelHandle {
+    fn cancel(&self) -> BoxFuture<'_, Result<(), TransportError>> {
+        self.break_handle.break_execution();
+        Box::pin(async { Ok(()) })
+    }
+}
+
+enum OracleArrowStreamInner {
+    Channel(ChannelArrowStreamSource),
+    ChunkedRows {
+        kinds: Vec<ColumnArrowKind>,
+        rows: Vec<Vec<OracleCellValue>>,
+        offset: usize,
+        batch_size: usize,
+        break_handle: Option<Arc<OracleBreakHandle>>,
+        exhausted: bool,
+    },
+    Batches(VecArrowStreamSource),
+}
+
+/// Pure-Rust [`ArrowStreamSource`] streaming chunked Arrow [`RecordBatch`]es for Oracle 26ai.
+pub struct OracleArrowStream {
+    schema: SchemaRef,
+    cancel: Option<Arc<dyn CancelHandle>>,
+    inner: OracleArrowStreamInner,
+}
+
+impl std::fmt::Debug for OracleArrowStream {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let kind = match &self.inner {
+            OracleArrowStreamInner::Channel(_) => "channel",
+            OracleArrowStreamInner::ChunkedRows { .. } => "chunked_rows",
+            OracleArrowStreamInner::Batches(_) => "batches",
+        };
+        f.debug_struct("OracleArrowStream")
+            .field("kind", &kind)
+            .field("columns", &self.schema.fields().len())
+            .field("has_cancel", &self.cancel.is_some())
+            .finish()
+    }
+}
+
+impl OracleArrowStream {
+    /// Create a bounded-channel [`OracleArrowStream`] paired with an optional [`CancelHandle`].
+    #[must_use]
+    pub fn from_channel(
+        schema: SchemaRef,
+        rx: mpsc::Receiver<Result<RecordBatch, TransportError>>,
+        cancel: Option<Arc<dyn CancelHandle>>,
+    ) -> Self {
+        let source = ChannelArrowStreamSource::new(Arc::clone(&schema), rx, None);
+        Self {
+            schema,
+            cancel,
+            inner: OracleArrowStreamInner::Channel(source),
+        }
+    }
+
+    /// Create an [`OracleArrowStream`] over pre-built [`RecordBatch`]es, preserving `schema()`
+    /// even when `batches` is empty.
+    #[must_use]
+    pub fn from_batches(
+        schema: SchemaRef,
+        batches: Vec<RecordBatch>,
+        cancel: Option<Arc<dyn CancelHandle>>,
+    ) -> Self {
+        let source = VecArrowStreamSource::new(Arc::clone(&schema), batches);
+        Self {
+            schema,
+            cancel,
+            inner: OracleArrowStreamInner::Batches(source),
+        }
+    }
+
+    /// Create an incrementally chunked [`OracleArrowStream`] from decoded Oracle `columns` and
+    /// `rows`, optionally paired with an [`OracleBreakHandle`].
+    #[must_use]
+    pub fn from_rows(
+        columns: &[OracleColumn],
+        rows: Vec<Vec<OracleCellValue>>,
+        lowercase_column_names: bool,
+        batch_size: usize,
+        break_handle: Option<Arc<OracleBreakHandle>>,
+    ) -> Self {
+        let (schema, kinds) =
+            resolve_columns_schema_and_kinds(columns, &rows, lowercase_column_names);
+        let cancel = break_handle
+            .as_ref()
+            .map(|bh| Arc::new(OracleCancelHandle::new(Arc::clone(bh))) as Arc<dyn CancelHandle>);
+        Self {
+            schema,
+            cancel,
+            inner: OracleArrowStreamInner::ChunkedRows {
+                kinds,
+                rows,
+                offset: 0,
+                batch_size: batch_size.max(1),
+                break_handle,
+                exhausted: false,
+            },
+        }
+    }
+
+    /// Normalize a native `oracledb` [`RecordBatch`] and slice it into bounded `batch_size` chunks,
+    /// preserving the normalized schema when `batch` has zero rows.
+    pub fn from_oracledb_batch(
+        batch: &RecordBatch,
+        lowercase_column_names: bool,
+        batch_size: usize,
+        cancel: Option<Arc<dyn CancelHandle>>,
+    ) -> Result<Self, OracleError> {
+        let (delivery_schema, norm_batch) =
+            normalize_oracledb_batch(batch, lowercase_column_names)?;
+        let chunk_len = batch_size.max(1);
+        let total_rows = norm_batch.num_rows();
+        let mut slices = Vec::new();
+        let mut offset = 0usize;
+        while offset < total_rows {
+            let len = (total_rows - offset).min(chunk_len);
+            slices.push(norm_batch.slice(offset, len));
+            offset += len;
+        }
+        Ok(Self::from_batches(delivery_schema, slices, cancel))
+    }
+
+    /// Attach or replace the stream's out-of-band [`CancelHandle`].
+    #[must_use]
+    pub fn with_cancel(mut self, cancel: Arc<dyn CancelHandle>) -> Self {
+        self.cancel = Some(cancel);
+        self
+    }
+}
+
+impl ArrowStreamSource for OracleArrowStream {
+    fn schema(&self) -> SchemaRef {
+        Arc::clone(&self.schema)
+    }
+
+    fn poll_next_batch(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<RecordBatch, TransportError>>> {
+        let schema = Arc::clone(&self.schema);
+        match &mut self.inner {
+            OracleArrowStreamInner::Channel(source) => Pin::new(source).poll_next_batch(cx),
+            OracleArrowStreamInner::Batches(source) => Pin::new(source).poll_next_batch(cx),
+            OracleArrowStreamInner::ChunkedRows {
+                kinds,
+                rows,
+                offset,
+                batch_size,
+                break_handle,
+                exhausted,
+            } => {
+                if *exhausted {
+                    return Poll::Ready(None);
+                }
+                if break_handle.as_ref().is_some_and(|bh| bh.is_cancelled()) {
+                    *exhausted = true;
+                    return Poll::Ready(Some(Err(TransportError::Cancelled)));
+                }
+                if *offset >= rows.len() {
+                    *exhausted = true;
+                    return Poll::Ready(None);
+                }
+                let end = (*offset).saturating_add(*batch_size).min(rows.len());
+                let chunk = &rows[*offset..end];
+                *offset = end;
+                if *offset >= rows.len() {
+                    *exhausted = true;
+                }
+                match build_record_batch_chunk(&schema, kinds, chunk) {
+                    Ok(batch) => Poll::Ready(Some(Ok(batch))),
+                    Err(err) => {
+                        *exhausted = true;
+                        Poll::Ready(Some(Err(oracle_error_to_transport(err))))
+                    }
+                }
+            }
+        }
+    }
+
+    fn cancel_handle(&self) -> Option<Arc<dyn CancelHandle>> {
+        self.cancel.as_ref().map(Arc::clone)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use arrow_array::types::Int32Type;
@@ -843,5 +1106,150 @@ mod tests {
 
         let empty_err = decode_arrow_ipc_or_vtbarrow(b"").expect_err("empty payload");
         assert!(empty_err.to_string().contains("Arrow IPC payload is empty"));
+    }
+
+    fn assert_oracle_stream_send_unpin<T: ArrowStreamSource + Send + Unpin>() {}
+
+    #[tokio::test]
+    async fn oracle_arrow_stream_chunked_rows_zero_row_and_break_cancel() {
+        use vertebra_db::ArrowStreamSourceExt;
+
+        assert_oracle_stream_send_unpin::<OracleArrowStream>();
+
+        let cols = vec![
+            OracleColumn::new(
+                "ID".to_owned(),
+                "NUMBER".to_owned(),
+                2,
+                Some(22),
+                Some(10),
+                Some(0),
+                false,
+            ),
+            OracleColumn::new(
+                "NAME".to_owned(),
+                "VARCHAR2".to_owned(),
+                1,
+                Some(64),
+                None,
+                None,
+                true,
+            ),
+        ];
+        let rows = vec![
+            vec![
+                OracleCellValue::Int(1),
+                OracleCellValue::Str("Ada".to_owned()),
+            ],
+            vec![OracleCellValue::Int(2), OracleCellValue::Null],
+            vec![
+                OracleCellValue::Int(3),
+                OracleCellValue::Str("Grace".to_owned()),
+            ],
+        ];
+
+        let mut stream = OracleArrowStream::from_rows(&cols, rows.clone(), true, 2, None);
+        let schema = stream.schema();
+        assert_eq!(schema.fields().len(), 2);
+        assert_eq!(schema.field(0).name(), "id");
+        assert_eq!(schema.field(0).data_type(), &DataType::Int64);
+        assert_eq!(schema.field(1).name(), "name");
+        assert_eq!(schema.field(1).data_type(), &DataType::Utf8);
+
+        let b1 = stream.next_batch().await.expect("batch 1").expect("ok");
+        assert_eq!(b1.num_rows(), 2);
+        let b2 = stream.next_batch().await.expect("batch 2").expect("ok");
+        assert_eq!(b2.num_rows(), 1);
+        assert!(stream.next_batch().await.is_none());
+        assert!(stream.next_batch().await.is_none());
+
+        // Zero-row stream preserves declared schema.
+        let mut empty_stream = OracleArrowStream::from_rows(&cols, Vec::new(), true, 4, None);
+        assert_eq!(empty_stream.schema(), schema);
+        assert!(empty_stream.next_batch().await.is_none());
+        assert_eq!(empty_stream.schema(), schema);
+
+        // Armed OracleBreakHandle wired through CancelHandle stops iteration with Cancelled.
+        let break_handle = Arc::new(OracleBreakHandle::new());
+        break_handle.begin_operation();
+        let mut cancel_stream =
+            OracleArrowStream::from_rows(&cols, rows, true, 1, Some(Arc::clone(&break_handle)));
+        let first = cancel_stream.next_batch().await.unwrap().unwrap();
+        assert_eq!(first.num_rows(), 1);
+        cancel_stream
+            .cancel_handle()
+            .expect("cancel handle")
+            .cancel()
+            .await
+            .expect("cancel ok");
+        assert!(break_handle.is_cancelled());
+        let cancel_err = cancel_stream.next_batch().await.unwrap().unwrap_err();
+        assert!(matches!(cancel_err, TransportError::Cancelled));
+        assert_eq!(cancel_err.sqlstate(), Some("57014"));
+        assert!(cancel_stream.next_batch().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn oracle_arrow_stream_channel_and_error_mapping() {
+        use vertebra_db::ArrowStreamSourceExt;
+
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int64Array::from(vec![7, 8]))],
+        )
+        .unwrap();
+
+        let break_handle: Arc<dyn CancelHandle> = Arc::new(OracleBreakHandle::new());
+        let (tx, rx) = mpsc::channel(2);
+        tx.send(Ok(batch)).await.unwrap();
+        tx.send(Err(oracle_error_to_transport(OracleError::Server {
+            code: 1013,
+            message: "ORA-01013: user requested cancel".to_owned(),
+        })))
+        .await
+        .unwrap();
+        drop(tx);
+
+        let mut stream: Box<dyn ArrowStreamSource> = Box::new(OracleArrowStream::from_channel(
+            Arc::clone(&schema),
+            rx,
+            Some(break_handle),
+        ));
+        assert_eq!(stream.schema(), schema);
+        assert!(stream.cancel_handle().is_some());
+        assert_eq!(stream.next_batch().await.unwrap().unwrap().num_rows(), 2);
+        assert!(matches!(
+            stream.next_batch().await.unwrap().unwrap_err(),
+            TransportError::Cancelled
+        ));
+        assert!(stream.next_batch().await.is_none());
+
+        assert!(matches!(
+            oracle_error_to_transport(OracleError::Cancelled("aborted".to_owned())),
+            TransportError::Cancelled
+        ));
+        assert!(matches!(
+            oracle_error_to_transport(OracleError::Server {
+                code: 3113,
+                message: "ORA-03113: end-of-file on communication channel".to_owned(),
+            }),
+            TransportError::Closed
+        ));
+        assert!(matches!(
+            oracle_error_to_transport(OracleError::Transport {
+                code: None,
+                message: "connection reset".to_owned(),
+            }),
+            TransportError::Io(_)
+        ));
+        assert!(matches!(
+            oracle_error_to_transport(OracleError::data_error("schema mismatch")),
+            TransportError::InvalidConfig(_)
+        ));
+        assert!(matches!(
+            oracle_error_to_transport(OracleError::Config("bad dsn".to_owned())),
+            TransportError::InvalidConfig(_)
+        ));
     }
 }

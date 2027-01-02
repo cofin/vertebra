@@ -7,6 +7,8 @@ pub mod codec;
 pub mod cursor;
 pub mod errors;
 
+pub use crate::arrow_ipc::{BigQueryArrowStream, bigquery_error_to_transport};
+
 #[cfg(any(feature = "pyo3", test))]
 use std::collections::HashMap;
 #[cfg(feature = "pyo3")]

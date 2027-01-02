@@ -1,10 +1,15 @@
-use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::collections::VecDeque;
+use std::fmt;
+use std::io;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, Weak};
+use std::task::{Context, Poll, Waker};
 
 use arrow_array::RecordBatch;
-use arrow_schema::{DataType, Field, Schema};
+use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use duckdb::types::Value as DuckValue;
-use duckdb::{CachedStatement, Connection, Statement, params_from_iter};
+use duckdb::{CachedStatement, Connection, InterruptHandle, Statement, params_from_iter};
 use vertebra_db::arrow_ffi::{
     ArrowFfiInput, decode_arrow_ipc_or_vtbarrow, project_record_batch, resolve_column_indices,
 };
@@ -13,13 +18,14 @@ use vertebra_db::arrow_shm::{
     ArrowIpcDelivery, ShmArrowBatchWriter, write_batches_to_shm_ipc,
     write_batches_to_shm_unregistered, write_shm_arrow_region_unregistered,
 };
+use vertebra_db::{ArrowStreamSource, BoxFuture, CancelHandle, TransportError};
 
 use crate::errors::DuckDBClientError;
 use crate::inner::{
-    ArrowResultPayload, BoundParams, BulkLoadSource, CancelFlag, ColumnHint, QueryResultSet,
-    ShmArrowPayload, TxBulkLoadSource, column_hint_for_field,
+    ArrowResultPayload, BoundParams, BulkLoadSource, CancelFlag, ColumnHint, DuckDBInner,
+    QueryResultSet, ShmArrowPayload, TxBulkLoadSource, column_hint_for_field,
 };
-use crate::sql::validate_sql_identifier;
+use crate::sql::{normalize_named_sql, validate_sql_identifier};
 
 fn resolve_ordered_params<'a>(
     stmt: &duckdb::Statement<'_>,
@@ -726,5 +732,714 @@ const fn infer_duck_value_ddl(val: &DuckValue) -> &'static str {
         DuckValue::Float(_) | DuckValue::Double(_) => "DOUBLE",
         DuckValue::Blob(_) => "BLOB",
         _ => "VARCHAR",
+    }
+}
+
+const DEFAULT_ARROW_STREAM_BATCH_SIZE: usize = 8_192;
+const DEFAULT_ARROW_STREAM_CHANNEL_CAPACITY: usize = 4;
+
+/// Map a [`DuckDBClientError`] into an engine-neutral [`TransportError`].
+#[must_use]
+pub fn duckdb_error_to_transport(err: DuckDBClientError) -> TransportError {
+    match err {
+        DuckDBClientError::QueryTimeout(_) => TransportError::Cancelled,
+        DuckDBClientError::InvalidInput(msg) => TransportError::InvalidConfig(msg),
+        DuckDBClientError::Operational(msg) if msg.to_ascii_lowercase().contains("closed") => {
+            TransportError::Closed
+        }
+        other => TransportError::Io(io::Error::other(other.to_string())),
+    }
+}
+
+struct BoundedBatchQueueState {
+    buf: VecDeque<Result<RecordBatch, TransportError>>,
+    capacity: usize,
+    closed_by_producer: bool,
+    closed_by_consumer: bool,
+    consumer_waker: Option<Waker>,
+}
+
+struct BoundedBatchQueue {
+    state: Mutex<BoundedBatchQueueState>,
+    space_available: Condvar,
+}
+
+impl BoundedBatchQueue {
+    fn new(capacity: usize) -> Self {
+        let cap = capacity.max(1);
+        Self {
+            state: Mutex::new(BoundedBatchQueueState {
+                buf: VecDeque::with_capacity(cap),
+                capacity: cap,
+                closed_by_producer: false,
+                closed_by_consumer: false,
+                consumer_waker: None,
+            }),
+            space_available: Condvar::new(),
+        }
+    }
+
+    fn push(&self, item: Result<RecordBatch, TransportError>, cancelled: &AtomicBool) -> bool {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while !guard.closed_by_consumer
+            && !cancelled.load(Ordering::Acquire)
+            && guard.buf.len() >= guard.capacity
+        {
+            guard = self
+                .space_available
+                .wait(guard)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        if guard.closed_by_consumer {
+            return false;
+        }
+        if cancelled.load(Ordering::Acquire) && item.is_ok() {
+            return false;
+        }
+        guard.buf.push_back(item);
+        let waker = guard.consumer_waker.take();
+        drop(guard);
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+        true
+    }
+
+    fn close_producer(&self) {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.closed_by_producer = true;
+        let waker = guard.consumer_waker.take();
+        drop(guard);
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+
+    fn notify_cancelled(&self) {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let waker = guard.consumer_waker.take();
+        self.space_available.notify_all();
+        drop(guard);
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+
+    fn close_consumer(&self) {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.closed_by_consumer = true;
+        guard.buf.clear();
+        guard.consumer_waker = None;
+        self.space_available.notify_all();
+    }
+
+    fn poll_pop(&self, cx: &mut Context<'_>) -> Poll<Option<Result<RecordBatch, TransportError>>> {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(item) = guard.buf.pop_front() {
+            self.space_available.notify_one();
+            return Poll::Ready(Some(item));
+        }
+        if guard.closed_by_producer {
+            return Poll::Ready(None);
+        }
+        match &mut guard.consumer_waker {
+            Some(existing) if existing.will_wake(cx.waker()) => {}
+            slot => *slot = Some(cx.waker().clone()),
+        }
+        Poll::Pending
+    }
+}
+
+struct ProducerCloseGuard {
+    queue: Arc<BoundedBatchQueue>,
+}
+
+impl Drop for ProducerCloseGuard {
+    fn drop(&mut self) {
+        self.queue.close_producer();
+    }
+}
+
+/// Out-of-band [`CancelHandle`] backed by a DuckDB [`InterruptHandle`].
+pub struct DuckDBCancelHandle {
+    interrupt_handle: Arc<InterruptHandle>,
+    cancelled: Arc<AtomicBool>,
+    queue: Mutex<Option<Weak<BoundedBatchQueue>>>,
+}
+
+impl fmt::Debug for DuckDBCancelHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DuckDBCancelHandle")
+            .field("cancelled", &self.cancelled.load(Ordering::Acquire))
+            .finish()
+    }
+}
+
+impl DuckDBCancelHandle {
+    /// Create a cancellation handle bound to `conn`'s [`InterruptHandle`].
+    #[must_use]
+    pub fn from_connection(conn: &Connection) -> Self {
+        Self::new(conn.interrupt_handle())
+    }
+
+    /// Wrap an existing [`duckdb::InterruptHandle`].
+    #[must_use]
+    pub fn new(interrupt_handle: Arc<InterruptHandle>) -> Self {
+        Self {
+            interrupt_handle,
+            cancelled: Arc::new(AtomicBool::new(false)),
+            queue: Mutex::new(None),
+        }
+    }
+
+    /// Return `true` once cancellation has been signaled.
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+
+    fn bind_queue(&self, queue: &Arc<BoundedBatchQueue>) {
+        let mut guard = self
+            .queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = Some(Arc::downgrade(queue));
+    }
+
+    fn interrupt_background(&self) {
+        self.interrupt_handle.interrupt();
+    }
+}
+
+impl CancelHandle for DuckDBCancelHandle {
+    fn cancel(&self) -> BoxFuture<'_, Result<(), TransportError>> {
+        self.cancelled.store(true, Ordering::SeqCst);
+        self.interrupt_handle.interrupt();
+        let queue = self
+            .queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .and_then(Weak::upgrade);
+        if let Some(q) = queue {
+            q.notify_cancelled();
+        }
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// Pure-Rust [`ArrowStreamSource`] streaming bounded Arrow [`RecordBatch`] chunks from a live
+/// DuckDB query paired with a [`DuckDBCancelHandle`].
+pub struct DuckDBArrowStream {
+    schema: SchemaRef,
+    queue: Arc<BoundedBatchQueue>,
+    cancel: Arc<DuckDBCancelHandle>,
+    stopped: Arc<AtomicBool>,
+    finished: bool,
+}
+
+impl DuckDBArrowStream {
+    /// Open a streaming Arrow query against a cloned connection from `inner`.
+    pub fn open(
+        inner: &DuckDBInner,
+        sql: impl Into<String>,
+        params: BoundParams,
+        batch_size: usize,
+    ) -> Result<Self, TransportError> {
+        let sql = sql.into();
+        if inner.closed.load(Ordering::Acquire) {
+            return Err(TransportError::Closed);
+        }
+        if sql.contains('\0') {
+            return Err(TransportError::InvalidConfig(
+                "SQL statement must not contain NUL bytes".to_string(),
+            ));
+        }
+        let facts = inner.statement_facts(&sql);
+        if inner.read_only && facts.mutating {
+            return Err(TransportError::InvalidConfig(
+                "Cannot execute mutating SQL statement in read-only mode".to_string(),
+            ));
+        }
+        let effective_sql = match &params {
+            BoundParams::Named(_) => facts.named_sql.to_string(),
+            _ => sql,
+        };
+        let conn = inner
+            .clone_pinned_connection()
+            .map_err(duckdb_error_to_transport)?;
+        let cancel = Arc::new(DuckDBCancelHandle::from_connection(&conn));
+        Self::open_connection_with_cancel(conn, effective_sql, params, batch_size, cancel)
+    }
+
+    /// Open a streaming Arrow query on an owned [`duckdb::Connection`].
+    pub fn open_connection(
+        conn: Connection,
+        sql: impl Into<String>,
+        params: BoundParams,
+        batch_size: usize,
+    ) -> Result<Self, TransportError> {
+        let cancel = Arc::new(DuckDBCancelHandle::from_connection(&conn));
+        Self::open_connection_with_cancel(conn, sql, params, batch_size, cancel)
+    }
+
+    /// Open a streaming Arrow query on an owned [`duckdb::Connection`] with a caller-supplied
+    /// [`DuckDBCancelHandle`] so cancellation can interrupt even initial execution.
+    pub fn open_connection_with_cancel(
+        conn: Connection,
+        sql: impl Into<String>,
+        params: BoundParams,
+        batch_size: usize,
+        cancel: Arc<DuckDBCancelHandle>,
+    ) -> Result<Self, TransportError> {
+        let sql = sql.into();
+        if sql.contains('\0') {
+            return Err(TransportError::InvalidConfig(
+                "SQL statement must not contain NUL bytes".to_string(),
+            ));
+        }
+        if cancel.is_cancelled() {
+            return Err(TransportError::Cancelled);
+        }
+        let effective_sql = match &params {
+            BoundParams::Named(_) => normalize_named_sql(&sql),
+            _ => sql,
+        };
+        let target_batch_size = if batch_size == 0 {
+            DEFAULT_ARROW_STREAM_BATCH_SIZE
+        } else {
+            batch_size
+        };
+
+        let queue = Arc::new(BoundedBatchQueue::new(
+            DEFAULT_ARROW_STREAM_CHANNEL_CAPACITY,
+        ));
+        cancel.bind_queue(&queue);
+        let stopped = Arc::new(AtomicBool::new(false));
+        let (schema_tx, schema_rx) =
+            std::sync::mpsc::sync_channel::<Result<SchemaRef, TransportError>>(1);
+
+        let producer_queue = Arc::clone(&queue);
+        let producer_cancel = Arc::clone(&cancel);
+        let producer_stopped = Arc::clone(&stopped);
+        std::thread::Builder::new()
+            .name("vertebra-duckdb-arrow".to_string())
+            .spawn(move || {
+                let _close_guard = ProducerCloseGuard {
+                    queue: Arc::clone(&producer_queue),
+                };
+                if producer_cancel.is_cancelled() {
+                    let _ = schema_tx.send(Err(TransportError::Cancelled));
+                    return;
+                }
+                let mut stmt = match conn.prepare(&effective_sql) {
+                    Ok(stmt) => stmt,
+                    Err(err) => {
+                        let mapped = if producer_cancel.is_cancelled() {
+                            TransportError::Cancelled
+                        } else {
+                            duckdb_error_to_transport(DuckDBClientError::from_duckdb(err))
+                        };
+                        let _ = schema_tx.send(Err(mapped));
+                        return;
+                    }
+                };
+                let ordered = match resolve_ordered_params(&stmt, &params) {
+                    Ok(ordered) => ordered,
+                    Err(err) => {
+                        let _ = schema_tx.send(Err(duckdb_error_to_transport(err)));
+                        return;
+                    }
+                };
+                let arrow_iter = match stmt.query_arrow(params_from_iter(ordered)) {
+                    Ok(iter) => iter,
+                    Err(err) => {
+                        let mapped = if producer_cancel.is_cancelled() {
+                            TransportError::Cancelled
+                        } else {
+                            duckdb_error_to_transport(DuckDBClientError::from_duckdb(err))
+                        };
+                        let _ = schema_tx.send(Err(mapped));
+                        return;
+                    }
+                };
+                let schema = arrow_iter.get_schema();
+                if schema_tx.send(Ok(schema)).is_err() {
+                    return;
+                }
+
+                for batch in arrow_iter {
+                    if producer_stopped.load(Ordering::Acquire) {
+                        return;
+                    }
+                    if producer_cancel.is_cancelled() {
+                        let _ = producer_queue
+                            .push(Err(TransportError::Cancelled), &producer_cancel.cancelled);
+                        return;
+                    }
+                    let num_rows = batch.num_rows();
+                    if num_rows == 0 {
+                        continue;
+                    }
+                    if num_rows <= target_batch_size {
+                        if !producer_queue.push(Ok(batch), &producer_cancel.cancelled) {
+                            return;
+                        }
+                    } else {
+                        let mut offset = 0;
+                        while offset < num_rows {
+                            if producer_stopped.load(Ordering::Acquire) {
+                                return;
+                            }
+                            if producer_cancel.is_cancelled() {
+                                let _ = producer_queue.push(
+                                    Err(TransportError::Cancelled),
+                                    &producer_cancel.cancelled,
+                                );
+                                return;
+                            }
+                            let len = (num_rows - offset).min(target_batch_size);
+                            if !producer_queue
+                                .push(Ok(batch.slice(offset, len)), &producer_cancel.cancelled)
+                            {
+                                return;
+                            }
+                            offset += len;
+                        }
+                    }
+                }
+
+                if producer_cancel.is_cancelled() && !producer_stopped.load(Ordering::Acquire) {
+                    let _ = producer_queue
+                        .push(Err(TransportError::Cancelled), &producer_cancel.cancelled);
+                }
+            })?;
+
+        let schema = schema_rx.recv().map_err(|_| TransportError::Closed)??;
+        Ok(Self {
+            schema,
+            queue,
+            cancel,
+            stopped,
+            finished: false,
+        })
+    }
+}
+
+impl ArrowStreamSource for DuckDBArrowStream {
+    fn schema(&self) -> SchemaRef {
+        Arc::clone(&self.schema)
+    }
+
+    fn poll_next_batch(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<RecordBatch, TransportError>>> {
+        if self.finished {
+            return Poll::Ready(None);
+        }
+        if self.cancel.is_cancelled() {
+            self.finished = true;
+            self.stopped.store(true, Ordering::Release);
+            self.queue.close_consumer();
+            return Poll::Ready(Some(Err(TransportError::Cancelled)));
+        }
+        match self.queue.poll_pop(cx) {
+            Poll::Ready(Some(Ok(batch))) => Poll::Ready(Some(Ok(batch))),
+            Poll::Ready(Some(Err(err))) => {
+                self.finished = true;
+                self.stopped.store(true, Ordering::Release);
+                self.queue.close_consumer();
+                Poll::Ready(Some(Err(err)))
+            }
+            Poll::Ready(None) => {
+                self.finished = true;
+                Poll::Ready(None)
+            }
+            Poll::Pending => {
+                if self.cancel.is_cancelled() {
+                    self.finished = true;
+                    self.stopped.store(true, Ordering::Release);
+                    self.queue.close_consumer();
+                    return Poll::Ready(Some(Err(TransportError::Cancelled)));
+                }
+                Poll::Pending
+            }
+        }
+    }
+
+    fn cancel_handle(&self) -> Option<Arc<dyn CancelHandle>> {
+        Some(Arc::clone(&self.cancel) as Arc<dyn CancelHandle>)
+    }
+}
+
+impl Drop for DuckDBArrowStream {
+    fn drop(&mut self) {
+        self.stopped.store(true, Ordering::Release);
+        self.queue.close_consumer();
+        if !self.finished {
+            self.cancel.interrupt_background();
+        }
+    }
+}
+
+#[cfg(test)]
+mod arrow_stream_tests {
+    use std::time::Duration;
+
+    use arrow_array::{
+        Array, BooleanArray, Float64Array, Int64Array, RecordBatchReader, StringArray,
+    };
+    use vertebra_db::runtime::block_on_runtime;
+    use vertebra_db::{ArrowStreamBlockingReader, ArrowStreamSourceExt};
+
+    use super::*;
+
+    fn open_test_inner() -> Arc<DuckDBInner> {
+        DuckDBInner::open(
+            ":memory:",
+            false,
+            2,
+            None,
+            Some(2),
+            None,
+            false,
+            false,
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("open in-memory DuckDBInner")
+    }
+
+    #[test]
+    fn duckdb_arrow_stream_multi_batch_and_schema_parity() {
+        let inner = open_test_inner();
+        let flag = CancelFlag::new(0);
+        inner
+            .execute_sql(
+                "CREATE TABLE items (id BIGINT, label VARCHAR, score DOUBLE, active BOOLEAN)"
+                    .to_string(),
+                BoundParams::Empty,
+                &flag,
+            )
+            .expect("create table");
+        inner
+            .execute_sql(
+                "INSERT INTO items SELECT i, CASE WHEN i % 3 = 0 THEN NULL ELSE 'item_' || CAST(i AS VARCHAR) END, i * 1.5, i % 2 = 0 FROM range(1, 12) t(i)"
+                    .to_string(),
+                BoundParams::Empty,
+                &flag,
+            )
+            .expect("seed rows");
+
+        let mut stream = DuckDBArrowStream::open(
+            &inner,
+            "SELECT id, label, score, active FROM items ORDER BY id",
+            BoundParams::Empty,
+            4,
+        )
+        .expect("open DuckDBArrowStream");
+
+        let schema = stream.schema();
+        assert_eq!(schema.fields().len(), 4);
+        assert_eq!(schema.field(0).name(), "id");
+        assert_eq!(schema.field(0).data_type(), &DataType::Int64);
+        assert_eq!(schema.field(1).name(), "label");
+        assert_eq!(schema.field(1).data_type(), &DataType::Utf8);
+        assert_eq!(schema.field(2).name(), "score");
+        assert_eq!(schema.field(2).data_type(), &DataType::Float64);
+        assert_eq!(schema.field(3).name(), "active");
+        assert_eq!(schema.field(3).data_type(), &DataType::Boolean);
+
+        let batches = block_on_runtime(async {
+            let mut out = Vec::new();
+            while let Some(res) = stream.next_batch().await {
+                let batch = res.expect("valid batch");
+                assert_eq!(batch.schema(), schema);
+                out.push(batch);
+            }
+            assert!(stream.next_batch().await.is_none());
+            out
+        });
+
+        let row_counts: Vec<usize> = batches.iter().map(RecordBatch::num_rows).collect();
+        assert_eq!(row_counts, vec![4, 4, 3]);
+
+        let ids: Vec<i64> = batches
+            .iter()
+            .flat_map(|b| {
+                let arr = b
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .expect("Int64Array");
+                (0..arr.len()).map(|i| arr.value(i)).collect::<Vec<_>>()
+            })
+            .collect();
+        assert_eq!(ids, (1..=11).collect::<Vec<_>>());
+
+        let first_labels = batches[0]
+            .column(1)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("StringArray");
+        assert_eq!(first_labels.value(0), "item_1");
+        assert!(first_labels.is_null(2));
+
+        let first_scores = batches[0]
+            .column(2)
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .expect("Float64Array");
+        assert!((first_scores.value(0) - 1.5).abs() < f64::EPSILON);
+
+        let first_flags = batches[0]
+            .column(3)
+            .as_any()
+            .downcast_ref::<BooleanArray>()
+            .expect("BooleanArray");
+        assert!(!first_flags.value(0));
+        assert!(first_flags.value(1));
+    }
+
+    #[test]
+    fn duckdb_arrow_stream_zero_row_preserves_schema() {
+        let conn = Connection::open_in_memory().expect("open memory");
+        conn.execute_batch("CREATE TABLE empty_tbl (id BIGINT, name VARCHAR, amount DOUBLE)")
+            .expect("create empty_tbl");
+
+        let mut stream = DuckDBArrowStream::open_connection(
+            conn,
+            "SELECT id, name, amount FROM empty_tbl WHERE 1 = 0",
+            BoundParams::Empty,
+            16,
+        )
+        .expect("open zero-row stream");
+
+        let schema = stream.schema();
+        assert_eq!(schema.fields().len(), 3);
+        assert_eq!(schema.field(0).name(), "id");
+        assert_eq!(schema.field(0).data_type(), &DataType::Int64);
+        assert_eq!(schema.field(1).name(), "name");
+        assert_eq!(schema.field(1).data_type(), &DataType::Utf8);
+        assert_eq!(schema.field(2).name(), "amount");
+        assert_eq!(schema.field(2).data_type(), &DataType::Float64);
+
+        block_on_runtime(async {
+            assert!(stream.next_batch().await.is_none());
+            assert!(stream.next_batch().await.is_none());
+        });
+    }
+
+    #[test]
+    fn duckdb_arrow_stream_cancel_handle_interrupts_stream_and_live_query() {
+        let conn = Connection::open_in_memory().expect("open memory");
+        let mut stream = DuckDBArrowStream::open_connection(
+            conn,
+            "SELECT i, 'v' || CAST(i AS VARCHAR) AS label FROM range(10000) t(i)",
+            BoundParams::Empty,
+            8,
+        )
+        .expect("open stream");
+
+        let cancel = stream.cancel_handle().expect("cancel handle");
+        block_on_runtime(async {
+            let first = stream
+                .next_batch()
+                .await
+                .expect("first batch")
+                .expect("ok batch");
+            assert_eq!(first.num_rows(), 8);
+
+            cancel.cancel().await.expect("cancel signal");
+            let err = stream
+                .next_batch()
+                .await
+                .expect("error after cancel")
+                .expect_err("must fail with Cancelled");
+            assert!(matches!(err, TransportError::Cancelled));
+            assert_eq!(err.sqlstate(), Some("57014"));
+            assert!(stream.next_batch().await.is_none());
+        });
+
+        let heavy_conn = Connection::open_in_memory().expect("open heavy conn");
+        let heavy_cancel = Arc::new(DuckDBCancelHandle::from_connection(&heavy_conn));
+        let cancel_bg = Arc::clone(&heavy_cancel);
+        let stop_loop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop_loop);
+        let interrupter = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(2));
+                block_on_runtime(cancel_bg.cancel()).expect("cancel");
+            }
+        });
+
+        let res = DuckDBArrowStream::open_connection_with_cancel(
+            heavy_conn,
+            "SELECT max(random() * i) FROM range(100000000000) t(i)",
+            BoundParams::Empty,
+            1024,
+            heavy_cancel,
+        );
+        stop_loop.store(true, Ordering::Release);
+        interrupter.join().expect("join interrupter");
+        let err = match res {
+            Ok(_) => panic!("interrupted heavy query must fail with Cancelled"),
+            Err(err) => err,
+        };
+        assert!(matches!(err, TransportError::Cancelled));
+        assert_eq!(err.sqlstate(), Some("57014"));
+    }
+
+    #[test]
+    fn duckdb_arrow_stream_error_mapping_and_blocking_reader() {
+        let conn = Connection::open_in_memory().expect("open memory");
+        let bad_sql = DuckDBArrowStream::open_connection(
+            conn,
+            "SELECT * FROM missing_table_xyz",
+            BoundParams::Empty,
+            16,
+        );
+        assert!(matches!(bad_sql, Err(TransportError::Io(_))));
+
+        let nul_conn = Connection::open_in_memory().expect("open memory");
+        let nul_err =
+            DuckDBArrowStream::open_connection(nul_conn, "SELECT 1\0", BoundParams::Empty, 16);
+        assert!(matches!(nul_err, Err(TransportError::InvalidConfig(_))));
+
+        let inner = open_test_inner();
+        inner.close_all();
+        let closed_err = DuckDBArrowStream::open(&inner, "SELECT 1", BoundParams::Empty, 16);
+        assert!(matches!(closed_err, Err(TransportError::Closed)));
+
+        let reader_conn = Connection::open_in_memory().expect("open memory");
+        let stream = DuckDBArrowStream::open_connection(
+            reader_conn,
+            "SELECT i FROM range(5) t(i)",
+            BoundParams::Empty,
+            2,
+        )
+        .expect("open reader stream");
+        let reader = ArrowStreamBlockingReader::new(Box::new(stream));
+        assert_eq!(reader.schema().fields().len(), 1);
+        let counts: Vec<usize> = reader.map(|r| r.expect("batch").num_rows()).collect();
+        assert_eq!(counts, vec![2, 2, 1]);
     }
 }

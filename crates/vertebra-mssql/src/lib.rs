@@ -7,6 +7,7 @@
 //! materialization (`ShmCapsule`), and `BulkLoadRequest` ingestion.
 
 pub mod arrow_export;
+pub use crate::arrow_export::{MssqlArrowStream, mssql_error_to_transport};
 pub mod broker;
 pub mod browser;
 pub mod bulk_load;

@@ -24,6 +24,11 @@ pub mod thrift_proto;
 pub mod thrift_types;
 pub mod token;
 
+pub use crate::arrow_ipc::{
+    DatabricksArrowStream, DatabricksCancelHandle, DatabricksIpcChunk,
+    databricks_error_to_transport,
+};
+
 #[cfg(feature = "pyo3")]
 use pyo3::prelude::*;
 

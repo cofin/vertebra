@@ -1,6 +1,12 @@
-//! Streaming BSON-to-Arrow IPC `VTBARROW` shared-memory export preserving zero-row schemas.
+//! Streaming BSON-to-Arrow IPC `VTBARROW` shared-memory export and pure-Rust [`MongoArrowStream`]
+//! preserving zero-row schemas.
 
+use std::collections::VecDeque;
+use std::io;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::{Context, Poll};
 
 use arrow_array::builder::{
     BinaryBuilder, BooleanBuilder, Float64Builder, Int32Builder, Int64Builder, StringBuilder,
@@ -8,15 +14,20 @@ use arrow_array::builder::{
 };
 use arrow_array::{ArrayRef, RecordBatch};
 use arrow_ipc::writer::StreamWriter;
-use arrow_schema::Schema;
+use arrow_schema::{Schema, SchemaRef};
 use bson::{Bson, Document, RawBsonRef, RawDocument, RawDocumentBuf};
+use tokio::sync::mpsc;
 use vertebra_core::shm::ShmRegion;
 use vertebra_db::arrow_shm::ShmArrowStreamWriter;
 use vertebra_db::arrow_shm::next_shm_name;
+use vertebra_db::{
+    ArrowStreamSource, BoxFuture, CancelHandle, ChannelArrowStreamSource, TransportError,
+};
 
 use crate::arrow_schema::{
     ArrowColumnType, ArrowFieldSpec, arrow_schema_for, lookup_dotted_raw_field,
 };
+use crate::cursor::MongoCursorHandle;
 use crate::error::MongoError;
 
 /// Default number of rows buffered per flushed Arrow IPC [`RecordBatch`].
@@ -321,6 +332,351 @@ impl StreamingArrowExporter {
             .finish_unregistered()
             .map_err(|err| MongoError::operational(err, None, false))?;
         Ok((shm_name, byte_len, row_count, region))
+    }
+}
+
+/// Convert a [`MongoError`] into an engine-neutral [`TransportError`].
+pub fn mongo_error_to_transport(err: MongoError) -> TransportError {
+    match err {
+        MongoError::Cancelled { .. } => TransportError::Cancelled,
+        MongoError::Interface { message } => {
+            if message.contains("closed") || message.contains("shut down") {
+                TransportError::Closed
+            } else {
+                TransportError::InvalidConfig(message)
+            }
+        }
+        MongoError::ImproperConfiguration { message }
+        | MongoError::Data { message }
+        | MongoError::NotSupported { message, .. }
+        | MongoError::Programming { message, .. } => TransportError::InvalidConfig(message),
+        MongoError::ConnectionFailure { message, .. } => {
+            TransportError::Io(io::Error::new(io::ErrorKind::ConnectionReset, message))
+        }
+        MongoError::Operational {
+            message,
+            is_transient,
+            ..
+        } => {
+            if is_transient && message.contains("timed out") {
+                TransportError::Io(io::Error::new(io::ErrorKind::TimedOut, message))
+            } else {
+                TransportError::Io(io::Error::other(message))
+            }
+        }
+        MongoError::AuthFailure { message, .. }
+        | MongoError::DuplicateKey { message, .. }
+        | MongoError::WriteConflict { message, .. }
+        | MongoError::NotFound { message, .. } => TransportError::Io(io::Error::other(message)),
+    }
+}
+
+/// Out-of-band cancellation handle closing a [`MongoCursorHandle`] so the server cursor is killed.
+pub struct MongoCursorCancelHandle {
+    cursor: Arc<MongoCursorHandle>,
+}
+
+impl MongoCursorCancelHandle {
+    /// Wrap a shared [`MongoCursorHandle`] as a [`CancelHandle`].
+    #[must_use]
+    pub fn new(cursor: Arc<MongoCursorHandle>) -> Self {
+        Self { cursor }
+    }
+}
+
+impl CancelHandle for MongoCursorCancelHandle {
+    fn cancel(&self) -> BoxFuture<'_, Result<(), TransportError>> {
+        Box::pin(async move {
+            self.cursor.close().await;
+            Ok(())
+        })
+    }
+}
+
+struct MongoCancelWrapper {
+    cancelled: Arc<AtomicBool>,
+    inner: Arc<dyn CancelHandle>,
+}
+
+impl CancelHandle for MongoCancelWrapper {
+    fn cancel(&self) -> BoxFuture<'_, Result<(), TransportError>> {
+        self.cancelled.store(true, Ordering::Release);
+        Box::pin(async move { self.inner.cancel().await })
+    }
+}
+
+fn wrap_cancel_handle(
+    cancelled: &Arc<AtomicBool>,
+    cancel: Option<Arc<dyn CancelHandle>>,
+) -> Option<Arc<dyn CancelHandle>> {
+    cancel.map(|inner| {
+        let wrapped: Arc<dyn CancelHandle> = Arc::new(MongoCancelWrapper {
+            cancelled: Arc::clone(cancelled),
+            inner,
+        });
+        wrapped
+    })
+}
+
+enum MongoArrowStreamInner {
+    Channel(ChannelArrowStreamSource),
+    Documents {
+        specs: Vec<ArrowFieldSpec>,
+        builders: Vec<ColumnBuilder>,
+        docs: VecDeque<Document>,
+        batch_rows: usize,
+    },
+    RawDocuments {
+        specs: Vec<ArrowFieldSpec>,
+        builders: Vec<ColumnBuilder>,
+        docs: VecDeque<RawDocumentBuf>,
+        batch_rows: usize,
+    },
+}
+
+/// Pure-Rust [`ArrowStreamSource`] streaming bounded Arrow [`RecordBatch`] chunks projected from
+/// BSON [`Document`] / [`RawDocumentBuf`] slices or a bounded channel, paired with an optional
+/// [`CancelHandle`].
+pub struct MongoArrowStream {
+    schema: SchemaRef,
+    inner: MongoArrowStreamInner,
+    cancelled: Arc<AtomicBool>,
+    cancel: Option<Arc<dyn CancelHandle>>,
+    exhausted: bool,
+}
+
+const _: fn() = || {
+    fn assert_stream<T: ArrowStreamSource + Send + Unpin>() {}
+    assert_stream::<MongoArrowStream>();
+};
+
+impl MongoArrowStream {
+    /// Wrap a bounded [`mpsc::Receiver`] carrying [`RecordBatch`] values.
+    #[must_use]
+    pub fn from_channel(
+        schema: SchemaRef,
+        rx: mpsc::Receiver<Result<RecordBatch, TransportError>>,
+        cancel: Option<Arc<dyn CancelHandle>>,
+    ) -> Self {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let wrapped = wrap_cancel_handle(&cancelled, cancel);
+        Self {
+            schema: Arc::clone(&schema),
+            inner: MongoArrowStreamInner::Channel(ChannelArrowStreamSource::new(schema, rx, None)),
+            cancelled,
+            cancel: wrapped,
+            exhausted: false,
+        }
+    }
+
+    /// Stream bounded [`RecordBatch`] chunks projected from owned [`bson::Document`] items using
+    /// `specs`, preserving the declared schema when `docs` is empty.
+    pub fn from_documents(
+        specs: Vec<ArrowFieldSpec>,
+        docs: impl IntoIterator<Item = Document>,
+        batch_rows: usize,
+        cancel: Option<Arc<dyn CancelHandle>>,
+    ) -> Result<Self, TransportError> {
+        if specs.is_empty() {
+            return Err(TransportError::InvalidConfig(
+                "MongoArrowStream requires at least one ArrowFieldSpec".to_string(),
+            ));
+        }
+        let batch_rows = batch_rows.max(1);
+        let schema = Arc::new(arrow_schema_for(&specs));
+        let builders = specs
+            .iter()
+            .map(|spec| ColumnBuilder::new(&spec.data_type, batch_rows.min(1024)))
+            .collect();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let wrapped = wrap_cancel_handle(&cancelled, cancel);
+        Ok(Self {
+            schema,
+            inner: MongoArrowStreamInner::Documents {
+                specs,
+                builders,
+                docs: docs.into_iter().collect(),
+                batch_rows,
+            },
+            cancelled,
+            cancel: wrapped,
+            exhausted: false,
+        })
+    }
+
+    /// Stream bounded [`RecordBatch`] chunks projected directly from [`bson::RawDocumentBuf`]
+    /// buffers without decoding unprojected sibling fields.
+    pub fn from_raw_documents(
+        specs: Vec<ArrowFieldSpec>,
+        raw_docs: impl IntoIterator<Item = RawDocumentBuf>,
+        batch_rows: usize,
+        cancel: Option<Arc<dyn CancelHandle>>,
+    ) -> Result<Self, TransportError> {
+        if specs.is_empty() {
+            return Err(TransportError::InvalidConfig(
+                "MongoArrowStream requires at least one ArrowFieldSpec".to_string(),
+            ));
+        }
+        let batch_rows = batch_rows.max(1);
+        let schema = Arc::new(arrow_schema_for(&specs));
+        let builders = specs
+            .iter()
+            .map(|spec| ColumnBuilder::new(&spec.data_type, batch_rows.min(1024)))
+            .collect();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let wrapped = wrap_cancel_handle(&cancelled, cancel);
+        Ok(Self {
+            schema,
+            inner: MongoArrowStreamInner::RawDocuments {
+                specs,
+                builders,
+                docs: raw_docs.into_iter().collect(),
+                batch_rows,
+            },
+            cancelled,
+            cancel: wrapped,
+            exhausted: false,
+        })
+    }
+
+    /// Attach or replace the out-of-band [`CancelHandle`] paired with this stream.
+    #[must_use]
+    pub fn with_cancel(mut self, cancel: Arc<dyn CancelHandle>) -> Self {
+        self.cancel = wrap_cancel_handle(&self.cancelled, Some(cancel));
+        self
+    }
+
+    fn append_raw_doc_to_builders(
+        specs: &[ArrowFieldSpec],
+        builders: &mut [ColumnBuilder],
+        raw_doc: &RawDocument,
+    ) -> Result<(), MongoError> {
+        for (spec, builder) in specs.iter().zip(builders.iter_mut()) {
+            let value = lookup_dotted_raw_field(raw_doc, &spec.path)?;
+            builder.append_raw_value(&spec.column_name, value)?;
+        }
+        Ok(())
+    }
+
+    fn finish_builders_batch(
+        schema: &SchemaRef,
+        builders: &mut [ColumnBuilder],
+    ) -> Result<RecordBatch, TransportError> {
+        let columns: Vec<ArrayRef> = builders
+            .iter_mut()
+            .map(ColumnBuilder::finish_array)
+            .collect();
+        RecordBatch::try_new(Arc::clone(schema), columns).map_err(|err| {
+            TransportError::InvalidConfig(format!(
+                "failed to construct MongoDB Arrow RecordBatch: {err}"
+            ))
+        })
+    }
+}
+
+impl ArrowStreamSource for MongoArrowStream {
+    fn schema(&self) -> SchemaRef {
+        Arc::clone(&self.schema)
+    }
+
+    fn poll_next_batch(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<RecordBatch, TransportError>>> {
+        let this = self.get_mut();
+        if this.exhausted {
+            return Poll::Ready(None);
+        }
+        if this.cancelled.load(Ordering::Acquire) {
+            this.exhausted = true;
+            return Poll::Ready(Some(Err(TransportError::Cancelled)));
+        }
+
+        match &mut this.inner {
+            MongoArrowStreamInner::Channel(channel) => {
+                match Pin::new(channel).poll_next_batch(cx) {
+                    Poll::Ready(Some(Ok(batch))) => Poll::Ready(Some(Ok(batch))),
+                    Poll::Ready(Some(Err(err))) => {
+                        this.exhausted = true;
+                        Poll::Ready(Some(Err(err)))
+                    }
+                    Poll::Ready(None) => {
+                        this.exhausted = true;
+                        Poll::Ready(None)
+                    }
+                    Poll::Pending => Poll::Pending,
+                }
+            }
+            MongoArrowStreamInner::Documents {
+                specs,
+                builders,
+                docs,
+                batch_rows,
+            } => {
+                if docs.is_empty() {
+                    this.exhausted = true;
+                    return Poll::Ready(None);
+                }
+                let take = (*batch_rows).min(docs.len());
+                for _ in 0..take {
+                    let doc = docs.pop_front().expect("bounded by docs.len()");
+                    let raw = match RawDocumentBuf::try_from(&doc) {
+                        Ok(raw) => raw,
+                        Err(err) => {
+                            this.exhausted = true;
+                            return Poll::Ready(Some(Err(mongo_error_to_transport(
+                                MongoError::from(err),
+                            ))));
+                        }
+                    };
+                    if let Err(err) =
+                        Self::append_raw_doc_to_builders(specs, builders, raw.as_ref())
+                    {
+                        this.exhausted = true;
+                        return Poll::Ready(Some(Err(mongo_error_to_transport(err))));
+                    }
+                }
+                match Self::finish_builders_batch(&this.schema, builders) {
+                    Ok(batch) => Poll::Ready(Some(Ok(batch))),
+                    Err(err) => {
+                        this.exhausted = true;
+                        Poll::Ready(Some(Err(err)))
+                    }
+                }
+            }
+            MongoArrowStreamInner::RawDocuments {
+                specs,
+                builders,
+                docs,
+                batch_rows,
+            } => {
+                if docs.is_empty() {
+                    this.exhausted = true;
+                    return Poll::Ready(None);
+                }
+                let take = (*batch_rows).min(docs.len());
+                for _ in 0..take {
+                    let raw = docs.pop_front().expect("bounded by docs.len()");
+                    if let Err(err) =
+                        Self::append_raw_doc_to_builders(specs, builders, raw.as_ref())
+                    {
+                        this.exhausted = true;
+                        return Poll::Ready(Some(Err(mongo_error_to_transport(err))));
+                    }
+                }
+                match Self::finish_builders_batch(&this.schema, builders) {
+                    Ok(batch) => Poll::Ready(Some(Ok(batch))),
+                    Err(err) => {
+                        this.exhausted = true;
+                        Poll::Ready(Some(Err(err)))
+                    }
+                }
+            }
+        }
+    }
+
+    fn cancel_handle(&self) -> Option<Arc<dyn CancelHandle>> {
+        self.cancel.as_ref().map(Arc::clone)
     }
 }
 
@@ -663,5 +1019,243 @@ mod tests {
                 .expect_err("lossy Int64->Float64 must fail for RawBson");
             assert!(matches!(raw_err, MongoError::Data { .. }));
         }
+    }
+
+    struct FlagCancel {
+        fired: Arc<AtomicBool>,
+    }
+
+    impl CancelHandle for FlagCancel {
+        fn cancel(&self) -> BoxFuture<'_, Result<(), TransportError>> {
+            self.fired.store(true, Ordering::SeqCst);
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn mongo_arrow_stream_chunks_documents_raw_documents_and_channel() {
+        use vertebra_db::ArrowStreamSourceExt as _;
+
+        let specs = parse_schema_specs(&[
+            ("id".to_string(), "int64".to_string()),
+            ("nested.label".to_string(), "utf8".to_string()),
+        ])
+        .expect("specs");
+
+        let docs: Vec<Document> = (0..5)
+            .map(|i| {
+                doc! {
+                    "id": i as i64,
+                    "nested": { "label": format!("row-{i}"), "ignored": true },
+                    "extra": "skip",
+                }
+            })
+            .collect();
+        let raw_docs: Vec<RawDocumentBuf> = docs
+            .iter()
+            .map(|d| RawDocumentBuf::try_from(d).expect("raw"))
+            .collect();
+
+        let mut doc_stream =
+            MongoArrowStream::from_documents(specs.clone(), docs, 2, None).expect("doc stream");
+        let schema = doc_stream.schema();
+        assert_eq!(schema.fields().len(), 2);
+        assert!(doc_stream.cancel_handle().is_none());
+
+        let mut doc_batches = Vec::new();
+        while let Some(batch) = doc_stream.next_batch().await {
+            doc_batches.push(batch.expect("batch"));
+        }
+        assert_eq!(doc_batches.len(), 3);
+        assert_eq!(doc_batches[0].num_rows(), 2);
+        assert_eq!(doc_batches[1].num_rows(), 2);
+        assert_eq!(doc_batches[2].num_rows(), 1);
+        assert!(doc_stream.next_batch().await.is_none());
+
+        let mut raw_stream =
+            MongoArrowStream::from_raw_documents(specs, raw_docs, 2, None).expect("raw stream");
+        let mut raw_batches = Vec::new();
+        while let Some(batch) = raw_stream.next_batch().await {
+            raw_batches.push(batch.expect("raw batch"));
+        }
+        assert_eq!(raw_batches, doc_batches);
+
+        let last_labels = raw_batches[2]
+            .column(1)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("utf8");
+        assert_eq!(last_labels.value(0), "row-4");
+
+        // Channel-backed stream.
+        let (tx, rx) = mpsc::channel(2);
+        tx.send(Ok(doc_batches[0].clone())).await.expect("send 0");
+        tx.send(Ok(doc_batches[2].clone())).await.expect("send 2");
+        drop(tx);
+        let mut chan_stream = MongoArrowStream::from_channel(Arc::clone(&schema), rx, None);
+        assert_eq!(chan_stream.schema(), schema);
+        assert_eq!(
+            chan_stream
+                .next_batch()
+                .await
+                .expect("b0")
+                .expect("ok")
+                .num_rows(),
+            2
+        );
+        assert_eq!(
+            chan_stream
+                .next_batch()
+                .await
+                .expect("b1")
+                .expect("ok")
+                .num_rows(),
+            1
+        );
+        assert!(chan_stream.next_batch().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn mongo_arrow_stream_zero_row_preserves_schema() {
+        use vertebra_db::ArrowStreamSourceExt as _;
+
+        let specs = parse_schema_specs(&[
+            ("a".to_string(), "int64".to_string()),
+            ("b".to_string(), "timestamp_us_utc".to_string()),
+        ])
+        .expect("specs");
+        let expected = Arc::new(arrow_schema_for(&specs));
+
+        let mut empty_docs =
+            MongoArrowStream::from_documents(specs.clone(), Vec::new(), 4, None).expect("empty");
+        assert_eq!(empty_docs.schema(), expected);
+        assert!(empty_docs.next_batch().await.is_none());
+
+        let mut empty_raw =
+            MongoArrowStream::from_raw_documents(specs, Vec::new(), 4, None).expect("empty raw");
+        assert_eq!(empty_raw.schema(), expected);
+        assert!(empty_raw.next_batch().await.is_none());
+
+        assert!(matches!(
+            MongoArrowStream::from_documents(Vec::new(), Vec::new(), 4, None),
+            Err(TransportError::InvalidConfig(_))
+        ));
+        assert!(matches!(
+            MongoArrowStream::from_raw_documents(Vec::new(), Vec::new(), 4, None),
+            Err(TransportError::InvalidConfig(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn mongo_arrow_stream_rejects_invalid_coercion_and_maps_errors() {
+        use vertebra_db::ArrowStreamSourceExt as _;
+
+        let specs = parse_schema_specs(&[("x".to_string(), "int32".to_string())]).expect("specs");
+        let bad_doc = doc! { "x": i64::from(i32::MAX) + 1 };
+        let mut bad_stream =
+            MongoArrowStream::from_documents(specs.clone(), vec![bad_doc], 2, None).expect("init");
+        let err = bad_stream
+            .next_batch()
+            .await
+            .expect("error item")
+            .expect_err("overflow must fail");
+        assert!(matches!(err, TransportError::InvalidConfig(_)));
+        assert!(bad_stream.next_batch().await.is_none());
+
+        let raw_bad = RawDocumentBuf::try_from(&doc! { "x": "not-an-int" }).expect("raw");
+        let mut bad_raw =
+            MongoArrowStream::from_raw_documents(specs, vec![raw_bad], 2, None).expect("init");
+        assert!(matches!(
+            bad_raw.next_batch().await.expect("err"),
+            Err(TransportError::InvalidConfig(_))
+        ));
+
+        assert!(matches!(
+            mongo_error_to_transport(MongoError::Cancelled {
+                message: "interrupted".into(),
+                vendor_code: Some(11601),
+            }),
+            TransportError::Cancelled
+        ));
+        assert!(matches!(
+            mongo_error_to_transport(MongoError::interface("MongoDB cursor is closed")),
+            TransportError::Closed
+        ));
+        assert!(matches!(
+            mongo_error_to_transport(MongoError::ConnectionFailure {
+                message: "reset".into(),
+                vendor_code: None,
+            }),
+            TransportError::Io(_)
+        ));
+        assert!(matches!(
+            mongo_error_to_transport(MongoError::data("bad bson")),
+            TransportError::InvalidConfig(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn mongo_arrow_stream_cancel_handle_signals_and_aborts() {
+        use vertebra_db::ArrowStreamSourceExt as _;
+
+        let specs = parse_schema_specs(&[("id".to_string(), "int64".to_string())]).expect("specs");
+        let docs = vec![
+            doc! { "id": 1i64 },
+            doc! { "id": 2i64 },
+            doc! { "id": 3i64 },
+        ];
+
+        let fired = Arc::new(AtomicBool::new(false));
+        let cancel: Arc<dyn CancelHandle> = Arc::new(FlagCancel {
+            fired: Arc::clone(&fired),
+        });
+        let mut stream =
+            MongoArrowStream::from_documents(specs.clone(), docs, 1, Some(cancel)).expect("stream");
+        assert_eq!(
+            stream
+                .next_batch()
+                .await
+                .expect("b1")
+                .expect("ok")
+                .num_rows(),
+            1
+        );
+
+        stream
+            .cancel_handle()
+            .expect("cancel handle")
+            .cancel()
+            .await
+            .expect("cancel ok");
+        assert!(fired.load(Ordering::SeqCst));
+
+        let err = stream
+            .next_batch()
+            .await
+            .expect("cancel err")
+            .expect_err("must yield Cancelled");
+        assert!(matches!(err, TransportError::Cancelled));
+        assert_eq!(err.sqlstate(), Some("57014"));
+        assert!(stream.next_batch().await.is_none());
+
+        // Driver-native cursor cancel handle closes the underlying MongoCursorHandle.
+        let cursor = Arc::new(MongoCursorHandle::new_closed(None));
+        let cursor_cancel: Arc<dyn CancelHandle> = Arc::new(MongoCursorCancelHandle::new(cursor));
+        let schema = Arc::new(arrow_schema_for(&specs));
+        let (tx, rx) = mpsc::channel(1);
+        tx.send(Ok(RecordBatch::new_empty(Arc::clone(&schema))))
+            .await
+            .expect("send");
+        let mut chan_stream = MongoArrowStream::from_channel(schema, rx, Some(cursor_cancel));
+        chan_stream
+            .cancel_handle()
+            .expect("handle")
+            .cancel()
+            .await
+            .expect("cancel");
+        assert!(matches!(
+            chan_stream.next_batch().await.expect("err"),
+            Err(TransportError::Cancelled)
+        ));
     }
 }

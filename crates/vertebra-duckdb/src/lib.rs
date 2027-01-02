@@ -33,6 +33,7 @@ pub use crate::broker::broker_engine_capsule;
 pub use crate::client::{AsyncDuckDBClient, SyncDuckDBClient};
 #[cfg(feature = "pyo3")]
 pub use crate::cursor::{AsyncDuckDBCursor, SyncDuckDBCursor};
+pub use crate::exec::{DuckDBArrowStream, DuckDBCancelHandle};
 pub use crate::inner::{
     ArrowResultPayload, BoundParams, BulkLoadSource, CancelFlag, ColumnHint,
     DEFAULT_STATEMENT_CACHE_SIZE, DuckDBInner, PointColumnMode, PointQueryResult, PointRow,
