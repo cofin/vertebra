@@ -203,9 +203,9 @@ plan_revision: 2
 plan_commit: "9e85026a8"
 claimed_by: null
 claimed_at: null
-commit: "8ef5d9b51"
+commit: "284454710"
 last_verified_at: "2027-01-02T00:20:00Z"
-last_verified_commit: "8ef5d9b51"
+last_verified_commit: "284454710"
 verification_evidence: "15/15 crates pass --no-default-features --all-targets and clippy --no-default-features --lib -D warnings; workspace --all-targets with default pyo3 passes with 0 warnings"
 sources:
   - id: core-build

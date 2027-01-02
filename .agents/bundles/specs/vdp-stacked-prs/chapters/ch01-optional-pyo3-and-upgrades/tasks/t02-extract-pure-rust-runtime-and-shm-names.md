@@ -152,9 +152,9 @@ plan_revision: 2
 plan_commit: "9e85026a8"
 claimed_by: null
 claimed_at: null
-commit: "de7a848cb"
+commit: "254749142"
 last_verified_at: "2027-01-02T00:20:00Z"
-last_verified_commit: "de7a848cb"
+last_verified_commit: "254749142"
 verification_evidence: "vertebra-core --no-default-features --features runtime (323+54+1 passed), vertebra-db --no-default-features --features runtime,arrow-shm (38+3 passed), vertebra-http --no-default-features exit 0, zero py_broker::next_shm_name in crates/"
 sources:
   - id: core-runtime

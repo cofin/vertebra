@@ -29,9 +29,9 @@ plan_revision: 2
 plan_commit: "9e85026a8"
 claimed_by: null
 claimed_at: null
-commit: "22cbf824e"
+commit: "5bbd4fffe"
 last_verified_at: "2027-01-02T00:20:00Z"
-last_verified_commit: "22cbf824e"
+last_verified_commit: "5bbd4fffe"
 verification_evidence: "cargo tree confirms 0 pyo3 in pure-rust-verify; PYO3_PYTHON=/nonexistent/python pure_rust_link 3/3 passed (zero libpython/Python.framework via otool -L, set_embedded_runtime_handle + ObjectStoreEngine roundtrip, all 15 crates linked); clippy --all-features -D warnings and workspace check exit 0; tech-stack.md synced"
 sources:
   - id: test-support-cargo

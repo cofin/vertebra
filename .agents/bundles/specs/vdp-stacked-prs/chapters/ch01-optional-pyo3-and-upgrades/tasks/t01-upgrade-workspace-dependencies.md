@@ -47,9 +47,9 @@ plan_revision: 2
 plan_commit: "9e85026a8"
 claimed_by: null
 claimed_at: null
-commit: "4157e3309"
+commit: "ae5c93073"
 last_verified_at: "2027-01-02T00:20:00Z"
-last_verified_commit: "4157e3309"
+last_verified_commit: "ae5c93073"
 verification_evidence: "uv.lock bumped attrs 26.2.0, fastapi 0.170.9, pycparser 3.13 (already-current pins verified: datafusion 56.0.0, pyarrow 26.0.1, sqlspec 0.78.0, msgspec 0.23.0), Cargo.lock bumped 28 crates (already-current pins verified: oracledb 26.0.0-beta.7, google-cloud-bigquery 0.21.0, google-cloud-gax 1.16.0, arrow 60.3.0), bun.lock bumped vue 3.5.49 (590 Vitest passed); cargo check --workspace exit 0; oracledb and google-cloud-bigquery capabilities probed in planner-notes.md"
 sources:
   - id: root-cargo
