@@ -751,46 +751,89 @@ fn embedded_bridge_consumers(thread_count: usize, free_threaded: bool) -> usize 
     }
 }
 
-/// Wait for `SIGINT` or `SIGTERM`, then let a second `SIGINT` exit without draining.
+/// Spawn paired graceful-shutdown and fast-abort signal futures.
 ///
-/// Once both signal streams are registered, the shared-memory cleanup handler defers to this
-/// graceful shutdown, so the first signal drains workers and runs app shutdown hooks instead
-/// of killing the process. Repeated `SIGTERM`s are ignored: process managers send them to the
-/// whole process group and escalate with `SIGKILL`.
-async fn wait_for_shutdown_signal() {
-    #[cfg(unix)]
-    {
-        use tokio::signal::unix::{SignalKind, signal};
-        match (
-            signal(SignalKind::terminate()),
-            signal(SignalKind::interrupt()),
-        ) {
-            (Ok(mut sigterm), Ok(mut sigint)) => {
-                vertebra_core::cleanup::defer_signal_cleanup();
-                tokio::select! {
-                    _ = sigint.recv() => info!("ctrl-c received"),
-                    _ = sigterm.recv() => info!("SIGTERM received"),
-                }
-                tokio::spawn(async move {
+/// Once both Unix signal streams are registered, the shared-memory cleanup handler defers to
+/// graceful shutdown. First `SIGTERM` fires `graceful` only (entering any configured lame-duck
+/// window); repeated `SIGTERM`s are ignored because process managers signal the entire process
+/// group and escalate with `SIGKILL`. First `SIGINT` (whether initial or received during a
+/// `SIGTERM`-initiated lame-duck window) fires both `graceful` and `fast_abort`; a second
+/// `SIGINT` performs immediate shared-memory cleanup and exits with code `130`.
+fn spawn_shutdown_signals() -> (
+    impl std::future::Future<Output = ()> + Send + 'static,
+    impl std::future::Future<Output = ()> + Send + 'static,
+) {
+    let (graceful_tx, graceful_rx) = tokio::sync::oneshot::channel::<()>();
+    let (fast_abort_tx, fast_abort_rx) = tokio::sync::oneshot::channel::<()>();
+
+    tokio::spawn(async move {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{SignalKind, signal};
+            match (
+                signal(SignalKind::terminate()),
+                signal(SignalKind::interrupt()),
+            ) {
+                (Ok(mut sigterm), Ok(mut sigint)) => {
+                    vertebra_core::cleanup::defer_signal_cleanup();
+                    let triggered_by_sigint = tokio::select! {
+                        _ = sigint.recv() => {
+                            info!("ctrl-c received");
+                            true
+                        }
+                        _ = sigterm.recv() => {
+                            info!("SIGTERM received");
+                            false
+                        }
+                    };
+                    let _ = graceful_tx.send(());
+                    if triggered_by_sigint {
+                        let _ = fast_abort_tx.send(());
+                    } else if sigint.recv().await.is_some() {
+                        info!("ctrl-c received during shutdown, fast-aborting lame-duck");
+                        let _ = fast_abort_tx.send(());
+                    } else {
+                        return;
+                    }
                     if sigint.recv().await.is_some() {
                         error!("second ctrl-c received, exiting without draining");
                         vertebra_core::cleanup::cleanup_all();
                         vertebra_core::cleanup::cleanup_overflow();
                         std::process::exit(130);
                     }
-                });
-            }
-            _ => {
-                let _ = signal::ctrl_c().await;
-                info!("ctrl-c received");
+                }
+                _ => {
+                    let _ = signal::ctrl_c().await;
+                    info!("ctrl-c received");
+                    let _ = graceful_tx.send(());
+                    let _ = fast_abort_tx.send(());
+                }
             }
         }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = signal::ctrl_c().await;
-        info!("ctrl-c received");
-    }
+        #[cfg(not(unix))]
+        {
+            let _ = signal::ctrl_c().await;
+            info!("ctrl-c received");
+            let _ = graceful_tx.send(());
+            let _ = fast_abort_tx.send(());
+        }
+    });
+
+    (
+        async move {
+            let _ = graceful_rx.await;
+        },
+        async move {
+            let _ = fast_abort_rx.await;
+        },
+    )
+}
+
+/// Wait for the first `SIGINT` or `SIGTERM` while preserving second-`SIGINT` immediate exit.
+#[cfg(all(feature = "python", unix))]
+async fn wait_for_shutdown_signal() {
+    let (graceful, _fast_abort) = spawn_shutdown_signals();
+    graceful.await;
 }
 
 fn build_tokio_runtime(worker_threads: usize) -> std::io::Result<tokio::runtime::Runtime> {
@@ -1346,15 +1389,26 @@ async fn run_server(
             .spawn_shm_withdraw_forwarder(broker_table, server_shutdown_token.clone())
     });
 
+    let (signal_graceful, signal_fast_abort) = spawn_shutdown_signals();
     let shutdown_token_for_loop = server_shutdown_token.clone();
-    server::run_with_collector_state(state, async move {
-        tokio::select! {
-            _ = wait_for_shutdown_signal() => {}
-            _ = shutdown_token_for_loop.cancelled() => {
-                error!("stopping accept loop due to worker failure");
+    let shutdown_token_for_abort = server_shutdown_token.clone();
+    server::run_with_collector_state_and_abort(
+        state,
+        async move {
+            tokio::select! {
+                _ = signal_graceful => {}
+                _ = shutdown_token_for_loop.cancelled() => {
+                    error!("stopping accept loop due to worker failure");
+                }
             }
-        }
-    })
+        },
+        async move {
+            tokio::select! {
+                _ = signal_fast_abort => {}
+                _ = shutdown_token_for_abort.cancelled() => {}
+            }
+        },
+    )
     .await?;
 
     server_shutdown_token.cancel();

@@ -1477,3 +1477,39 @@ fn h2_max_concurrent_streams_defaults_to_200_and_limits_env_parses_connection_an
     });
     assert_eq!(cfg.h2_max_concurrent_streams, Some(512));
 }
+
+#[test]
+fn lame_duck_duration_defaults_to_zero_and_parses_env() {
+    let mut cfg = ServerConfig::default();
+    assert_eq!(cfg.lame_duck_duration, Duration::ZERO);
+
+    cfg.apply_limits_env(|key| match key {
+        "VERTEBRA_LAME_DUCK_DURATION_MS" => Some("2500".to_string()),
+        _ => None,
+    });
+    assert_eq!(cfg.lame_duck_duration, Duration::from_millis(2500));
+
+    cfg.apply_limits_env(|key| match key {
+        "VERTEBRA_LAME_DUCK_DURATION_MS" => Some("0".to_string()),
+        _ => None,
+    });
+    assert_eq!(cfg.lame_duck_duration, Duration::ZERO);
+
+    let mut invalid_cfg = ServerConfig::default();
+    invalid_cfg.apply_limits_env(|key| match key {
+        "VERTEBRA_LAME_DUCK_DURATION_MS" => Some("not-a-number".to_string()),
+        _ => None,
+    });
+    assert_eq!(invalid_cfg.lame_duck_duration, Duration::ZERO);
+
+    let mut negative_cfg = ServerConfig::default();
+    negative_cfg.apply_limits_env(|key| match key {
+        "VERTEBRA_LAME_DUCK_DURATION_MS" => Some("-500".to_string()),
+        _ => None,
+    });
+    assert_eq!(negative_cfg.lame_duck_duration, Duration::ZERO);
+
+    let mut unset_cfg = ServerConfig::default();
+    unset_cfg.apply_limits_env(|_| None);
+    assert_eq!(unset_cfg.lame_duck_duration, Duration::ZERO);
+}

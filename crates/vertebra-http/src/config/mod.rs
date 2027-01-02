@@ -73,6 +73,9 @@ pub struct ServerConfig {
     pub header_read_timeout: Duration,
     /// Maximum duration to wait for active connections to drain on shutdown.
     pub drain_timeout: Duration,
+    /// Pre-drain lame-duck readiness window during which `/readyz` returns `503` while the
+    /// listener keeps accepting probes and completing requests (`0` disables lame-duck).
+    pub lame_duck_duration: Duration,
     /// Bounded streaming queue depth per streaming response.
     pub stream_queue_depth: usize,
     /// Enable cleartext HTTP/2 prior-knowledge `MSG_PEEK` detection (disabled by default for zero-peek HTTP/1.1 fastpath).
@@ -198,6 +201,17 @@ pub struct TlsConfig {
     pub mtls: MtlsConfig,
     /// Protocol versions and key exchange groups offered to clients over TCP and QUIC.
     pub profile: TlsProfile,
+    /// Optional ALPN protocol list (`None` defaults to `["h2", "http/1.1"]`, `Some(vec![])` advertises no ALPN).
+    pub alpn_protocols: Option<Vec<Vec<u8>>>,
+}
+
+impl TlsConfig {
+    /// Configure explicit ALPN protocol identifiers advertised during the TLS handshake.
+    #[must_use]
+    pub fn with_alpn_protocols(mut self, protocols: Vec<Vec<u8>>) -> Self {
+        self.alpn_protocols = Some(protocols);
+        self
+    }
 }
 
 impl Default for ServerConfig {
@@ -224,6 +238,7 @@ impl Default for ServerConfig {
             h2_max_header_list_size: Some(65_536),
             header_read_timeout: Duration::from_secs(10),
             drain_timeout: Duration::from_secs(15),
+            lame_duck_duration: Duration::ZERO,
             stream_queue_depth: crate::dispatcher::DEFAULT_STREAM_QUEUE_DEPTH,
             enable_h2c_prior_knowledge: false,
             trusted_proxies: TrustedProxyConfig::default(),
@@ -411,6 +426,7 @@ impl ServerConfig {
                         client_ca_path,
                     },
                     profile,
+                    alpn_protocols: None,
                 });
             }
             _ if profile == TlsProfile::Strict => {
@@ -915,6 +931,11 @@ impl ServerConfig {
             && let Ok(n) = raw.trim().parse::<u64>()
         {
             self.drain_timeout = Duration::from_millis(n);
+        }
+        if let Some(raw) = get_env("VERTEBRA_LAME_DUCK_DURATION_MS")
+            && let Ok(n) = raw.trim().parse::<u64>()
+        {
+            self.lame_duck_duration = Duration::from_millis(n);
         }
         if let Some(raw) = get_env("VERTEBRA_STREAM_QUEUE_DEPTH")
             && let Ok(n) = raw.trim().parse::<usize>()
