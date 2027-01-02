@@ -34,13 +34,16 @@ depends_on_chapters: []
 replan_trigger: null
 plan_revision: 2
 plan_commit: "9e85026a8"
-last_verified_checkpoint: "f5b9ec4d9"
-last_reviewed_chapter: ch05-http-lame-duck-h2-otlp
-last_reviewed_commit: "f5b9ec4d9"
+last_verified_checkpoint: "dd33aaeda"
+last_reviewed_chapter: ch11-mssql-typed-arrow-export
+last_reviewed_commit: "dd33aaeda"
 generated:
   by: "flow/0.30.1"
   at: "2027-01-01T22:28:00Z"
 verified:
+  - by: "agent:code-reviewer"
+    at: "2027-01-02T03:26:00Z"
+    commit: "dd33aaeda"
   - by: "agent:code-reviewer"
     at: "2027-01-02T03:20:00Z"
     commit: "f5b9ec4d9"
@@ -309,7 +312,7 @@ Wave 4:  ├── ch08 (#737 vertebra-wire Arrow Flight + Flight SQL)        [a
 
 ## 3. Documentation & OKF Knowledge Plan
 
-Status: `[9/39 files documented]` (each owning chapter updates its corresponding user docs, skills, and OKF chapters in present tense before chapter review):
+Status: `[11/39 files documented]` (each owning chapter updates its corresponding user docs, skills, and OKF chapters in present tense before chapter review):
 
 | Target File | Kind | Owning Chapter | Summary of Update |
 | --- | --- | --- | --- |
@@ -386,7 +389,7 @@ Status: `[9/39 files documented]` (each owning chapter updates its corresponding
 - [ ] `ch08-wire-arrow-flight-sql` — Add Arrow Flight and Flight SQL server module to `vertebra-wire` over HTTP/2 (`chapters/ch08-wire-arrow-flight-sql/spec.md`)
 - [ ] `ch09-oracle-ecid-describe-wallet` — Forward Oracle ECID and add `Describe`, wallets/TLS, `proxy_user`, and `session_timezone` (`chapters/ch09-oracle-ecid-describe-wallet/spec.md`)
 - [ ] `ch10-bigquery-streaming-jobs-cancel` — Add BigQuery streaming Storage Read, LZ4/ZSTD IPC, `DestinationTableRef`, cancel, and TLS (`chapters/ch10-bigquery-streaming-jobs-cancel/spec.md`)
-- [ ] `ch11-mssql-typed-arrow-export` — Export MSSQL `Decimal128`, `Time64(Nanosecond)`, and `FixedSizeBinary(16)` Arrow columns (`chapters/ch11-mssql-typed-arrow-export/spec.md`)
+- [x] [dd33aae] `ch11-mssql-typed-arrow-export` — Export MSSQL `Decimal128`, `Time64(Nanosecond)`, and `FixedSizeBinary(16)` Arrow columns (`chapters/ch11-mssql-typed-arrow-export/spec.md`)
 - [ ] `ch12-snowflake-driver-and-wheel` — Add pure-Rust `vertebra-snowflake` driver crate, Python wheel, and adapters (`chapters/ch12-snowflake-driver-and-wheel/spec.md`)
 - [ ] `ch13-lake-iceberg-and-ducklake` — Add pure-Rust `vertebra-lake` Apache Iceberg and DuckLake engine and wheel (`chapters/ch13-lake-iceberg-and-ducklake/spec.md`)
 - [ ] `ch14-cdc-durable-checkpoints` — Add durable `SQLCheckpointStore` and CAS `ObjectStoreCheckpointStore` for CDC (`chapters/ch14-cdc-durable-checkpoints/spec.md`)
@@ -405,9 +408,9 @@ Reserve slow release gates (full workspace tests, wheel isolation verification, 
 
 ## 6. Current State & Remaining Plan Snapshot
 
-- **State**: `active` (`status: stable`, `plan_revision: 2`, `plan_commit: "9e85026a8"`, `last_verified_checkpoint: "f5b9ec4d9"`, `last_reviewed_chapter: ch05-http-lame-duck-h2-otlp`, `last_reviewed_commit: "f5b9ec4d9"`).
-- **Progress**: `3/16` chapters completed (`ch01-optional-pyo3-and-upgrades` `#718` at `b28f0f11b`, `ch02-arrow-stream-and-c-abi` `#733`/`#736` at `4ad1d2188`, `ch05-http-lame-duck-h2-otlp` `#726` at `f5b9ec4d9`).
-- **Active Chapter**: `ch11-mssql-typed-arrow-export` (next stacked chapter in integration queue).
+- **State**: `active` (`status: stable`, `plan_revision: 2`, `plan_commit: "9e85026a8"`, `last_verified_checkpoint: "dd33aaeda"`, `last_reviewed_chapter: ch11-mssql-typed-arrow-export`, `last_reviewed_commit: "dd33aaeda"`).
+- **Progress**: `4/16` chapters completed (`ch01-optional-pyo3-and-upgrades` `#718` at `b28f0f11b`, `ch02-arrow-stream-and-c-abi` `#733`/`#736` at `4ad1d2188`, `ch05-http-lame-duck-h2-otlp` `#726` at `f5b9ec4d9`, `ch11-mssql-typed-arrow-export` `#735` at `dd33aaeda`).
+- **Active Chapter**: `ch09-oracle-ecid-describe-wallet` (next stacked chapter in integration queue).
 
 [^root-pyproject]: `pyproject.toml` — Root `vertebra-core` manifest, extras, and tool configuration.
 [^server-pyproject]: `crates/vertebra-http/pyproject.toml` — `vertebra-server` package manifest and wheel include/exclude boundaries.

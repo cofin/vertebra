@@ -5,7 +5,7 @@ chapter_id: ch11-mssql-typed-arrow-export
 title: "Align bulk_load round-trip, wire tests, and OKF docs"
 description: "Update bulk_load.rs for arrow.uuid FixedSizeBinary(16) Guid binding and 100ns Time64 fidelity, add Rust and Python loopback tests for typed MSSQL Arrow export, and update OKF driver docs."
 status: stable
-state: pending
+state: completed
 priority: P2
 verification_strategy: integration_acceptance
 worksheet_format: compact
@@ -34,9 +34,12 @@ tests:
 estimated_loc: 260
 plan_revision: 2
 plan_commit: "9e85026a8"
-claimed_by: null
-claimed_at: null
-commit: null
+claimed_by: "agent:executor"
+claimed_at: "2027-01-02T02:44:00Z"
+commit: "dd33aaeda"
+last_verified_commit: "dd33aaeda"
+last_verified_at: "2027-01-02T03:25:35Z"
+verification_evidence: "cargo test -p vertebra-mssql --test it (14/14), pytest test_driver.py (63/63), stubtest + okf + review-check PASS"
 sources:
   - id: mssql-bulk
     resource: repo:crates/vertebra-mssql/src/bulk_load.rs::MssqlColumnReader

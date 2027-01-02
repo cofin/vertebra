@@ -6,7 +6,7 @@ chapter_id: ch11-mssql-typed-arrow-export
 title: "MSSQL Typed Arrow Export (Decimal128, Time64, UUID)"
 description: "Export SQL Server Decimaln/Numericn, Timen, and Guid columns as native Arrow Decimal128(p, s), Time64(Nanosecond), and FixedSizeBinary(16) with arrow.uuid metadata and verified bulk-load round-trip fidelity."
 status: stable
-state: planned
+state: completed
 planning_quality: standard
 planning_degraded_reason: null
 planning_status: complete
@@ -15,13 +15,16 @@ depends_on_chapters:
 replan_trigger: null
 plan_revision: 2
 plan_commit: "9e85026a8"
-current_task: "ch11:t01"
-last_verified_checkpoint: null
-last_reviewed_commit: null
+current_task: null
+last_verified_checkpoint: "dd33aaeda"
+last_reviewed_commit: dd33aaeda
 generated:
   by: "flow/0.30.1"
   at: "2027-01-01T22:30:00Z"
 verified:
+  - by: "agent:code-reviewer"
+    at: "2027-01-02T03:26:00Z"
+    commit: "dd33aaeda"
   - by: "agent:spec-reviewer"
     at: "2027-01-01T23:21:01Z"
     commit: "9e85026a8"
@@ -126,7 +129,7 @@ This chapter updates `vertebra-mssql` to export native Arrow types for `Decimaln
 
 ## 3. Documentation & OKF Knowledge Plan
 
-Status: [0/2 files documented]
+Status: [2/2 files documented]
 
 | Target File | Kind | Summary of Update |
 | --- | --- | --- |
@@ -142,8 +145,8 @@ Status: [0/2 files documented]
 
 ## 5. Implementation Plan
 
-- [ ] `ch11:t01` — Export MSSQL `Decimaln`/`Numericn`, `Timen`, and `Guid` as typed Arrow `Decimal128`, `Time64(Nanosecond)`, and `FixedSizeBinary(16)` (`tasks/t01-typed-mssql-arrow-export.md`)
-- [ ] `ch11:t02` — Align `bulk_load.rs` round-trip fidelity, add Rust/Python wire tests, and sync OKF docs (`tasks/t02-bulk-load-roundtrip-tests-and-docs.md`)
+- [x] [dd33aae] `ch11:t01` — Export MSSQL `Decimaln`/`Numericn`, `Timen`, and `Guid` as typed Arrow `Decimal128`, `Time64(Nanosecond)`, and `FixedSizeBinary(16)` (`tasks/t01-typed-mssql-arrow-export.md`)
+- [x] [dd33aae] `ch11:t02` — Align `bulk_load.rs` round-trip fidelity, add Rust/Python wire tests, and sync OKF docs (`tasks/t02-bulk-load-roundtrip-tests-and-docs.md`)
 
 ### Fast Chapter Check (`< 60s`)
 
@@ -155,9 +158,9 @@ Run live SQL Server Docker conformance outside this fast loop during PR closeout
 
 ## 6. Current State & Remaining Plan Snapshot
 
-- **State**: `planned` (`status: stable`, `plan_revision: 2`, `plan_commit: "9e85026a8"`).
-- **Progress**: `0/2` tasks completed (`ch11:t01`, `ch11:t02`).
-- **Next Task**: `ch11:t01` (`tasks/t01-typed-mssql-arrow-export.md`).
+- **State**: `completed` (`status: stable`, `plan_revision: 2`, `plan_commit: "9e85026a8"`, `last_verified_checkpoint: "dd33aaeda"`, `last_reviewed_commit: "dd33aaeda"`).
+- **Progress**: `2/2` tasks completed, verified (`60/60` Rust lib, `14/14` Rust TDS loopback, `63/63` Python driver tests, `stubtest`, `okf`), and approved across 2 independent XHigh reviews (`ch11:t01`, `ch11:t02`).
+- **Next Task**: None (chapter closed).
 
 [^root-spec]: `.agents/bundles/specs/vdp-stacked-prs/spec.md` — Master stacked-PR roadmap and R15 MSSQL typed Arrow requirement.
 [^mssql-arrow]: `crates/vertebra-mssql/src/arrow_export.rs::rows_to_record_batch` — MSSQL TDS-to-Arrow schema builder and RecordBatch materializer.

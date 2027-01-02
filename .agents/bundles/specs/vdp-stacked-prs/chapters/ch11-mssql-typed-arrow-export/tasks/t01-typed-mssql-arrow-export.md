@@ -5,7 +5,7 @@ chapter_id: ch11-mssql-typed-arrow-export
 title: "Export MSSQL Decimaln, Timen, and Guid as typed Arrow arrays"
 description: "Update vertebra-mssql arrow_export.rs and MssqlColumnMeta to materialize TDS Decimaln/Numericn as Decimal128(p, s), Timen as Time64(Nanosecond), and Guid as FixedSizeBinary(16) with arrow.uuid metadata."
 status: stable
-state: pending
+state: completed
 priority: P2
 verification_strategy: behavior_tdd
 worksheet_format: full
@@ -27,9 +27,12 @@ tests:
 estimated_loc: 240
 plan_revision: 2
 plan_commit: "9e85026a8"
-claimed_by: null
-claimed_at: null
-commit: null
+claimed_by: "agent:executor"
+claimed_at: "2027-01-02T02:44:00Z"
+commit: "dd33aaeda"
+last_verified_commit: "dd33aaeda"
+last_verified_at: "2027-01-02T03:25:35Z"
+verification_evidence: "cargo test -p vertebra-mssql --lib (60/60), clippy --no-default-features & default (0 warnings)"
 sources:
   - id: mssql-arrow
     resource: repo:crates/vertebra-mssql/src/arrow_export.rs::rows_to_record_batch
