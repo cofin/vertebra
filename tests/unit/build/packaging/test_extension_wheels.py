@@ -80,6 +80,7 @@ def test_pyproject_sqlalchemy_dialect_entry_points_resolve(engine: str, suffix: 
         ("databricks", "vertebra.db.adapters.databricks._native", "vertebra/db/adapters/databricks/_native.pyi"),
         ("db2", "vertebra.db.adapters.db2._native", "vertebra/db/adapters/db2/_native.pyi"),
         ("duckdb", "vertebra.db.adapters.duckdb._native", "vertebra/db/adapters/duckdb/_native.pyi"),
+        ("lake", "vertebra.db.lake._native", "vertebra/db/lake/_native.pyi"),
         ("mongodb", "vertebra.db.adapters.mongodb._native", "vertebra/db/adapters/mongodb/_native.pyi"),
         ("mssql", "vertebra.db.adapters.mssql._native", "vertebra/db/adapters/mssql/_native.pyi"),
         ("mysql", "vertebra.db.adapters.mysql._native", "vertebra/db/adapters/mysql/_native.pyi"),

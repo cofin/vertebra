@@ -79,6 +79,7 @@ title = "Rust runtime and IPC"
 paths = [
   "crates/vertebra-core/**",
   "crates/vertebra-db/**",
+  "crates/vertebra-lake/**",
   "crates/vertebra-postgres/**",
   "crates/vertebra-storage/**",
   "crates/*"
@@ -124,6 +125,7 @@ paths = [
 name = "database-and-postgres"
 paths = [
   "crates/vertebra-db/**",
+  "crates/vertebra-lake/**",
   "crates/vertebra-postgres/**",
   "crates/vertebra-storage/**"
 ]
@@ -188,6 +190,7 @@ paths = [
   "crates/vertebra-bigquery/**",
   "crates/vertebra-databricks/**",
   "crates/vertebra-db2/**",
+  "crates/vertebra-lake/**",
   "crates/vertebra-mongodb/**",
   "crates/vertebra-mssql/**",
   "crates/vertebra-postgres/**",
@@ -209,6 +212,7 @@ paths = [
   "python/vertebra/build/_native.pyi",
   "python/vertebra/storage/_native.pyi",
   "python/vertebra/extensions/wire/_native.pyi",
+  "python/vertebra/db/lake/_native.pyi",
   "python/vertebra/db/adapters/mysql/_native.pyi",
   "python/vertebra/db/adapters/bigquery/_native.pyi",
   "python/vertebra/db/adapters/databricks/_native.pyi",

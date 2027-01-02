@@ -34,6 +34,7 @@ CompanionPackage = Literal[
     "bigquery",
     "databricks",
     "db2",
+    "lake",
     "snowflake",
     "spanner",
     "bundler",
@@ -49,6 +50,7 @@ WheelPackage = Literal[
     "bigquery",
     "databricks",
     "db2",
+    "lake",
     "snowflake",
     "spanner",
     "bundler",
@@ -270,6 +272,41 @@ COMPANION_SPECS: dict[CompanionPackage, CompanionWheelSpec] = {
         postinstall_probe=(
             "assert hasattr(mod, 'SyncDatabricksClient') and hasattr(mod, 'AsyncDatabricksClient')\n"
             "assert mod.GIL_USED is False\n"
+        ),
+    ),
+    "lake": _companion_spec(
+        "lake",
+        core_sentinel="vertebra/db/lake/catalog.py",
+        exports=(
+            "SyncLakeCatalog",
+            "AsyncLakeCatalog",
+            "SyncLakeTable",
+            "AsyncLakeTable",
+            "LakeSnapshot",
+            "LakeArrowStream",
+            "FREE_THREADED",
+            "GIL_USED",
+        ),
+        leaked_core_attr="SyncLakeCatalog",
+        forbidden_native_libs=("libduckdb", "libpq", "libclntsh"),
+        preinstall_probe=(
+            "from vertebra.db.lake import IcebergCatalogConfig, SyncLakeCatalog\n"
+            "try:\n"
+            "    SyncLakeCatalog(IcebergCatalogConfig(warehouse='memory://wh'))\n"
+            "except MissingDependencyError as exc:\n"
+            "    assert exc.install_package == 'vertebra-core[lake]', exc.install_package\n"
+            "    assert 'vertebra-core[lake]' in str(exc), str(exc)\n"
+            "else:\n"
+            "    raise AssertionError('SyncLakeCatalog did not raise MissingDependencyError')\n"
+        ),
+        postinstall_probe=(
+            "assert hasattr(mod, 'SyncLakeCatalog') and hasattr(mod, 'AsyncLakeCatalog')\n"
+            "assert hasattr(mod, 'SyncLakeTable') and hasattr(mod, 'AsyncLakeTable')\n"
+            "assert hasattr(mod, 'LakeSnapshot') and hasattr(mod, 'LakeArrowStream')\n"
+            "assert mod.GIL_USED is False\n"
+            "cat = mod.SyncLakeCatalog.iceberg_storage('memory://smoke-wh')\n"
+            "assert cat.list_namespaces() == []\n"
+            "cat.close()\n"
         ),
     ),
     "snowflake": _companion_spec(

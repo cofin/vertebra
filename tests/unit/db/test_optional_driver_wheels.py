@@ -50,6 +50,7 @@ from vertebra.db.adapters.sqlite import AsyncSQLiteDriver, SyncSQLiteDriver
 from vertebra.db.adapters.sybase import AsyncSybaseDriver, SyncSybaseDriver
 from vertebra.db.adapters.sybase.core import SybaseCore
 from vertebra.db.adapters.valkey import AsyncValkeyDriver, SyncValkeyDriver
+from vertebra.db.lake import AsyncLakeCatalog, IcebergCatalogConfig, SyncLakeCatalog
 from vertebra.extensions.wire import ensure_native_module as wire_ensure_native
 from vertebra.framework.queues.backends.postgres import PostgreSQLQueueBackend
 from vertebra.storage.signing import ensure_native_module as storage_ensure_native
@@ -163,6 +164,12 @@ SIBLING_WHEEL_MANIFESTS: tuple[tuple[str, str, str, str], ...] = (
         "vertebra.extensions.wire._native",
         "extensions/wire/_native.pyi",
     ),
+    (
+        "vertebra-lake",
+        "crates/vertebra-lake/pyproject.toml",
+        "vertebra.db.lake._native",
+        "db/lake/_native.pyi",
+    ),
 )
 
 
@@ -212,6 +219,7 @@ def test_vertebra_duckdb_wheel_pyproject_includes_only_duckdb_stub() -> None:
     assert "**/python/vertebra/build/**" in excludes
     assert "**/python/vertebra/storage/**" in excludes
     assert "**/python/vertebra/extensions/**" in excludes
+    assert "**/python/vertebra/db/lake/**" in excludes
     assert any("bigquery" in pat and "snowflake" in pat and "duckdb" not in pat for pat in excludes)
 
 
@@ -466,6 +474,18 @@ _OPTIONAL_NATIVE_MISSING_PROBES: tuple[tuple[str, str, str, Callable[[], Any]], 
         "vertebra-core[wire]",
         wire_ensure_native,
     ),
+    (
+        "lake-sync",
+        "vertebra.db.lake._native",
+        "vertebra-core[lake]",
+        lambda: SyncLakeCatalog(IcebergCatalogConfig(warehouse="memory://missing-lake")),
+    ),
+    (
+        "lake-async",
+        "vertebra.db.lake._native",
+        "vertebra-core[lake]",
+        lambda: AsyncLakeCatalog(IcebergCatalogConfig(warehouse="memory://missing-lake")),
+    ),
 )
 
 
@@ -560,6 +580,18 @@ def test_vertebra_snowflake_runtime_module_surface() -> None:
     assert hasattr(snowflake_mod, "AsyncSnowflakeCursor")
 
 
+def test_vertebra_lake_runtime_module_surface() -> None:
+    """`vertebra.db.lake._native` exposes lakehouse catalog/table/stream types with `GIL_USED=False`."""
+    lake_mod = pytest.importorskip("vertebra.db.lake._native")
+    assert getattr(lake_mod, "GIL_USED", None) is False
+    assert hasattr(lake_mod, "SyncLakeCatalog")
+    assert hasattr(lake_mod, "AsyncLakeCatalog")
+    assert hasattr(lake_mod, "SyncLakeTable")
+    assert hasattr(lake_mod, "AsyncLakeTable")
+    assert hasattr(lake_mod, "LakeSnapshot")
+    assert hasattr(lake_mod, "LakeArrowStream")
+
+
 def _write_wheel_archive(path: Path, entries: dict[str, bytes]) -> Path:
     with zipfile.ZipFile(path, "w") as zf:
         for name, data in entries.items():
@@ -578,7 +610,19 @@ def _write_sdist_archive(path: Path, prefix: str, entries: dict[str, bytes]) -> 
 
 @pytest.mark.parametrize(
     "package",
-    ["storage", "bigquery", "databricks", "db2", "snowflake", "spanner", "bundler", "oracle", "postgres", "wire"],
+    [
+        "storage",
+        "bigquery",
+        "databricks",
+        "db2",
+        "lake",
+        "snowflake",
+        "spanner",
+        "bundler",
+        "oracle",
+        "postgres",
+        "wire",
+    ],
 )
 def test_companion_wheel_and_sdist_isolation_verifier(tmp_path: Path, package: CompanionPackage) -> None:
     """verify_wheels accepts clean companion/core archives and rejects leaks or missing stubs."""
@@ -664,6 +708,9 @@ def test_companion_wheel_and_sdist_isolation_verifier(tmp_path: Path, package: C
         ("db2", "libdb2o"),
         ("db2", "libdb2clixml4c"),
         ("db2", "libibm_db"),
+        ("lake", "libduckdb"),
+        ("lake", "libpq"),
+        ("lake", "libclntsh"),
         ("oracle", "libclntsh"),
         ("postgres", "libpq"),
     ],
@@ -673,7 +720,7 @@ def test_companion_wheel_verifier_rejects_forbidden_native_libs(
     package: CompanionPackage,
     forbidden_lib: str,
 ) -> None:
-    """verify_companion_wheel_contents rejects forbidden external C libraries in db2, oracle, and postgres wheels."""
+    """verify_companion_wheel_contents rejects forbidden external C libraries in db2, lake, oracle, and postgres wheels."""
     spec = COMPANION_SPECS[package]
     binary_entry = f"{spec.binary_prefix}.cpython-312-x86_64-linux-gnu.so"
     bad_wheel = _write_wheel_archive(
@@ -727,6 +774,7 @@ def test_standalone_wheel_verifier_checks_isolation_and_cli(
         "bigquery",
         "databricks",
         "db2",
+        "lake",
         "snowflake",
         "spanner",
         "bundler",

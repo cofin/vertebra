@@ -447,6 +447,8 @@ def _resolve_companion_native_module(module_name: str) -> tuple[str, str] | None
         return "storage", "vertebra-storage"
     if module_name == "vertebra.extensions.wire._native" or module_name.startswith("vertebra.extensions.wire._native."):
         return "wire", "vertebra-wire"
+    if module_name == "vertebra.db.lake._native" or module_name.startswith("vertebra.db.lake._native."):
+        return "lake", "vertebra-lake"
     if module_name.startswith("vertebra.db.adapters."):
         parts = module_name.split(".")
         if len(parts) >= 5 and parts[4] == "_native":

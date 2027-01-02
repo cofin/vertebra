@@ -80,5 +80,6 @@ exclude = [
     "**/python/vertebra/build/**",
     "**/python/vertebra/storage/**",
     "**/python/vertebra/extensions/**",
+    "**/python/vertebra/db/lake/**",
     "**/python/vertebra/db/adapters/{bigquery,databricks,db2,duckdb,mongodb,mssql,mysql,oracle,postgres,redis,spanner,sqlite,sybase,valkey}/**",
 ]

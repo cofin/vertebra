@@ -76,6 +76,7 @@ Curated current-state engineering documentation for Vertebra (`python/vertebra/`
   - [Database Driver Limitations](domains/data/database-driver-limitations.md)
   - [Rust Database Driver Crate Limitations](domains/data/rust-driver-crate-limitations.md)
   - [Google Cloud BigQuery & Spanner Native Drivers](domains/data/gcp-bigquery-and-spanner-drivers.md)
+  - [Open Lakehouse Engine (`vertebra-lake`)](domains/data/lakehouse.md)
   - [Native Pipelines, Change Feeds, Tenant Predicates & DataFusion](domains/data/query-pipeline-cdc-and-tenancy.md)
   - [Logging, Trace Context, SQL Trace Propagation & GenAI Metrics](domains/telemetry/logging-tracing-and-genai.md)
   - [Logging Formatter and Telemetry Handler Limitations](domains/telemetry/logging-limitations.md)

@@ -5,7 +5,7 @@ chapter_id: ch13-lake-iceberg-and-ducklake
 title: "Add PyO3 bindings, python/vertebra/db/lake/, wheel manifests, and lakehouse docs"
 description: "Expose free-threaded vertebra.db.lake._native bindings and core-owned python/vertebra/db/lake/ APIs, wire all companion wheel packaging manifests after ch12, add GIL/wheel/unit tests, and author OKF and user lakehouse docs."
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: integration_acceptance
 worksheet_format: full
@@ -93,9 +93,12 @@ tests:
 estimated_loc: 1260
 plan_revision: 2
 plan_commit: "9e85026a8"
-claimed_by: null
-claimed_at: null
-commit: null
+claimed_by: "agent:executor"
+claimed_at: "2027-01-02T05:25:00Z"
+commit: "e18e45802"
+last_verified_commit: "e18e45802"
+last_verified_at: "2027-01-02T16:52:00Z"
+verification_evidence: "mypy.stubtest vertebra.db.lake._native PASS, wheel+sdist verify_wheels PASS, 345/345 pytest, check_extras, check_package_metadata, runtime thread-name test, flow okf validate 192/0/0, review-check, XHigh APPROVE"
 sources:
   - id: root-pyproject
     resource: repo:pyproject.toml

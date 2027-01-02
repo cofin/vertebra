@@ -30,6 +30,9 @@ arrow-buffer = { version = "=60.3.0", default-features = false }
 arrow-data = { version = "=60.3.0", default-features = false }
 arrow-ipc = { version = "=60.3.0", default-features = false }
 arrow-schema = { version = "=60.3.0", default-features = false }
+arrow-select = { version = "=60.3.0", default-features = false }
+parquet = { version = "=60.3.0", default-features = false, features = ["arrow", "async", "flate2", "flate2-rust_backend", "lz4", "snap", "zstd"] }
+apache-avro = { version = "0.23", default-features = false, features = ["snappy", "zstandard"] }
 async-trait = "0.1"
 aws-lc-rs = "1.20"
 base64 = "0.23"

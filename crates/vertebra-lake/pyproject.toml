@@ -1,0 +1,82 @@
+[build-system]
+requires = ["maturin>=1.12,<2"]
+build-backend = "maturin"
+
+[project]
+name = "vertebra-lake"
+version = "0.14.0"
+description = "Pure-Rust lakehouse engine for Python: Apache Iceberg REST and storage catalogs, DuckLake SQL catalogs, zero-copy Arrow C Stream and SHM scans, and metadata-only snapshot projection."
+readme = "README.md"
+requires-python = ">=3.12"
+license = "MIT"
+authors = [{ name = "Cody Fincher" }]
+keywords = [
+    "lakehouse",
+    "iceberg",
+    "ducklake",
+    "parquet",
+    "arrow",
+    "database",
+    "rust",
+    "async",
+    "free-threaded",
+    "vertebra",
+    "python",
+    "pyo3",
+    "apache-arrow",
+]
+dependencies = ["vertebra-core==0.14.0"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Framework :: AsyncIO",
+    "Intended Audience :: Developers",
+    "Operating System :: MacOS",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
+    "Programming Language :: Python :: Free Threading :: 3 - Stable",
+    "Programming Language :: Python :: Implementation :: CPython",
+    "Programming Language :: Rust",
+    "Topic :: Database",
+    "Topic :: Database :: Front-Ends",
+    "Topic :: Scientific/Engineering :: Information Analysis",
+    "Topic :: Software Development :: Libraries :: Python Modules",
+    "Typing :: Typed",
+]
+
+[project.urls]
+Homepage = "https://cofin.github.io/vertebra/"
+Documentation = "https://cofin.github.io/vertebra/usage/lakehouse/"
+Repository = "https://github.com/cofin/vertebra/tree/main/crates/vertebra-lake"
+Issues = "https://github.com/cofin/vertebra/issues"
+Changelog = "https://cofin.github.io/vertebra/changelog/"
+
+[tool.maturin]
+python-source = "../../python"
+python-packages = []
+module-name = "vertebra.db.lake._native"
+features = ["extension-module"]
+include = [
+    { path = "vertebra/db/lake/_native.pyi", format = ["sdist", "wheel"] },
+]
+exclude = [
+    "**/__pycache__/**",
+    "**/*.pyc",
+    "**/python/vertebra/**/*.py",
+    "**/python/vertebra/**/*.so",
+    "**/python/vertebra/**/*.pyd",
+    "**/python/vertebra/**/*.dylib",
+    "**/python/vertebra/py.typed",
+    "**/python/vertebra/_vertebra.pyi",
+    "**/python/vertebra/_testing.py*",
+    "**/python/vertebra/framework/**",
+    "**/python/vertebra/server/**",
+    "**/python/vertebra/build/**",
+    "**/python/vertebra/storage/**",
+    "**/python/vertebra/extensions/**",
+    "**/python/vertebra/db/adapters/**",
+]

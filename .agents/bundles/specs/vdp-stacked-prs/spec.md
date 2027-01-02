@@ -25,8 +25,8 @@ chapters:
   - ch14-cdc-durable-checkpoints
   - ch15-ords-clean-break-and-api
   - ch16-datafusion-federation
-current_chapter: ch13-lake-iceberg-and-ducklake
-current_task: "ch13:t01"
+current_chapter: ch08-wire-arrow-flight-sql
+current_task: "ch08:t01"
 parent_flow: null
 chapter_id: null
 planning_status: complete
@@ -34,13 +34,16 @@ depends_on_chapters: []
 replan_trigger: null
 plan_revision: 2
 plan_commit: "9e85026a8"
-last_verified_checkpoint: "6f2a8d320"
-last_reviewed_chapter: ch12-snowflake-driver-and-wheel
-last_reviewed_commit: "6f2a8d320"
+last_verified_checkpoint: "e18e45802"
+last_reviewed_chapter: ch13-lake-iceberg-and-ducklake
+last_reviewed_commit: "e18e45802"
 generated:
   by: "flow/0.30.1"
   at: "2027-01-01T22:28:00Z"
 verified:
+  - by: "agent:code-reviewer"
+    at: "2027-01-02T16:52:00Z"
+    commit: "e18e45802"
   - by: "agent:code-reviewer"
     at: "2027-01-02T05:14:00Z"
     commit: "6f2a8d320"
@@ -418,7 +421,7 @@ Status: `[19/39 files documented]` (each owning chapter updates its correspondin
 - [x] [182b1be] `ch10-bigquery-streaming-jobs-cancel` — Add BigQuery streaming Storage Read, LZ4/ZSTD IPC, `DestinationTableRef`, cancel, and TLS (`chapters/ch10-bigquery-streaming-jobs-cancel/spec.md`)
 - [x] [dd33aae] `ch11-mssql-typed-arrow-export` — Export MSSQL `Decimal128`, `Time64(Nanosecond)`, and `FixedSizeBinary(16)` Arrow columns (`chapters/ch11-mssql-typed-arrow-export/spec.md`)
 - [x] [6f2a8d3] `ch12-snowflake-driver-and-wheel` — Add pure-Rust `vertebra-snowflake` driver crate, Python wheel, and adapters (`chapters/ch12-snowflake-driver-and-wheel/spec.md`)
-- [ ] `ch13-lake-iceberg-and-ducklake` — Add pure-Rust `vertebra-lake` Apache Iceberg and DuckLake engine and wheel (`chapters/ch13-lake-iceberg-and-ducklake/spec.md`)
+- [x] [e18e458] `ch13-lake-iceberg-and-ducklake` — Add pure-Rust `vertebra-lake` Apache Iceberg and DuckLake engine and wheel (`chapters/ch13-lake-iceberg-and-ducklake/spec.md`)
 - [x] [b6340af] `ch14-cdc-durable-checkpoints` — Add durable `SQLCheckpointStore` and CAS `ObjectStoreCheckpointStore` for CDC (`chapters/ch14-cdc-durable-checkpoints/spec.md`)
 - [x] [ae54633] `ch15-ords-clean-break-and-api` — Replace `extensions.apex` with `extensions.ords`, fix session scoping, and complete ORDS server/client (`chapters/ch15-ords-clean-break-and-api/spec.md`)
 - [ ] `ch16-datafusion-federation` — Add DataFusion native object-store `ListingTable`, `vertebra-lake`, and relational pushdown providers (`chapters/ch16-datafusion-federation/spec.md`)
@@ -435,9 +438,9 @@ Reserve slow release gates (full workspace tests, wheel isolation verification, 
 
 ## 6. Current State & Remaining Plan Snapshot
 
-- **State**: `active` (`status: stable`, `plan_revision: 2`, `plan_commit: "9e85026a8"`, `last_verified_checkpoint: "6f2a8d320"`, `last_reviewed_chapter: ch12-snowflake-driver-and-wheel`, `last_reviewed_commit: "6f2a8d320"`).
-- **Progress**: `13/16` chapters completed (`ch01` `#718` at `b28f0f11b`, `ch02` `#733`/`#736` at `4ad1d2188`, `ch03` `#720` at `4f63977c1`, `ch04` `#725` at `48de80298`, `ch05` `#726` at `f5b9ec4d9`, `ch06` `#724` at `d979a1354`, `ch07` `#722`/`#723` at `3d2bd9b15`, `ch09` `#719`/`#732` at `9ffab3f05`, `ch10` `#721` at `182b1beef`, `ch11` `#735` at `dd33aaeda`, `ch12` `#727` at `6f2a8d320`, `ch14` `#734` at `b6340af54`, `ch15` `#729`/`#730` at `ae546338e`).
-- **Active Chapter**: `ch13-lake-iceberg-and-ducklake` (next stacked chapter in integration queue; `ch08`, `ch13`, and `ch16` remaining).
+- **State**: `active` (`status: stable`, `plan_revision: 2`, `plan_commit: "9e85026a8"`, `last_verified_checkpoint: "e18e45802"`, `last_reviewed_chapter: ch13-lake-iceberg-and-ducklake`, `last_reviewed_commit: "e18e45802"`).
+- **Progress**: `14/16` chapters completed (`ch01` `#718` at `b28f0f11b`, `ch02` `#733`/`#736` at `4ad1d2188`, `ch03` `#720` at `4f63977c1`, `ch04` `#725` at `48de80298`, `ch05` `#726` at `f5b9ec4d9`, `ch06` `#724` at `d979a1354`, `ch07` `#722`/`#723` at `3d2bd9b15`, `ch09` `#719`/`#732` at `9ffab3f05`, `ch10` `#721` at `182b1beef`, `ch11` `#735` at `dd33aaeda`, `ch12` `#727` at `6f2a8d320`, `ch13` `#728` at `e18e45802`, `ch14` `#734` at `b6340af54`, `ch15` `#729`/`#730` at `ae546338e`).
+- **Active Chapter**: `ch08-wire-arrow-flight-sql` (next stacked chapter in integration queue; `ch08` and `ch16` remaining).
 
 [^root-pyproject]: `pyproject.toml` — Root `vertebra-core` manifest, extras, and tool configuration.
 [^server-pyproject]: `crates/vertebra-http/pyproject.toml` — `vertebra-server` package manifest and wheel include/exclude boundaries.
