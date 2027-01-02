@@ -5,7 +5,7 @@ chapter_id: ch12-snowflake-driver-and-wheel
 title: "Stream Snowflake Arrow chunks, ArrowStreamSource, and PyO3 bindings"
 description: "Implement origin-isolated PresignedDownloader, gzip/zstd Arrow IPC chunk streaming into ArrowStreamSource and VTBARROW ShmArrowStreamWriter, PyO3 Sync/Async client and cursor bindings, and mock HTTP/Arrow Rust integration tests."
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: behavior_tdd
 worksheet_format: full
@@ -36,9 +36,12 @@ tests:
 estimated_loc: 1350
 plan_revision: 2
 plan_commit: "9e85026a8"
-claimed_by: null
-claimed_at: null
-commit: null
+claimed_by: "agent:executor"
+claimed_at: "2027-01-02T04:55:00Z"
+commit: "6f2a8d320"
+last_verified_commit: "6f2a8d320"
+last_verified_at: "2027-01-02T05:14:00Z"
+verification_evidence: "22/22 unit + 9/9 integration tests (presigned origin isolation, gzip/zstd bounds, VTBARROW SHM, ArrowStreamSource), stubtest PASS, 2/2 XHigh APPROVE"
 sources:
   - id: dbx-download
     resource: repo:crates/vertebra-databricks/src/download.rs::PresignedDownloader
