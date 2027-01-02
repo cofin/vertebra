@@ -5,7 +5,7 @@ chapter_id: ch13-lake-iceberg-and-ducklake
 title: "Scaffold vertebra-lake core traits, Parquet I/O, pruning, and Murmur3 transforms"
 description: "Pin workspace parquet and apache-avro crates and build the format-neutral vertebra-lake Rust core with streaming Parquet reads/writes over vertebra-storage, row-group pruning, column stats, and Murmur3 partition transforms."
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: behavior_tdd
 worksheet_format: full
@@ -38,9 +38,12 @@ tests:
 estimated_loc: 1150
 plan_revision: 2
 plan_commit: "9e85026a8"
-claimed_by: null
-claimed_at: null
-commit: null
+claimed_by: "agent:executor"
+claimed_at: "2027-01-02T05:00:00Z"
+commit: "e18e45802"
+last_verified_commit: "e18e45802"
+last_verified_at: "2027-01-02T16:52:00Z"
+verification_evidence: "cargo check --no-default-features --features iceberg,ducklake, cargo clippy -D warnings, 12/12 unit tests (Murmur3, Parquet stats/pruning, Kleene NULLs, ArrowStreamSource/C ABI/SHM), 2/2 XHigh APPROVE"
 sources:
   - id: root-cargo
     resource: repo:Cargo.toml

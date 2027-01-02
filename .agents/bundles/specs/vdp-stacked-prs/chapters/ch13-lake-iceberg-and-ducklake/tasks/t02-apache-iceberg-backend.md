@@ -5,7 +5,7 @@ chapter_id: ch13-lake-iceberg-and-ducklake
 title: "Implement Apache Iceberg REST and storage catalogs, manifests, and atomic commits"
 description: "Build the feature-gated Apache Iceberg v2 backend in vertebra-lake with REST and object-store catalogs, Avro manifest lists and manifests, partition and metrics pruning, position deletes, time travel, and atomic Parquet append commits."
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: behavior_tdd
 worksheet_format: full
@@ -33,9 +33,12 @@ tests:
 estimated_loc: 1450
 plan_revision: 2
 plan_commit: "9e85026a8"
-claimed_by: null
-claimed_at: null
-commit: null
+claimed_by: "agent:executor"
+claimed_at: "2027-01-02T05:00:00Z"
+commit: "e18e45802"
+last_verified_commit: "e18e45802"
+last_verified_at: "2027-01-02T16:52:00Z"
+verification_evidence: "6/6 iceberg_roundtrip integration tests (REST OAuth2/SigV4/409, storage catalog, Avro manifests, position deletes, concurrent two-writer ACID, path confinement), 2/2 XHigh APPROVE"
 sources:
   - id: root-cargo
     resource: repo:Cargo.toml

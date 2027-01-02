@@ -6,7 +6,7 @@ chapter_id: ch13-lake-iceberg-and-ducklake
 title: "Pure-Rust Lakehouse Engine: Apache Iceberg and DuckLake"
 description: "Add optional companion crate vertebra-lake and core-owned Python package python/vertebra/db/lake/ providing shared Parquet I/O, Apache Iceberg REST and storage catalogs, DuckLake SQL catalogs, metadata-only snapshot projection, and free-threaded PyO3 bindings."
 status: stable
-state: planned
+state: completed
 planning_quality: standard
 planning_degraded_reason: null
 planning_status: complete
@@ -16,13 +16,16 @@ depends_on_chapters:
 replan_trigger: null
 plan_revision: 2
 plan_commit: "9e85026a8"
-current_task: "ch13:t01"
-last_verified_checkpoint: null
-last_reviewed_commit: null
+current_task: null
+last_verified_checkpoint: "e18e45802"
+last_reviewed_commit: "e18e45802"
 generated:
   by: "flow/0.30.1"
   at: "2027-01-01T22:30:00Z"
 verified:
+  - by: "agent:code-reviewer"
+    at: "2027-01-02T16:52:00Z"
+    commit: "e18e45802"
   - by: "agent:spec-reviewer"
     at: "2027-01-01T23:21:01Z"
     commit: "9e85026a8"
@@ -155,7 +158,7 @@ This chapter introduces `crates/vertebra-lake/` and `python/vertebra/db/lake/` a
 
 ## 3. Documentation & OKF Knowledge Plan
 
-Status: [0/11 files documented]
+Status: [11/11 files documented]
 
 | Target File | Kind | Task | Summary of Update |
 | --- | --- | --- | --- |
@@ -182,10 +185,10 @@ Status: [0/11 files documented]
 
 ## 5. Implementation Plan
 
-- [ ] `ch13:t01` — Add `parquet`/`apache-avro` workspace pins and build `vertebra-lake` core traits, Parquet I/O, pruning, and Murmur3 transforms (`tasks/t01-lakehouse-core-and-parquet-engine.md`)
-- [ ] `ch13:t02` — Implement Apache Iceberg REST and object-store catalogs, Avro manifests, pruning, time travel, and atomic append (`tasks/t02-apache-iceberg-backend.md`)
-- [ ] `ch13:t03` — Implement DuckLake SQL catalog, data inlining, DuckDB 2.0 interop, and metadata-only Iceberg <-> DuckLake projection (`tasks/t03-ducklake-backend-and-projection.md`)
-- [ ] `ch13:t04` — Add PyO3 bindings, `python/vertebra/db/lake/`, companion wheel manifests, tests, OKF chapter, and user docs (`tasks/t04-pyo3-bindings-packaging-and-docs.md`)
+- [x] [e18e458] `ch13:t01` — Add `parquet`/`apache-avro` workspace pins and build `vertebra-lake` core traits, Parquet I/O, pruning, and Murmur3 transforms (`tasks/t01-lakehouse-core-and-parquet-engine.md`)
+- [x] [e18e458] `ch13:t02` — Implement Apache Iceberg REST and object-store catalogs, Avro manifests, pruning, time travel, and atomic append (`tasks/t02-apache-iceberg-backend.md`)
+- [x] [e18e458] `ch13:t03` — Implement DuckLake SQL catalog, data inlining, DuckDB 2.0 interop, and metadata-only Iceberg <-> DuckLake projection (`tasks/t03-ducklake-backend-and-projection.md`)
+- [x] [e18e458] `ch13:t04` — Add PyO3 bindings, `python/vertebra/db/lake/`, companion wheel manifests, tests, OKF chapter, and user docs (`tasks/t04-pyo3-bindings-packaging-and-docs.md`)
 
 ### Fast Chapter Check (`< 60s`)
 
@@ -197,9 +200,9 @@ At PR closeout after building the native extension (`make dev-ext EXT=lake`), ru
 
 ## 6. Current State & Remaining Plan Snapshot
 
-- **State**: `planned` (`status: stable`, `plan_revision: 2`, `plan_commit: "9e85026a8"`).
-- **Progress**: `0/4` tasks completed (`ch13:t01`..`ch13:t04`).
-- **Next Active Task**: `ch13:t01` — scaffold `crates/vertebra-lake/` with shared Parquet I/O, column statistics, row-group pruning, and Murmur3 transforms.
+- **State**: `completed` (`status: stable`, `plan_revision: 2`, `plan_commit: "9e85026a8"`, `last_verified_checkpoint: "e18e45802"`, `last_reviewed_commit: "e18e45802"`).
+- **Progress**: `4/4` tasks completed (`ch13:t01`..`ch13:t04` at `e18e45802`).
+- **Next Active Task**: None (chapter completed and reviewed).
 
 [^root-cargo]: `Cargo.toml` — Workspace Arrow pins and shared Rust dependencies.
 [^root-pyproject]: `pyproject.toml` — Root `vertebra-core` extras, `uv` sources, and Maturin wheel excludes.

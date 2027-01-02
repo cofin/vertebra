@@ -5,7 +5,7 @@ chapter_id: ch13-lake-iceberg-and-ducklake
 title: "Implement DuckLake SQL catalog, data inlining, DuckDB 2.0 interop, and snapshot projection"
 description: "Build the feature-gated DuckLake SQL catalog over Vertebra pure-Rust SQL drivers with Parquet data and delete scans, data inlining and flush, ACID snapshot commits, DuckDB 2.0 interoperability tests, and zero-copy Iceberg <-> DuckLake snapshot projection."
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: behavior_tdd
 worksheet_format: full
@@ -34,9 +34,12 @@ tests:
 estimated_loc: 1550
 plan_revision: 2
 plan_commit: "9e85026a8"
-claimed_by: null
-claimed_at: null
-commit: null
+claimed_by: "agent:executor"
+claimed_at: "2027-01-02T05:00:00Z"
+commit: "e18e45802"
+last_verified_commit: "e18e45802"
+last_verified_at: "2027-01-02T16:52:00Z"
+verification_evidence: "6/6 ducklake_roundtrip tests (5-dialect DDL/placeholders, ACID inlining/flush, LargeUtf8/LargeBinary, bidirectional zero-copy projection, prefixed cloud confinement) + duckdb_catalog_backend_roundtrip + all 5 catalog-* checks, 2/2 XHigh APPROVE"
 sources:
   - id: root-cargo
     resource: repo:Cargo.toml
