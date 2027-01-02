@@ -21,10 +21,13 @@
 pub mod arrow_ffi;
 #[cfg(feature = "arrow-shm")]
 pub mod arrow_shm;
+#[cfg(feature = "arrow-ffi")]
+pub mod arrow_stream;
 #[cfg(feature = "broker")]
 pub mod broker_capsule;
 #[cfg(feature = "broker")]
 pub mod broker_state;
+pub mod cancel;
 pub mod civil;
 #[cfg(feature = "transport")]
 pub mod connection;
@@ -91,6 +94,11 @@ pub use arrow_shm::{
     ShmArrowBatchWriter, ThresholdArrowBatchWriter, parse_ipc_stream_frames,
     write_batches_to_shm_ipc, write_batches_to_shm_unregistered,
 };
+#[cfg(feature = "arrow-ffi")]
+pub use arrow_stream::{
+    ArrowStreamBlockingReader, ArrowStreamSource, ArrowStreamSourceExt, ChannelArrowStreamSource,
+    NextBatchFuture, VecArrowStreamSource,
+};
 #[cfg(all(feature = "broker", feature = "pyo3"))]
 pub use broker_capsule::new_broker_engine_pycapsule;
 #[cfg(feature = "broker")]
@@ -110,10 +118,11 @@ pub use broker_state::{
     BrokerArrowPage, BrokerArrowResult, BrokerDialect, BrokerExecOutcome, BrokerPinnedOp,
     BrokerUnpinnedOp, GenericBrokerEngine,
 };
+pub use cancel::{BoxFuture, CancelHandle, TransportError};
 #[cfg(feature = "transport")]
 pub use connection::{
-    BoxFuture, CancelHandle, ConnectOptions, Connection, EndpointTarget, TlsMode, TlsProfile,
-    TransportError, TransportStream, validate_tls_profile_mode,
+    ConnectOptions, Connection, EndpointTarget, TlsMode, TlsProfile, TransportStream,
+    validate_tls_profile_mode,
 };
 #[cfg(feature = "dialer")]
 pub use dialer::{

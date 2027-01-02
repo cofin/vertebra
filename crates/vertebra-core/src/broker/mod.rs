@@ -109,6 +109,8 @@ pub const DIALECT_TAG_DUCKDB: u16 = 6;
 pub const DIALECT_TAG_BIGQUERY: u16 = 7;
 pub const DIALECT_TAG_SPANNER: u16 = 8;
 pub const DIALECT_TAG_SPANGRES: u16 = 9;
+pub const DIALECT_TAG_DATABRICKS: u16 = 13;
+pub const DIALECT_TAG_MONGODB: u16 = 14;
 pub const DIALECT_TAG_DB2: u16 = 15;
 pub const DIALECT_TAG_SYBASE: u16 = 16;
 
@@ -448,9 +450,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn dialect_tags_db2_and_sybase_centralized() {
+    fn dialect_tags_include_databricks_and_mongodb() {
+        let tags = [
+            DIALECT_TAG_POSTGRES,
+            DIALECT_TAG_MYSQL,
+            DIALECT_TAG_SQLITE,
+            DIALECT_TAG_ORACLE,
+            DIALECT_TAG_MSSQL,
+            DIALECT_TAG_DUCKDB,
+            DIALECT_TAG_BIGQUERY,
+            DIALECT_TAG_SPANNER,
+            DIALECT_TAG_SPANGRES,
+            DIALECT_TAG_DATABRICKS,
+            DIALECT_TAG_MONGODB,
+            DIALECT_TAG_DB2,
+            DIALECT_TAG_SYBASE,
+        ];
+        assert_eq!(DIALECT_TAG_DATABRICKS, 13);
+        assert_eq!(DIALECT_TAG_MONGODB, 14);
         assert_eq!(DIALECT_TAG_DB2, 15);
         assert_eq!(DIALECT_TAG_SYBASE, 16);
+        let unique: std::collections::HashSet<u16> = tags.into_iter().collect();
+        assert_eq!(unique.len(), tags.len());
+        assert!(tags.iter().all(|&tag| tag > 0 && tag < 32));
     }
 
     #[test]
