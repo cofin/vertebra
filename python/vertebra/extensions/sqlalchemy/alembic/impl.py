@@ -18,6 +18,7 @@ __all__ = (
     "DB2AlembicImpl",
     "DatabricksAlembicImpl",
     "DuckDBAlembicImpl",
+    "SnowflakeAlembicImpl",
     "SpangresAlembicImpl",
     "SpannerAlembicImpl",
     "SybaseAlembicImpl",
@@ -132,6 +133,13 @@ class DatabricksAlembicImpl(DefaultImpl):
     """Alembic DefaultImpl for Databricks SQL dialects."""
 
     __dialect__ = "databricks"
+    transactional_ddl: bool = False
+
+
+class SnowflakeAlembicImpl(DefaultImpl):
+    """Alembic DefaultImpl for Snowflake SQL dialects."""
+
+    __dialect__ = "snowflake"
     transactional_ddl: bool = False
 
 

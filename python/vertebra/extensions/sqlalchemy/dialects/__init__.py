@@ -42,6 +42,10 @@ if TYPE_CHECKING:
         AsyncPostgreSQLDialect,
         SyncPostgreSQLDialect,
     )
+    from vertebra.extensions.sqlalchemy.dialects.snowflake import (
+        AsyncSnowflakeDialect,
+        SyncSnowflakeDialect,
+    )
     from vertebra.extensions.sqlalchemy.dialects.spanner import (
         AsyncSpangresDialect,
         AsyncSpannerDialect,
@@ -71,6 +75,7 @@ __all__ = (
     "AsyncOracleDialect",
     "AsyncPostgreSQLDialect",
     "AsyncSQLiteDialect",
+    "AsyncSnowflakeDialect",
     "AsyncSpangresDialect",
     "AsyncSpannerDialect",
     "AsyncSybaseDialect",
@@ -85,6 +90,7 @@ __all__ = (
     "SyncOracleDialect",
     "SyncPostgreSQLDialect",
     "SyncSQLiteDialect",
+    "SyncSnowflakeDialect",
     "SyncSpangresDialect",
     "SyncSpannerDialect",
     "SyncSybaseDialect",
@@ -116,6 +122,8 @@ _DIALECT_REGISTRATIONS: tuple[tuple[str, str, str], ...] = (
     ("sybase.vertebra_async", "vertebra.extensions.sqlalchemy.dialects.sybase", "AsyncSybaseDialect"),
     ("databricks.vertebra", "vertebra.extensions.sqlalchemy.dialects.databricks", "SyncDatabricksDialect"),
     ("databricks.vertebra_async", "vertebra.extensions.sqlalchemy.dialects.databricks", "AsyncDatabricksDialect"),
+    ("snowflake.vertebra", "vertebra.extensions.sqlalchemy.dialects.snowflake", "SyncSnowflakeDialect"),
+    ("snowflake.vertebra_async", "vertebra.extensions.sqlalchemy.dialects.snowflake", "AsyncSnowflakeDialect"),
 )
 
 DIALECT_SCHEMES: tuple[str, ...] = (
@@ -135,7 +143,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
 
 
 def register_sqlalchemy_dialects() -> None:
-    """Register all 24 Vertebra dialect variants into SQLAlchemy's dialect registry."""
+    """Register all 26 Vertebra dialect variants into SQLAlchemy's dialect registry."""
     for name, mod, cls_name in _DIALECT_REGISTRATIONS:
         registry.register(name, mod, cls_name)
 

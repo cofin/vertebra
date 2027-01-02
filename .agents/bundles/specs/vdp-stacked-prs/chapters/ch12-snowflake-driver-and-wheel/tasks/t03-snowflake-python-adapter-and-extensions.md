@@ -5,7 +5,7 @@ chapter_id: ch12-snowflake-driver-and-wheel
 title: "Add Snowflake Python adapter, registry, DB-API, SQLAlchemy, and SQLSpec"
 description: "Implement python/vertebra/db/adapters/snowflake/, register snowflake:// and SNOWFLAKE_DIALECT_TAG = 17, wire DB-API 2.0, SQLAlchemy sync/async dialects with Alembic, SQLSpec adapter, and unit tests."
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: behavior_tdd
 worksheet_format: full
@@ -71,9 +71,12 @@ tests:
 estimated_loc: 1800
 plan_revision: 2
 plan_commit: "9e85026a8"
-claimed_by: null
-claimed_at: null
-commit: null
+claimed_by: "agent:executor"
+claimed_at: "2027-01-02T04:55:00Z"
+commit: "6f2a8d320"
+last_verified_commit: "6f2a8d320"
+last_verified_at: "2027-01-02T05:14:00Z"
+verification_evidence: "ruff, mypy, pyright, mypy.stubtest vertebra.db.adapters.snowflake._native PASS, 860/860 pytest (incl. loopback REST v2, SQLAlchemy/Alembic, SQLSpec), 2/2 XHigh APPROVE"
 sources:
   - id: dbx-py-init
     resource: repo:python/vertebra/db/adapters/databricks/__init__.py

@@ -142,6 +142,7 @@ from vertebra.extensions.sqlalchemy.dialects import (
     AsyncMySQLDialect,
     AsyncOracleDialect,
     AsyncPostgreSQLDialect,
+    AsyncSnowflakeDialect,
     AsyncSQLiteDialect,
     AsyncSybaseDialect,
     NullPool,
@@ -149,6 +150,7 @@ from vertebra.extensions.sqlalchemy.dialects import (
     SyncDB2Dialect,
     SyncDuckDBDialect,
     SyncMSSQLDialect,
+    SyncSnowflakeDialect,
     SyncSybaseDialect,
 )
 from vertebra.extensions.sqlalchemy.dialects.base import (
@@ -1594,11 +1596,12 @@ async def test_sqlite_sqlalchemy_begin_nested_savepoint_and_outer_rollback(tmp_p
         "db2.vertebra",
         "sybase.vertebra",
         "databricks.vertebra",
+        "snowflake.vertebra",
     ],
 )
 def test_sqlalchemy_vtb_dialect_nullpool_selection(dialect_name: str) -> None:
     """Verify SQLAlchemy +vertebra dialects select NullPool when shm_broker=true is enabled."""
-    assert len(ALL_DIALECT_SCHEMES) == 24
+    assert len(ALL_DIALECT_SCHEMES) == 26
     assert registry.load("mssql.vertebra") is SyncMSSQLDialect
     assert registry.load("duckdb.vertebra") is SyncDuckDBDialect
     dialect_cls = registry.load(dialect_name)
@@ -3362,6 +3365,22 @@ class _ProtocolFakeSybaseDriver:
             AsyncBrokerPool,
             "token:test-token-placeholder@adb-12345.azuredatabricks.net/main/analytics",
             id="databricks-async",
+        ),
+        pytest.param(
+            "snowflake+vertebra",
+            SyncSnowflakeDialect,
+            NullPool,
+            SyncBrokerPool,
+            "alice:test-token-placeholder@xy12345.us-east-1/analytics/public",
+            id="snowflake-sync",
+        ),
+        pytest.param(
+            "snowflake+vertebra_async",
+            AsyncSnowflakeDialect,
+            NullPool,
+            AsyncBrokerPool,
+            "alice:test-token-placeholder@xy12345.us-east-1/analytics/public",
+            id="snowflake-async",
         ),
         pytest.param(
             "db2+vertebra",

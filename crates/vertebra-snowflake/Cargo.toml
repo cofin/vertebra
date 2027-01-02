@@ -1,0 +1,57 @@
+[package]
+name = "vertebra-snowflake"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+documentation.workspace = true
+description = "Pure-Rust Snowflake SQL REST API v2 and Arrow IPC streaming native client for Vertebra"
+
+[lib]
+name = "_snowflake"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = ["pyo3"]
+pyo3 = ["dep:pyo3", "vertebra-db/pyo3"]
+extension-module = ["pyo3", "pyo3/extension-module"]
+
+[dependencies]
+arrow-array = { workspace = true }
+arrow-ipc = { workspace = true }
+arrow-schema = { workspace = true }
+aws-lc-rs = { workspace = true }
+base64 = { workspace = true }
+bytes = { workspace = true }
+chrono = { workspace = true }
+flate2 = { workspace = true }
+futures-util = { workspace = true }
+jsonwebtoken = { workspace = true }
+pkcs8 = { workspace = true }
+pyo3 = { workspace = true, optional = true }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["rt", "sync", "time", "macros"] }
+url = { workspace = true }
+uuid = { workspace = true }
+zstd = { workspace = true }
+vertebra-core = { path = "../vertebra-core", default-features = false, features = ["runtime", "tls-client"] }
+vertebra-db = { path = "../vertebra-db", default-features = false, features = ["arrow-ffi", "arrow-shm", "runtime", "rustls-provider", "transport"] }
+
+[build-dependencies]
+pyo3-build-config = { workspace = true }
+
+[dev-dependencies]
+http = { workspace = true }
+http-body-util = { workspace = true }
+hyper = { workspace = true }
+hyper-util = { workspace = true }
+pyo3 = { workspace = true, features = ["auto-initialize"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "net", "macros"] }
+
+[lints]
+workspace = true

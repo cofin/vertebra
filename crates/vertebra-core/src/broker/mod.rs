@@ -113,6 +113,7 @@ pub const DIALECT_TAG_DATABRICKS: u16 = 13;
 pub const DIALECT_TAG_MONGODB: u16 = 14;
 pub const DIALECT_TAG_DB2: u16 = 15;
 pub const DIALECT_TAG_SYBASE: u16 = 16;
+pub const DIALECT_TAG_SNOWFLAKE: u16 = 17;
 
 /// Compute a deterministic unseeded XXH3-64 digest across processes.
 #[inline]
@@ -466,11 +467,13 @@ mod tests {
             DIALECT_TAG_MONGODB,
             DIALECT_TAG_DB2,
             DIALECT_TAG_SYBASE,
+            DIALECT_TAG_SNOWFLAKE,
         ];
         assert_eq!(DIALECT_TAG_DATABRICKS, 13);
         assert_eq!(DIALECT_TAG_MONGODB, 14);
         assert_eq!(DIALECT_TAG_DB2, 15);
         assert_eq!(DIALECT_TAG_SYBASE, 16);
+        assert_eq!(DIALECT_TAG_SNOWFLAKE, 17);
         let unique: std::collections::HashSet<u16> = tags.into_iter().collect();
         assert_eq!(unique.len(), tags.len());
         assert!(tags.iter().all(|&tag| tag > 0 && tag < 32));

@@ -767,6 +767,7 @@ _DBAPI_DIALECTS: Final[frozenset[str]] = frozenset(
         "spanner",
         "spangres",
         "databricks",
+        "snowflake",
         "db2",
         "sybase",
     }
@@ -850,6 +851,7 @@ _CA_FIELD_BY_DIALECT: Final[dict[str, tuple[str, Literal["str", "bytes"]]]] = {
     "spanner": ("ca_pem", "bytes"),
     "spangres": ("ca_pem", "bytes"),
     "databricks": ("ca_pem", "bytes"),
+    "snowflake": ("ca_pem", "bytes"),
     "db2": ("ca_pem", "bytes"),
     "sybase": ("ca_pem", "bytes"),
 }

@@ -32,6 +32,7 @@ def test_pyproject_sqlalchemy_dialect_entry_points_set_is_complete() -> None:
             "db2",
             "sybase",
             "databricks",
+            "snowflake",
         )
         for suffix in ("vertebra", "vertebra_async")
     }
@@ -53,6 +54,7 @@ def test_pyproject_sqlalchemy_dialect_entry_points_set_is_complete() -> None:
         "db2",
         "sybase",
         "databricks",
+        "snowflake",
     ],
 )
 @pytest.mark.parametrize("suffix", ["vertebra", "vertebra_async"])
@@ -84,6 +86,7 @@ def test_pyproject_sqlalchemy_dialect_entry_points_resolve(engine: str, suffix: 
         ("oracle", "vertebra.db.adapters.oracle._native", "vertebra/db/adapters/oracle/_native.pyi"),
         ("postgres", "vertebra.db.adapters.postgres._native", "vertebra/db/adapters/postgres/_native.pyi"),
         ("redis", "vertebra.db.adapters.redis._native", "vertebra/db/adapters/redis/_native.pyi"),
+        ("snowflake", "vertebra.db.adapters.snowflake._native", "vertebra/db/adapters/snowflake/_native.pyi"),
         ("spanner", "vertebra.db.adapters.spanner._native", "vertebra/db/adapters/spanner/_native.pyi"),
         ("sqlite", "vertebra.db.adapters.sqlite._native", "vertebra/db/adapters/sqlite/_native.pyi"),
         ("storage", "vertebra.storage._native", "vertebra/storage/_native.pyi"),
@@ -253,7 +256,7 @@ def test_core_and_server_extension_manifests_partition_all_modules() -> None:
     assert (extensions_root / "sqlalchemy" / "store.py").resolve() in server_shipped_via_exclude
 
 
-@pytest.mark.parametrize("engine", ["db2", "sybase", "databricks", "datafusion"])
+@pytest.mark.parametrize("engine", ["db2", "sybase", "databricks", "datafusion", "snowflake"])
 def test_server_wheel_excludes_new_sqlspec_adapter_packages(engine: str) -> None:
     """Verify vertebra-server excludes every module under the new SQLSpec adapter packages."""
     repo_root = _REPO_ROOT
@@ -293,7 +296,7 @@ def test_server_wheel_keeps_sqlspec_native_and_store() -> None:
         )
 
 
-@pytest.mark.parametrize("engine", ["db2", "sybase", "databricks", "datafusion"])
+@pytest.mark.parametrize("engine", ["db2", "sybase", "databricks", "datafusion", "snowflake"])
 def test_core_wheel_keeps_new_sqlspec_adapter_packages(engine: str) -> None:
     """Verify vertebra-core does not exclude any file under the new SQLSpec adapter packages."""
     repo_root = _REPO_ROOT

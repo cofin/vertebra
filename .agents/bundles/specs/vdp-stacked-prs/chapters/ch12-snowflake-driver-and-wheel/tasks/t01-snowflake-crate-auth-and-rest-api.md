@@ -5,7 +5,7 @@ chapter_id: ch12-snowflake-driver-and-wheel
 title: "Scaffold vertebra-snowflake crate, auth, and SQL REST API v2"
 description: "Create crates/vertebra-snowflake modeled on vertebra-databricks with optional pyo3, pure-Rust key-pair JWT, OAuth2/external-token/workload-identity, password/MFA login, SQL REST API v2 async submit/poll/cancel, and session context."
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: behavior_tdd
 worksheet_format: full
@@ -44,9 +44,12 @@ tests:
 estimated_loc: 1150
 plan_revision: 2
 plan_commit: "9e85026a8"
-claimed_by: null
-claimed_at: null
-commit: null
+claimed_by: "agent:executor"
+claimed_at: "2027-01-02T04:55:00Z"
+commit: "6f2a8d320"
+last_verified_commit: "6f2a8d320"
+last_verified_at: "2027-01-02T05:14:00Z"
+verification_evidence: "cargo check --no-default-features, cargo clippy -D warnings, 22/22 unit + 9/9 integration tests, broker tag tests, 2/2 XHigh APPROVE"
 sources:
   - id: root-cargo
     resource: repo:Cargo.toml

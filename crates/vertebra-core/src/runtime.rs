@@ -143,6 +143,7 @@ mod tests {
             "postgres",
             "py",
             "redis",
+            "snowflake",
             "spanner",
             "sqlite",
             "storage",

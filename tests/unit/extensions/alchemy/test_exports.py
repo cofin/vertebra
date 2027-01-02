@@ -195,7 +195,7 @@ def test_canonical_extension_exports() -> None:
     assert OffloadPlan is not None
     assert AlchemyObjectStoreBackend is not None
     assert set(ALL_DIALECT_SCHEMES) == set(DIALECT_DESCRIPTORS)
-    assert len(ALL_DIALECT_SCHEMES) == 24
+    assert len(ALL_DIALECT_SCHEMES) == 26
 
 
 def test_alchemy_generic_configs_and_attachment_storage() -> None:

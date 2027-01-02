@@ -66,6 +66,7 @@ memchr = "2.8"
 notify = { package = "rolldown-notify", version = "11.0" }
 notify-debouncer-mini = { package = "rolldown-notify-debouncer-mini", version = "0.9" }
 parking_lot = "0.13"
+pkcs8 = { version = "0.11", features = ["encryption", "pem", "pkcs5"] }
 proptest = "1.12"
 prost = "0.14"
 prost-types = "0.14"

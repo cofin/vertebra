@@ -6,7 +6,7 @@ chapter_id: ch12-snowflake-driver-and-wheel
 title: "Pure-Rust Snowflake Driver, Arrow Streaming, and Companion Wheel"
 description: "Add optional companion crate and wheel vertebra-snowflake with pure-Rust JWT/OAuth/password auth, SQL REST API v2 execution, origin-isolated Arrow IPC chunk streaming, Python/DB-API/SQLAlchemy/SQLSpec adapters, and release packaging."
 status: stable
-state: planned
+state: completed
 planning_quality: standard
 planning_degraded_reason: null
 planning_status: complete
@@ -15,13 +15,16 @@ depends_on_chapters:
 replan_trigger: null
 plan_revision: 2
 plan_commit: "9e85026a8"
-current_task: "ch12:t01"
-last_verified_checkpoint: null
-last_reviewed_commit: null
+current_task: null
+last_verified_checkpoint: "6f2a8d320"
+last_reviewed_commit: "6f2a8d320"
 generated:
   by: "flow/0.30.1"
   at: "2027-01-01T22:30:00Z"
 verified:
+  - by: "agent:code-reviewer"
+    at: "2027-01-02T05:14:00Z"
+    commit: "6f2a8d320"
   - by: "agent:spec-reviewer"
     at: "2027-01-01T23:21:01Z"
     commit: "9e85026a8"
@@ -123,7 +126,7 @@ Vertebra ships 14 native database and cache companion wheels, including pure-Rus
 
 ## 3. Documentation & OKF Knowledge Plan
 
-Status: [0/5 files documented]
+Status: [5/5 files documented]
 
 | Target File | Kind | Summary of Update |
 | --- | --- | --- |
@@ -144,10 +147,10 @@ Status: [0/5 files documented]
 
 ## 5. Implementation Plan
 
-- [ ] `ch12:t01` — Scaffold `crates/vertebra-snowflake` with pure-Rust auth, SQL REST API v2 submit/poll/cancel, and session context (`tasks/t01-snowflake-crate-auth-and-rest-api.md`)
-- [ ] `ch12:t02` — Add origin-isolated `PresignedDownloader`, gzip/zstd Arrow IPC `ArrowStreamSource` + `VTBARROW` SHM streaming, PyO3 bindings, and mock HTTP/Arrow tests (`tasks/t02-snowflake-arrow-streaming-and-pyo3.md`)
-- [ ] `ch12:t03` — Implement Python adapter, `DatabaseRegistry`, `SNOWFLAKE_DIALECT_TAG = 17`, DB-API, SQLAlchemy + Alembic, SQLSpec adapter, and unit tests (`tasks/t03-snowflake-python-adapter-and-extensions.md`)
-- [ ] `ch12:t04` — Wire companion-wheel manifests, CI release matrix, wheel/GIL tests, review routing, and OKF docs (`tasks/t04-snowflake-wheel-packaging-and-docs.md`)
+- [x] [6f2a8d3] `ch12:t01` — Scaffold `crates/vertebra-snowflake` with pure-Rust auth, SQL REST API v2 submit/poll/cancel, and session context (`tasks/t01-snowflake-crate-auth-and-rest-api.md`)
+- [x] [6f2a8d3] `ch12:t02` — Add origin-isolated `PresignedDownloader`, gzip/zstd Arrow IPC `ArrowStreamSource` + `VTBARROW` SHM streaming, PyO3 bindings, and mock HTTP/Arrow tests (`tasks/t02-snowflake-arrow-streaming-and-pyo3.md`)
+- [x] [6f2a8d3] `ch12:t03` — Implement Python adapter, `DatabaseRegistry`, `SNOWFLAKE_DIALECT_TAG = 17`, DB-API, SQLAlchemy + Alembic, SQLSpec adapter, and unit tests (`tasks/t03-snowflake-python-adapter-and-extensions.md`)
+- [x] [6f2a8d3] `ch12:t04` — Wire companion-wheel manifests, CI release matrix, wheel/GIL tests, review routing, and OKF docs (`tasks/t04-snowflake-wheel-packaging-and-docs.md`)
 
 ### Fast Chapter Check (`< 60s`)
 
@@ -159,9 +162,9 @@ At PR closeout (outside the fast loop), build and run `make snowflake-wheel-chec
 
 ## 6. Current State & Remaining Plan Snapshot
 
-- **State**: `planned` (`status: stable`, `plan_revision: 2`, `plan_commit: "9e85026a8"`).
-- **Progress**: `0/4` tasks completed (`ch12:t01`..`ch12:t04`).
-- **Next Task**: `ch12:t01` (`tasks/t01-snowflake-crate-auth-and-rest-api.md`).
+- **State**: `completed` (`status: stable`, `plan_revision: 2`, `plan_commit: "9e85026a8"`, `last_verified_checkpoint: "6f2a8d320"`, `last_reviewed_commit: "6f2a8d320"`).
+- **Progress**: `4/4` tasks completed (`ch12:t01`..`ch12:t04` at `6f2a8d320`).
+- **Next Task**: None (chapter completed and reviewed).
 
 [^root-spec]: `.agents/bundles/specs/vdp-stacked-prs/spec.md` — Master stacked-PR roadmap and R16 Snowflake requirements.
 [^dbx-cargo]: `crates/vertebra-databricks/Cargo.toml` — Databricks companion crate template.

@@ -5,7 +5,7 @@ chapter_id: ch12-snowflake-driver-and-wheel
 title: "Wire Snowflake companion wheel packaging, CI matrix, tests, and docs"
 description: "Register vertebra-snowflake across pyproject.toml, vertebra-http/pyproject.toml, Makefile, verify_wheels.py, release.yaml, runtime thread-name tests, areas.toml, wheel/GIL tests, and OKF docs."
 status: stable
-state: pending
+state: completed
 priority: P1
 verification_strategy: integration_acceptance
 worksheet_format: compact
@@ -69,9 +69,12 @@ tests:
 estimated_loc: 320
 plan_revision: 2
 plan_commit: "9e85026a8"
-claimed_by: null
-claimed_at: null
-commit: null
+claimed_by: "agent:executor"
+claimed_at: "2027-01-02T05:00:00Z"
+commit: "6f2a8d320"
+last_verified_commit: "6f2a8d320"
+last_verified_at: "2027-01-02T05:14:00Z"
+verification_evidence: "check_extras, check_package_metadata, wheel+sdist verify_wheels PASS, runtime thread-name test, 860/860 pytest, flow okf validate 191/0/0, review-check, XHigh APPROVE"
 sources:
   - id: root-pyproject
     resource: repo:pyproject.toml

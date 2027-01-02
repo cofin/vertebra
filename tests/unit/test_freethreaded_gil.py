@@ -36,6 +36,7 @@ _GIL_EXEMPT_MODULES: tuple[str, ...] = (
     "vertebra.db.adapters.mssql._native",
     "vertebra.db.adapters.oracle._native",
     "vertebra.db.adapters.postgres._native",
+    "vertebra.db.adapters.snowflake._native",
     "vertebra.db.adapters.spanner._native",
     "vertebra.db.adapters.duckdb._native",
     "vertebra.db.adapters.sqlite._native",
@@ -168,6 +169,15 @@ _IMMUTABLE_PYCLASSES: tuple[tuple[str, str], ...] = (
     *(("vertebra.db.adapters.mongodb._native", cls_name) for cls_name in _MONGODB_CLASSES),
     *(("vertebra.db.adapters.oracle._native", cls_name) for cls_name in _ORACLE_CLASSES),
     *(("vertebra.db.adapters.postgres._native", cls_name) for cls_name in _POSTGRES_CLASSES),
+    *(
+        ("vertebra.db.adapters.snowflake._native", cls_name)
+        for cls_name in (
+            "SyncSnowflakeClient",
+            "AsyncSnowflakeClient",
+            "SyncSnowflakeCursor",
+            "AsyncSnowflakeCursor",
+        )
+    ),
     *(("vertebra.db.adapters.spanner._native", cls_name) for cls_name in ("SyncSpannerClient", "AsyncSpannerClient")),
     *(("vertebra.db.adapters.duckdb._native", cls_name) for cls_name in ("SyncDuckDBClient", "AsyncDuckDBClient")),
     *(("vertebra.db.adapters.sqlite._native", cls_name) for cls_name in ("SyncSQLiteClient", "AsyncSQLiteClient")),

@@ -30,7 +30,16 @@ from tools.scripts._wheel_verify import (
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 
 CompanionPackage = Literal[
-    "storage", "bigquery", "databricks", "db2", "spanner", "bundler", "oracle", "postgres", "wire"
+    "storage",
+    "bigquery",
+    "databricks",
+    "db2",
+    "snowflake",
+    "spanner",
+    "bundler",
+    "oracle",
+    "postgres",
+    "wire",
 ]
 StandalonePackage = Literal["sqlite", "duckdb", "mysql", "mssql", "redis", "valkey", "mongodb", "sybase"]
 WheelPackage = Literal[
@@ -40,6 +49,7 @@ WheelPackage = Literal[
     "bigquery",
     "databricks",
     "db2",
+    "snowflake",
     "spanner",
     "bundler",
     "oracle",
@@ -259,6 +269,41 @@ COMPANION_SPECS: dict[CompanionPackage, CompanionWheelSpec] = {
         ),
         postinstall_probe=(
             "assert hasattr(mod, 'SyncDatabricksClient') and hasattr(mod, 'AsyncDatabricksClient')\n"
+            "assert mod.GIL_USED is False\n"
+        ),
+    ),
+    "snowflake": _companion_spec(
+        "snowflake",
+        core_sentinel="vertebra/db/adapters/snowflake/driver.py",
+        exports=(
+            "SyncSnowflakeClient",
+            "AsyncSnowflakeClient",
+            "SyncSnowflakeCursor",
+            "AsyncSnowflakeCursor",
+            "FREE_THREADED",
+            "GIL_USED",
+        ),
+        leaked_core_attr="SyncSnowflakeClient",
+        preinstall_probe=(
+            "from vertebra.db.adapters.snowflake import SnowflakeConfig, SyncSnowflakeDriver\n"
+            "driver = SyncSnowflakeDriver(\n"
+            "    SnowflakeConfig(\n"
+            "        account='xy12345.us-east-1',\n"
+            "        user='tester',\n"
+            "        token='test-token-placeholder',\n"
+            "    )\n"
+            ")\n"
+            "try:\n"
+            "    driver.execute('SELECT 1')\n"
+            "except MissingDependencyError as exc:\n"
+            "    assert exc.install_package == 'vertebra-core[snowflake]', exc.install_package\n"
+            "    assert 'vertebra-core[snowflake]' in str(exc), str(exc)\n"
+            "else:\n"
+            "    raise AssertionError('SyncSnowflakeDriver did not raise MissingDependencyError')\n"
+        ),
+        postinstall_probe=(
+            "assert hasattr(mod, 'SyncSnowflakeClient') and hasattr(mod, 'AsyncSnowflakeClient')\n"
+            "assert hasattr(mod, 'SyncSnowflakeCursor') and hasattr(mod, 'AsyncSnowflakeCursor')\n"
             "assert mod.GIL_USED is False\n"
         ),
     ),
