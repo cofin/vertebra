@@ -1,6 +1,6 @@
 # vertebra-wire
 
-Optional native PostgreSQL Wire Protocol v3.0 (`pgwire`) and Delta Sharing REST (`delta-sharing`) protocol servers for Python, powered by Rust and PyO3 (`gil_used = false`).
+Optional native PostgreSQL Wire Protocol v3.0 (`pgwire`), Delta Sharing REST (`delta-sharing`), and Apache Arrow Flight / Flight SQL (`flight`) protocol servers for Python, powered by Rust and PyO3 (`gil_used = false`).
 
 `vertebra-wire` pulls only `vertebra-core` and `msgspec`, with no web server or external C client libraries required.
 
@@ -20,15 +20,20 @@ uv add vertebra-wire
 
 - **PGWire v3.0 Server**: Startup demuxer (`SSLRequest`, `CancelRequest`, `StartupMessage`), configurable-ALPN STARTTLS upgrade, non-panicking RFC 7677 `SCRAM-SHA-256` / cleartext / trust authentication, simple and extended query portal streaming over Arrow `RecordBatch` streams, and bounded `VARCHAR(N)` `atttypmod` metadata.
 - **Delta Sharing REST Server**: Complete `/shares`, `/schemas`, `/tables`, `/all-tables`, `/version`, `/metadata`, and progressive NDJSON `/query` endpoints with `Delta-Table-Version` headers, fail-closed JWKS / Bearer / `.share` profile auth, and multi-cloud presigned URLs (`S3` with STS `session_token`, `GCS`, `Azure` Shared Key & User Delegation SAS, `OCI` Static & Dynamic PAR, and local `HMAC`).
-- **Free-Threaded Python**: Declares `gil_used = false` (`GIL_USED = False`) and releases the GIL across listener binding, serving, and graceful shutdown.
+- **Apache Arrow Flight & Flight SQL Servers**: All 9 core Flight RPCs (`Handshake`, `ListFlights`, `GetFlightInfo`, `GetSchema`, `DoGet`, `DoPut`, `DoExchange`, `ListActions`, `DoAction`) and all 7 Flight SQL commands (`CommandStatementQuery`, `CommandPreparedStatementQuery`, `CommandGetCatalogs`, `CommandGetDbSchemas`, `CommandGetTables`, `CommandGetTableTypes`, `CommandGetSqlInfo`) over `vertebra-http` streaming HTTP/2 pass-through with TLS (`h2` ALPN + optional mTLS), opt-in `h2c`, fail-closed JWKS Bearer auth, bounded backpressure, drop-driven `CancelHandle` propagation, and zero-copy Arrow C Stream (`__arrow_c_stream__`) callbacks.
+- **Free-Threaded Python**: Declares `gil_used = false` (`GIL_USED = False`) and releases the GIL across construction, listener binding, serving, and graceful shutdown.
 
 ## Usage
 
 ```python
+import pyarrow as pa
 from vertebra.extensions.wire import (
     DeltaSharingConfig,
     DeltaSharingPresignConfig,
     DeltaSharingServer,
+    FlightConfig,
+    FlightServer,
+    FlightSqlServer,
     PgWireAuthConfig,
     PgWireConfig,
     PgWireServer,
@@ -53,6 +58,16 @@ delta_server = DeltaSharingServer(
             hmac_base_url="https://files.example.com/warehouse",
         ),
     )
+)
+
+flight_server = FlightServer(
+    FlightConfig(host="127.0.0.1", port=8815, enable_h2c=True),
+    do_get_callback=lambda ticket, principal: pa.table({"id": [1, 2]}),
+)
+
+flight_sql_server = FlightSqlServer(
+    FlightConfig(host="127.0.0.1", port=8816, enable_h2c=True),
+    query_callback=lambda sql, params, principal: pa.table({"id": [1, 2]}),
 )
 ```
 

@@ -1,29 +1,34 @@
 //! PyO3 native bridge (`vertebra.extensions.wire._native`, `gil_used = false`) exposing
-//! free-threaded `PgWireServerHandle` and `DeltaSharingServerHandle` backed by `vertebra-wire`.
+//! free-threaded `PgWireServerHandle`, `DeltaSharingServerHandle`, `FlightServerHandle`,
+//! and `FlightSqlServerHandle` backed by `vertebra-wire`.
 
-#[cfg(any(feature = "pgwire", feature = "delta-sharing"))]
+#[cfg(any(feature = "pgwire", feature = "delta-sharing", feature = "flight"))]
 use std::net::{IpAddr, SocketAddr};
-#[cfg(any(feature = "pgwire", feature = "delta-sharing"))]
+#[cfg(any(feature = "pgwire", feature = "delta-sharing", feature = "flight"))]
 use std::path::PathBuf;
-#[cfg(any(feature = "pgwire", feature = "delta-sharing"))]
+#[cfg(any(feature = "pgwire", feature = "delta-sharing", feature = "flight"))]
 use std::sync::Mutex;
-#[cfg(any(feature = "pgwire", feature = "delta-sharing"))]
+#[cfg(any(feature = "pgwire", feature = "delta-sharing", feature = "flight"))]
 use std::time::Duration;
 
-#[cfg(any(feature = "pgwire", feature = "delta-sharing"))]
+#[cfg(any(feature = "pgwire", feature = "delta-sharing", feature = "flight"))]
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-#[cfg(any(feature = "pgwire", feature = "delta-sharing"))]
+#[cfg(any(feature = "pgwire", feature = "delta-sharing", feature = "flight"))]
 use tokio::sync::watch;
-#[cfg(any(feature = "pgwire", feature = "delta-sharing"))]
+#[cfg(any(feature = "pgwire", feature = "delta-sharing", feature = "flight"))]
 use tokio::task::JoinHandle;
-#[cfg(any(feature = "pgwire", feature = "delta-sharing"))]
+#[cfg(any(feature = "pgwire", feature = "delta-sharing", feature = "flight"))]
 use vertebra_core::runtime::runtime_handle;
 use vertebra_core::runtime::{RuntimeConfig, configure_runtime};
-#[cfg(any(feature = "pgwire", feature = "delta-sharing"))]
+#[cfg(any(feature = "pgwire", feature = "delta-sharing", feature = "flight"))]
 use vertebra_http::config::TlsConfig;
-#[cfg(any(feature = "pgwire", feature = "delta-sharing"))]
+#[cfg(any(feature = "pgwire", feature = "delta-sharing", feature = "flight"))]
 use vertebra_http::tls::{ClientAuthMode, MtlsConfig, TlsAcceptor};
+
+#[cfg(feature = "flight")]
+#[path = "py_flight.rs"]
+mod flight_bridge;
 
 #[cfg(feature = "pgwire")]
 mod pgwire_bridge {
@@ -429,6 +434,7 @@ mod pgwire_bridge {
             module = "vertebra.extensions.wire._native",
             name = "PgWireServerHandle",
             freelist = 128,
+            frozen,
             immutable_type
         )
     )]
@@ -437,6 +443,7 @@ mod pgwire_bridge {
         pyclass(
             module = "vertebra.extensions.wire._native",
             name = "PgWireServerHandle",
+            frozen,
             immutable_type
         )
     )]
@@ -961,6 +968,7 @@ mod delta_sharing_bridge {
             module = "vertebra.extensions.wire._native",
             name = "DeltaSharingServerHandle",
             freelist = 128,
+            frozen,
             immutable_type
         )
     )]
@@ -969,6 +977,7 @@ mod delta_sharing_bridge {
         pyclass(
             module = "vertebra.extensions.wire._native",
             name = "DeltaSharingServerHandle",
+            frozen,
             immutable_type
         )
     )]
@@ -1344,14 +1353,14 @@ mod delta_sharing_bridge {
     }
 }
 
-#[cfg(any(feature = "pgwire", feature = "delta-sharing"))]
+#[cfg(any(feature = "pgwire", feature = "delta-sharing", feature = "flight"))]
 struct RunningServer {
     local_addr: SocketAddr,
     shutdown_tx: watch::Sender<bool>,
     task: JoinHandle<()>,
 }
 
-#[cfg(any(feature = "pgwire", feature = "delta-sharing"))]
+#[cfg(any(feature = "pgwire", feature = "delta-sharing", feature = "flight"))]
 fn parse_bind_addr(host: &str, port: u16) -> PyResult<SocketAddr> {
     let ip: IpAddr = host
         .trim()
@@ -1360,7 +1369,7 @@ fn parse_bind_addr(host: &str, port: u16) -> PyResult<SocketAddr> {
     Ok(SocketAddr::new(ip, port))
 }
 
-#[cfg(any(feature = "pgwire", feature = "delta-sharing"))]
+#[cfg(any(feature = "pgwire", feature = "delta-sharing", feature = "flight"))]
 fn build_tls_acceptor(
     cert_path: Option<String>,
     key_path: Option<String>,
@@ -1396,7 +1405,7 @@ fn build_tls_acceptor(
     }
 }
 
-#[cfg(any(feature = "pgwire", feature = "delta-sharing"))]
+#[cfg(any(feature = "pgwire", feature = "delta-sharing", feature = "flight"))]
 fn spawn_server<F, Fut>(local_addr: SocketAddr, runner: F) -> RunningServer
 where
     F: FnOnce(watch::Receiver<bool>) -> Fut + Send + 'static,
@@ -1411,7 +1420,7 @@ where
     }
 }
 
-#[cfg(any(feature = "pgwire", feature = "delta-sharing"))]
+#[cfg(any(feature = "pgwire", feature = "delta-sharing", feature = "flight"))]
 fn abort_server_nonblocking(slot: &Mutex<Option<RunningServer>>) {
     let running = slot
         .lock()
@@ -1423,7 +1432,7 @@ fn abort_server_nonblocking(slot: &Mutex<Option<RunningServer>>) {
     }
 }
 
-#[cfg(any(feature = "pgwire", feature = "delta-sharing"))]
+#[cfg(any(feature = "pgwire", feature = "delta-sharing", feature = "flight"))]
 fn shutdown_server(slot: &Mutex<Option<RunningServer>>) {
     let running = slot
         .lock()
@@ -1431,9 +1440,15 @@ fn shutdown_server(slot: &Mutex<Option<RunningServer>>) {
         .take();
     if let Some(srv) = running {
         let _ = srv.shutdown_tx.send(true);
+        let abort_handle = srv.task.abort_handle();
         let rt = runtime_handle();
         let wait_fut = async move {
-            let _ = tokio::time::timeout(Duration::from_secs(2), srv.task).await;
+            if tokio::time::timeout(Duration::from_secs(3), srv.task)
+                .await
+                .is_err()
+            {
+                abort_handle.abort();
+            }
         };
         if tokio::runtime::Handle::try_current().is_ok() {
             let _ = std::thread::scope(|s| s.spawn(|| rt.block_on(wait_fut)).join());
@@ -1457,5 +1472,10 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<pgwire_bridge::PgWireServerHandle>()?;
     #[cfg(feature = "delta-sharing")]
     m.add_class::<delta_sharing_bridge::DeltaSharingServerHandle>()?;
+    #[cfg(feature = "flight")]
+    {
+        m.add_class::<flight_bridge::FlightServerHandle>()?;
+        m.add_class::<flight_bridge::FlightSqlServerHandle>()?;
+    }
     Ok(())
 }

@@ -6,7 +6,7 @@ authors.workspace = true
 license.workspace = true
 repository.workspace = true
 documentation.workspace = true
-description = "PostgreSQL Wire Protocol v3.0 and Delta Sharing REST server extension for Vertebra"
+description = "PostgreSQL Wire Protocol v3.0, Delta Sharing REST, and Apache Arrow Flight / Flight SQL server extension for Vertebra"
 
 [lib]
 name = "_wire"
@@ -54,6 +54,27 @@ delta-sharing = [
     "dep:tracing",
     "dep:url",
 ]
+flight = [
+    "dep:vertebra-db",
+    "dep:vertebra-http",
+    "vertebra-db/arrow-ffi",
+    "dep:arrow-array",
+    "dep:arrow-flight",
+    "dep:arrow-ipc",
+    "dep:arrow-schema",
+    "dep:arrow-select",
+    "dep:base64",
+    "dep:bytes",
+    "dep:dashmap",
+    "dep:futures-util",
+    "dep:getrandom",
+    "dep:http",
+    "dep:prost",
+    "dep:serde_json",
+    "dep:thiserror",
+    "dep:tokio",
+    "dep:tonic",
+]
 pyo3 = ["dep:pyo3", "vertebra-core/pyo3", "vertebra-db?/pyo3"]
 extension-module = ["pyo3", "pyo3/extension-module"]
 
@@ -69,12 +90,16 @@ tokio = { workspace = true, features = ["rt-multi-thread", "net", "time", "sync"
 tracing = { version = "0.1", optional = true }
 
 arrow-array = { workspace = true, optional = true }
+arrow-flight = { workspace = true, optional = true }
+arrow-ipc = { workspace = true, optional = true }
 arrow-schema = { workspace = true, optional = true }
+arrow-select = { workspace = true, optional = true }
 async-trait = { workspace = true, optional = true }
 aws-lc-rs = { workspace = true, optional = true }
 base64 = { workspace = true, optional = true }
 chrono = { workspace = true, optional = true }
 dashmap = { workspace = true, optional = true }
+futures-util = { workspace = true, optional = true }
 getrandom = { workspace = true, optional = true }
 hmac = { workspace = true, optional = true }
 http = { workspace = true, optional = true }
@@ -82,11 +107,14 @@ http-body-util = { workspace = true, optional = true }
 hyper = { workspace = true, optional = true }
 hyper-util = { workspace = true, optional = true }
 parking_lot = { workspace = true, optional = true }
+prost = { workspace = true, optional = true }
+prost-types = { workspace = true, optional = true }
 pyo3 = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }
 subtle = { workspace = true, optional = true }
+tonic = { workspace = true, features = ["server", "router"], optional = true }
 url = { workspace = true, optional = true }
 
 [build-dependencies]
@@ -96,6 +124,7 @@ pyo3-build-config = { workspace = true }
 arrow-array = { workspace = true }
 arrow-schema = { workspace = true }
 base64 = { workspace = true }
+http-body-util = { workspace = true }
 jsonwebtoken = { workspace = true }
 rcgen = { workspace = true }
 reqwest = { workspace = true }

@@ -354,7 +354,7 @@ jobs:
             p1_name: wire
             p1_path: crates/vertebra-wire
             p1_module: vertebra.extensions.wire._native
-            p1_exports: PgWireServerHandle DeltaSharingServerHandle
+            p1_exports: PgWireServerHandle DeltaSharingServerHandle FlightServerHandle FlightSqlServerHandle
             p2_name: snowflake
             p2_path: crates/vertebra-snowflake
             p2_module: vertebra.db.adapters.snowflake._native
@@ -796,7 +796,12 @@ jobs:
                   "SyncValkeyListener",
                   "AsyncValkeyListener",
               ),
-              "wire": ("PgWireServerHandle", "DeltaSharingServerHandle"),
+              "wire": (
+                  "PgWireServerHandle",
+                  "DeltaSharingServerHandle",
+                  "FlightServerHandle",
+                  "FlightSqlServerHandle",
+              ),
           }.items():
               mod_path = (
                   "vertebra.build._native"
@@ -858,6 +863,8 @@ jobs:
           assert not hasattr(_vertebra, "SyncSybaseClient")
           assert not hasattr(_vertebra, "PgWireServerHandle")
           assert not hasattr(_vertebra, "DeltaSharingServerHandle")
+          assert not hasattr(_vertebra, "FlightServerHandle")
+          assert not hasattr(_vertebra, "FlightSqlServerHandle")
           assert pathlib.Path(vertebra.__file__).is_relative_to(sys.prefix)
           PY
 

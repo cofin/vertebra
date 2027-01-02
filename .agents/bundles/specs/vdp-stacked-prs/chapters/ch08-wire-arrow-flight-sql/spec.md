@@ -6,7 +6,7 @@ chapter_id: ch08-wire-arrow-flight-sql
 title: "Arrow Flight and Flight SQL Server in vertebra-wire"
 description: "Add Cargo-feature-gated Arrow Flight and Flight SQL servers to crates/vertebra-wire over vertebra-http streaming HTTP/2 pass-through, with TLS/mTLS, JWKS Bearer auth, ArrowStreamSource streaming, Python wiring, interop tests, and docs."
 status: stable
-state: planned
+state: completed
 planning_quality: standard
 planning_degraded_reason: null
 planning_status: complete
@@ -16,13 +16,16 @@ depends_on_chapters:
 replan_trigger: null
 plan_revision: 2
 plan_commit: "9e85026a8"
-current_task: "ch08:t01"
-last_verified_checkpoint: null
-last_reviewed_commit: null
+current_task: null
+last_verified_checkpoint: "75203c46c"
+last_reviewed_commit: "75203c46c"
 generated:
   by: "flow/0.30.1"
   at: "2027-01-01T22:30:00Z"
 verified:
+  - by: "agent:code-reviewer"
+    at: "2027-01-02T17:04:00Z"
+    commit: "75203c46c"
   - by: "agent:spec-reviewer"
     at: "2027-01-01T23:21:01Z"
     commit: "9e85026a8"
@@ -112,7 +115,7 @@ This chapter stacks on `ch05` (streaming HTTP/2 pass-through) and `ch07` (`crate
 ### 2.2 Concrete Rust & Python Contracts
 
 #### Cargo Feature & Dependency Wiring (`Cargo.toml`, `crates/vertebra-wire/Cargo.toml`, `Makefile`)
-- Root `Cargo.toml`: add `arrow-flight = { version = "=<workspace-arrow-version>", default-features = false, features = ["flight-sql-experimental"] }` matching the upgraded workspace `arrow-array`/`arrow-ipc`/`arrow-schema` version from `ch01:t01`.
+- Root `Cargo.toml`: add `arrow-flight = { version = "=<workspace-arrow-version>", default-features = false, features = ["flight-sql"] }` matching the upgraded workspace `arrow-array`/`arrow-ipc`/`arrow-schema` version from `ch01:t01`.
 - `crates/vertebra-wire/Cargo.toml`: add optional `arrow-flight`, `arrow-ipc`, `prost`, `prost-types`, `base64`, and `tonic = { workspace = true, features = ["server", "router"], optional = true }` gated under:
   - `flight = ["dep:arrow-flight", "dep:arrow-ipc", "dep:tonic", "dep:prost", "dep:prost-types", "dep:hyper", "dep:hyper-util", "dep:http", "dep:http-body-util", "dep:base64", "vertebra-db/arrow-ffi"]`
 - `crates/vertebra-wire/pyproject.toml`: update `[tool.maturin] features = ["extension-module", "pgwire", "delta-sharing", "flight"]` in `ch08:t02`.
@@ -159,7 +162,7 @@ This chapter stacks on `ch05` (streaming HTTP/2 pass-through) and `ch07` (`crate
 
 ## 3. Documentation & OKF Knowledge Plan
 
-Status: `[0/2 files documented]`
+Status: `[2/2 files documented]`
 
 | Target File | Kind | Owning Task | Update Summary |
 | --- | --- | --- | --- |
@@ -175,8 +178,8 @@ Status: `[0/2 files documented]`
 
 ## 5. Implementation Plan
 
-- [ ] `ch08:t01` — Add `arrow-flight` and `tonic` `server`/`router` behind feature `flight` and implement core Arrow Flight RPCs over `vertebra-http` streaming HTTP/2 pass-through ([`tasks/t01-arrow-flight-core-rpcs-and-h2-bridge.md`](tasks/t01-arrow-flight-core-rpcs-and-h2-bridge.md))
-- [ ] `ch08:t02` — Implement Flight SQL commands, Python server wiring, PyArrow/ADBC TLS & `h2c` integration tests, and docs ([`tasks/t02-flight-sql-python-bindings-and-docs.md`](tasks/t02-flight-sql-python-bindings-and-docs.md))
+- [x] [75203c4] `ch08:t01` — Add `arrow-flight` and `tonic` `server`/`router` behind feature `flight` and implement core Arrow Flight RPCs over `vertebra-http` streaming HTTP/2 pass-through ([`tasks/t01-arrow-flight-core-rpcs-and-h2-bridge.md`](tasks/t01-arrow-flight-core-rpcs-and-h2-bridge.md))
+- [x] [75203c4] `ch08:t02` — Implement Flight SQL commands, Python server wiring, PyArrow/ADBC TLS & `h2c` integration tests, and docs ([`tasks/t02-flight-sql-python-bindings-and-docs.md`](tasks/t02-flight-sql-python-bindings-and-docs.md))
 
 ### Build Pre-Step (After Rust Changes)
 
@@ -187,16 +190,16 @@ uv run --no-sync maturin develop --uv -m crates/vertebra-wire/Cargo.toml
 ### Fast Chapter Check (`< 60s`)
 
 ```bash
-cargo test -p vertebra-wire --no-default-features --features flight && uv run --no-sync python -m mypy.stubtest vertebra.extensions.wire._native && uv run --no-sync pytest tests/integration/extensions/test_wire_flight.py tests/unit/test_freethreaded_gil.py -q --tb=short && uv run --no-sync ruff check python/vertebra/extensions/wire tests/integration/extensions/test_wire_flight.py && make review-check
+cargo test -p vertebra-wire --no-default-features --features flight && uv run --no-sync python -m mypy.stubtest vertebra.extensions.wire._native && uv run --no-sync pytest tests/unit/extensions/test_wire_flight.py tests/unit/test_freethreaded_gil.py -q --tb=short && uv run --no-sync ruff check python/vertebra/extensions/wire tests/unit/extensions/test_wire_flight.py && make review-check
 ```
 
 Reserve slow release verification—including `make wire-wheel-check`, full `make test`, and full `make docs`—for PR closeout and CI.
 
 ## 6. Current State & Remaining Plan Snapshot
 
-- **State**: `planned` (`status: stable`, `plan_revision: 2`, `plan_commit: "9e85026a8"`).
-- **Progress**: `0/2` tasks completed (`ch08:t01` and `ch08:t02` pending).
-- **Next Active Task**: `ch08:t01` (add `arrow-flight`/`tonic` feature wiring and core Arrow Flight RPCs over streaming HTTP/2).
+- **State**: `completed` (`status: stable`, `plan_revision: 2`, `plan_commit: "9e85026a8"`, `last_verified_checkpoint: "75203c46c"`, `last_reviewed_commit: "75203c46c"`).
+- **Progress**: `2/2` tasks completed (`ch08:t01` and `ch08:t02` at `75203c46c`).
+- **Remaining Plan**: None.
 
 [^root-cargo]: `Cargo.toml` — Workspace Arrow pins and `tonic`/`prost` dependency declarations.
 [^http-grpc]: `crates/vertebra-http/src/grpc.rs::is_native_grpc_content_type` — Native Hyper HTTP/2 gRPC framing and trailer helpers.

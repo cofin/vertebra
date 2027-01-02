@@ -5,7 +5,7 @@ chapter_id: ch08-wire-arrow-flight-sql
 title: "Implement Flight SQL Commands, Python Wiring, Interop Tests, and Docs"
 description: "Implement all 7 Flight SQL commands behind a pluggable FlightSqlService trait, expose Python Flight and Flight SQL server wiring in python/vertebra/extensions/wire/, verify pure-Rust plus PyArrow Flight and ADBC Flight SQL TLS/h2c round-trips, and update wire-protocols docs."
 status: stable
-state: pending
+state: completed
 priority: P2
 verification_strategy: integration_acceptance
 worksheet_format: full
@@ -26,6 +26,7 @@ files:
   - crates/vertebra-wire/src/flight/mod.rs
   - crates/vertebra-wire/src/flight/sql.rs
   - crates/vertebra-wire/src/py.rs
+  - crates/vertebra-wire/src/py_flight.rs
   - crates/vertebra-wire/pyproject.toml
   - python/vertebra/extensions/wire/__init__.py
   - python/vertebra/extensions/wire/_native.pyi
@@ -35,15 +36,18 @@ files:
   - .agents/bundles/knowledge/domains/extensions/wire-protocols.md
   - docs/usage/wire-protocols.md
 tests:
-  - crates/vertebra-wire/tests/flight_sql_integration.rs
-  - tests/integration/extensions/test_wire_flight.py
+  - crates/vertebra-wire/tests/flight_integration.rs
+  - tests/unit/extensions/test_wire_flight.py
   - tests/unit/test_freethreaded_gil.py
 estimated_loc: 1100
 plan_revision: 2
 plan_commit: "9e85026a8"
 claimed_by: null
 claimed_at: null
-commit: null
+commit: "75203c46c"
+last_verified_commit: "75203c46c"
+last_verified_at: "2027-01-02T17:04:00Z"
+verification_evidence: "cargo test --offline -p vertebra-wire --no-default-features --features flight (24/24) and pgwire,delta-sharing (25/25); vertebra-wire wheel & sdist verified; stubtest 0 issues; pytest test_wire_flight.py (5/5 passed, 1 optional ADBC skipped) + test_wire.py + test_freethreaded_gil.py + test_optional_driver_wheels.py + test_extension_wheels.py (61/61); ruff, mypy, pyright, check_extras, check_package_metadata, flow okf validate (192/0/0), gmake review-check"
 sources:
   - id: root-cargo
     resource: repo:Cargo.toml
@@ -119,9 +123,9 @@ Reference chapter [`spec.md`](../spec.md) §2.2 for `FlightSqlService`, `Prepare
 
 ## Public-Seam Test Blueprint
 
-- Pure-Rust integration tests in `crates/vertebra-wire/tests/flight_sql_integration.rs`:
+- Pure-Rust integration tests in `crates/vertebra-wire/tests/flight_integration.rs`:
   - Connect with `arrow_flight::sql::client::FlightSqlServiceClient` over both TLS (`h2`) and cleartext (`h2c`), exercising all 7 Flight SQL commands (`CommandStatementQuery`, `CommandPreparedStatementQuery` with bound parameters + close + use-after-close rejection, `CommandGetCatalogs`, `CommandGetDbSchemas`, `CommandGetTables` with `include_schema = true/false`, `CommandGetTableTypes`, `CommandGetSqlInfo`), plus `JwksVerifier` Bearer auth accept/reject and `max_prepared_statements` bound.
-- Python integration tests in `tests/integration/extensions/test_wire_flight.py`:
+- Python integration tests in `tests/unit/extensions/test_wire_flight.py`:
   - `pyarrow.flight.FlightClient` round-trips against Python `FlightServer` and `FlightSqlServer` over both `grpc+tls://` (with self-signed test CA) and `grpc+tcp://` (`h2c`), verifying Arrow batches, `DoPut`, `DoExchange`, `DoAction`, Bearer auth headers, and Flight SQL statement + prepared statement + catalog tickets.
   - Optional ADBC Flight SQL interop test (`pytest.importorskip("adbc_driver_flightsql")`) connecting over both TLS and `h2c` to execute parameterized SQL queries and inspect catalog metadata when `adbc-driver-flightsql` is installed.
 - Existing free-threaded & stub checks: `tests/unit/test_freethreaded_gil.py`, `mypy`, `pyright`, and `stubtest` for `vertebra.extensions.wire._native`.
@@ -137,7 +141,7 @@ uv run --no-sync maturin develop --uv -m crates/vertebra-wire/Cargo.toml
 Then run verification:
 
 ```bash
-cargo test -p vertebra-wire --no-default-features --features flight && uv run --no-sync python -m mypy.stubtest vertebra.extensions.wire._native && uv run --no-sync pytest tests/integration/extensions/test_wire_flight.py tests/unit/test_freethreaded_gil.py -q --tb=short && uv run --no-sync ruff check python/vertebra/extensions/wire tests/integration/extensions/test_wire_flight.py && uv run --no-sync mypy --python-version 3.12 python/vertebra/extensions/wire && flow okf validate --strict --json && make review-check
+cargo test -p vertebra-wire --no-default-features --features flight && uv run --no-sync python -m mypy.stubtest vertebra.extensions.wire._native && uv run --no-sync pytest tests/unit/extensions/test_wire_flight.py tests/unit/test_freethreaded_gil.py -q --tb=short && uv run --no-sync ruff check python/vertebra/extensions/wire tests/unit/extensions/test_wire_flight.py && uv run --no-sync mypy --python-version 3.12 python/vertebra/extensions/wire && flow okf validate --strict --json && make review-check
 ```
 
 Run `make wire-wheel-check`, `make docs`, and full `make test` during PR closeout.

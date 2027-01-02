@@ -11,6 +11,8 @@ __all__ = [
     "FREE_THREADED",
     "GIL_USED",
     "DeltaSharingServerHandle",
+    "FlightServerHandle",
+    "FlightSqlServerHandle",
     "PgWireServerHandle",
     "__version__",
 ]
@@ -93,6 +95,93 @@ class DeltaSharingServerHandle:
         oci_endpoint: str | None = None,
         shares_json: str | None = None,
     ) -> DeltaSharingServerHandle: ...
+    def start(self) -> str: ...
+    def stop(self) -> None: ...
+    @property
+    def local_addr(self) -> str | None: ...
+    @property
+    def is_running(self) -> bool: ...
+    @property
+    def host(self) -> str: ...
+    @property
+    def port(self) -> int: ...
+    def __repr__(self) -> str: ...
+
+@final
+class FlightServerHandle:
+    """Free-threaded native handle managing an embedded Apache Arrow Flight server lifecycle."""
+
+    def __new__(
+        cls,
+        host: str = "127.0.0.1",
+        port: int = 8815,
+        *,
+        enable_h2c: bool = False,
+        tls_cert_path: str | None = None,
+        tls_key_path: str | None = None,
+        tls_client_ca_path: str | None = None,
+        jwks_uri: str | None = None,
+        static_jwks_json: str | None = None,
+        jwks_issuers: Sequence[str] | None = None,
+        jwks_audiences: Sequence[str] | None = None,
+        jwks_algorithms: Sequence[str] | None = None,
+        max_decoding_message_size: int = ...,
+        max_encoding_message_size: int = ...,
+        stream_buffer_batches: int = ...,
+        max_connections: int = ...,
+        do_get_callback: Callable[..., Any] | None = None,
+        get_flight_info_callback: Callable[..., Any] | None = None,
+        list_flights_callback: Callable[..., Any] | None = None,
+        do_put_callback: Callable[..., Any] | None = None,
+        do_exchange_callback: Callable[..., Any] | None = None,
+        list_actions_callback: Callable[..., Any] | None = None,
+        do_action_callback: Callable[..., Any] | None = None,
+        handshake_callback: Callable[..., Any] | None = None,
+    ) -> FlightServerHandle: ...
+    def start(self) -> str: ...
+    def stop(self) -> None: ...
+    @property
+    def local_addr(self) -> str | None: ...
+    @property
+    def is_running(self) -> bool: ...
+    @property
+    def host(self) -> str: ...
+    @property
+    def port(self) -> int: ...
+    def __repr__(self) -> str: ...
+
+@final
+class FlightSqlServerHandle:
+    """Free-threaded native handle managing an embedded Apache Arrow Flight SQL server lifecycle."""
+
+    def __new__(
+        cls,
+        host: str = "127.0.0.1",
+        port: int = 8815,
+        *,
+        enable_h2c: bool = False,
+        tls_cert_path: str | None = None,
+        tls_key_path: str | None = None,
+        tls_client_ca_path: str | None = None,
+        jwks_uri: str | None = None,
+        static_jwks_json: str | None = None,
+        jwks_issuers: Sequence[str] | None = None,
+        jwks_audiences: Sequence[str] | None = None,
+        jwks_algorithms: Sequence[str] | None = None,
+        max_decoding_message_size: int = ...,
+        max_encoding_message_size: int = ...,
+        stream_buffer_batches: int = ...,
+        max_connections: int = ...,
+        max_prepared_statements: int = ...,
+        prepared_statement_ttl_secs: int = ...,
+        server_name: str = "Vertebra Flight SQL",
+        query_callback: Callable[..., Any] | None = None,
+        prepare_callback: Callable[..., Any] | None = None,
+        catalogs: Sequence[str] | None = None,
+        schemas: Sequence[tuple[str, str]] | None = None,
+        tables: Sequence[Mapping[str, Any]] | None = None,
+        table_types: Sequence[str] | None = None,
+    ) -> FlightSqlServerHandle: ...
     def start(self) -> str: ...
     def stop(self) -> None: ...
     @property

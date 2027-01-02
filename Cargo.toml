@@ -28,6 +28,7 @@ flat_map_option = "warn"
 arrow-array = { version = "=60.3.0", default-features = false }
 arrow-buffer = { version = "=60.3.0", default-features = false }
 arrow-data = { version = "=60.3.0", default-features = false }
+arrow-flight = { version = "=60.3.0", default-features = false, features = ["flight-sql"] }
 arrow-ipc = { version = "=60.3.0", default-features = false }
 arrow-schema = { version = "=60.3.0", default-features = false }
 arrow-select = { version = "=60.3.0", default-features = false }
