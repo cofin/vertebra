@@ -69,6 +69,36 @@ class BigQueryAppendResult(TypedDict):
     write_stream: str
     """Target BigQuery Storage Write API stream resource name."""
 
+@type_check_only
+class BigQueryDestinationTableRef(TypedDict):
+    """Reference to the destination table produced by a completed BigQuery query job."""
+
+    project_id: str
+    """Google Cloud project owning the destination table."""
+    dataset_id: str
+    """Dataset containing the destination table."""
+    table_id: str
+    """Destination table identifier (explicit or anonymous ``_anon*``)."""
+    job_id: str | None
+    """BigQuery job identifier that materialized the destination table."""
+    location: str | None
+    """Processing location of the completed BigQuery job."""
+    table_resource: str
+    """Canonical ``projects/{project}/datasets/{dataset}/tables/{table}`` resource path."""
+
+@type_check_only
+class BigQueryCancelJobResult(TypedDict):
+    """BigQuery REST v2 ``jobs.cancel`` confirmation payload."""
+
+    project_id: str
+    """Google Cloud project owning the cancelled job."""
+    job_id: str
+    """Cancelled BigQuery job identifier."""
+    location: str | None
+    """Processing location of the cancelled job."""
+    state: str
+    """Reported job state returned by ``jobs.cancel``."""
+
 __version__: str
 FREE_THREADED: bool
 GIL_USED: bool
@@ -90,8 +120,10 @@ def broker_engine_capsule() -> object: ...
 class SyncBigQueryClient:
     """Synchronous pure-Rust Google Cloud BigQuery REST v2 and Storage Read/Write client.
 
-    ``ca_pem`` and ``tls_profile`` apply to the REST API client; the Storage Read
-    and Write API clients use the system trust store and ignore them.
+    ``ca_pem`` applies to the REST v2 client and Storage Read gRPC client; Storage Write
+    gRPC fails closed on HTTPS endpoints when ``ca_pem`` is set because upstream
+    ``Write::builder()`` omits ``with_extension``. ``tls_profile="strict"`` applies to
+    REST v2 and fails closed on Storage Read/Write gRPC channels.
     """
 
     def __new__(
@@ -204,6 +236,28 @@ class SyncBigQueryClient:
         params_json: str | None = None,
     ) -> BigQueryDryRunResult:
         """Validate `sql` via `jobs.insert(dryRun=True)` and return byte and schema estimates."""
+    def submit_query_job_and_wait(
+        self,
+        sql: str,
+        params_json: str | None = None,
+        session_id: str | None = None,
+        create_session: bool = False,
+        destination_table: str | None = None,
+        write_disposition: str | None = None,
+        maximum_bytes_billed: int | None = None,
+        job_timeout_ms: int | None = None,
+        priority: str | None = None,
+        labels: dict[str, str] | None = None,
+    ) -> BigQueryDestinationTableRef:
+        """Submit a query job via `jobs.insert`, poll `jobs.get` until `DONE`, and return its destination table."""
+    def cancel_job(
+        self,
+        job_id: str,
+        *,
+        project_id: str | None = None,
+        location: str | None = None,
+    ) -> BigQueryCancelJobResult:
+        """Cancel a running BigQuery job via `POST .../jobs/{jobId}/cancel`."""
     def read_table_arrow(
         self,
         project_id: str,
@@ -213,6 +267,7 @@ class SyncBigQueryClient:
         row_restriction: str | None = None,
         max_streams: int = 4,
         compression: str = "LZ4_FRAME",
+        snapshot_time_unix_micros: int | None = None,
     ) -> ArrowCursor:
         """Stream a BigQuery table via the Storage Read API into a zero-copy `ArrowCursor`."""
     def append_arrow(
@@ -303,8 +358,10 @@ class SyncBigQueryCursor:
 class AsyncBigQueryClient:
     """Asynchronous pure-Rust Google Cloud BigQuery REST v2 and Storage Read/Write client.
 
-    ``ca_pem`` and ``tls_profile`` apply to the REST API client; the Storage Read
-    and Write API clients use the system trust store and ignore them.
+    ``ca_pem`` applies to the REST v2 client and Storage Read gRPC client; Storage Write
+    gRPC fails closed on HTTPS endpoints when ``ca_pem`` is set because upstream
+    ``Write::builder()`` omits ``with_extension``. ``tls_profile="strict"`` applies to
+    REST v2 and fails closed on Storage Read/Write gRPC channels.
     """
 
     def __new__(
@@ -417,6 +474,28 @@ class AsyncBigQueryClient:
         params_json: str | None = None,
     ) -> Awaitable[BigQueryDryRunResult]:
         """Validate `sql` asynchronously via `jobs.insert(dryRun=True)`."""
+    def submit_query_job_and_wait(
+        self,
+        sql: str,
+        params_json: str | None = None,
+        session_id: str | None = None,
+        create_session: bool = False,
+        destination_table: str | None = None,
+        write_disposition: str | None = None,
+        maximum_bytes_billed: int | None = None,
+        job_timeout_ms: int | None = None,
+        priority: str | None = None,
+        labels: dict[str, str] | None = None,
+    ) -> Awaitable[BigQueryDestinationTableRef]:
+        """Submit a query job asynchronously via `jobs.insert`, poll `jobs.get` until `DONE`, and return its destination table."""
+    def cancel_job(
+        self,
+        job_id: str,
+        *,
+        project_id: str | None = None,
+        location: str | None = None,
+    ) -> Awaitable[BigQueryCancelJobResult]:
+        """Cancel a running BigQuery job asynchronously via `POST .../jobs/{jobId}/cancel`."""
     def read_table_arrow(
         self,
         project_id: str,
@@ -426,6 +505,7 @@ class AsyncBigQueryClient:
         row_restriction: str | None = None,
         max_streams: int = 4,
         compression: str = "LZ4_FRAME",
+        snapshot_time_unix_micros: int | None = None,
     ) -> Awaitable[ArrowCursor]:
         """Stream a BigQuery table asynchronously into a zero-copy `ArrowCursor`."""
     def append_arrow(

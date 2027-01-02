@@ -50,6 +50,7 @@ from vertebra.extensions.sqlspec.adapters.bigquery import (
 )
 from vertebra.extensions.sqlspec.storage import SQLSpecObjectStoreBackend
 from vertebra.storage import SigningConfig, SyncObjectStore
+from vertebra.telemetry.otel import TraceContext
 from vertebra.typing import (
     FrozenBaseStruct,
     ImproperConfigurationError,
@@ -87,6 +88,14 @@ def bq_rest_server(_bq_rest_server: MockBigQueryRestServer) -> MockBigQueryRestS
     _bq_rest_server.requests.clear()
     _bq_rest_server.inserted_rows.clear()
     _bq_rest_server.session_counter = 0
+    _bq_rest_server.job_poll_states.clear()
+    _bq_rest_server.job_destination_table = {
+        "projectId": "test-proj",
+        "datasetId": "_anon_ds",
+        "tableId": "anon_tbl_1",
+    }
+    _bq_rest_server.job_error = None
+    _bq_rest_server.cancel_requests.clear()
     return _bq_rest_server
 
 
@@ -563,7 +572,10 @@ async def test_bigquery_driver_close_invokes_client_close_and_clears_state(
 
 
 @pytest.mark.parametrize("mode", ["sync", "async"])
-@pytest.mark.parametrize("method_name", ["query", "dry_run", "read_table_arrow", "append_arrow"])
+@pytest.mark.parametrize(
+    "method_name",
+    ["query", "dry_run", "submit_query_job_and_wait", "cancel_job", "read_table_arrow", "append_arrow"],
+)
 async def test_bigquery_native_client_close_is_idempotent_and_rejects_operations(
     mode: Literal["sync", "async"],
     method_name: str,
@@ -579,6 +591,10 @@ async def test_bigquery_native_client_close_is_idempotent_and_rejects_operations
             await settle(mode, client.query("SELECT 1"))
         elif method_name == "dry_run":
             await settle(mode, client.dry_run("SELECT 1"))
+        elif method_name == "submit_query_job_and_wait":
+            await settle(mode, client.submit_query_job_and_wait("SELECT 1"))
+        elif method_name == "cancel_job":
+            await settle(mode, client.cancel_job("job-1"))
         elif method_name == "read_table_arrow":
             await settle(mode, client.read_table_arrow("p1", "ds", "tbl"))
         else:
@@ -617,6 +633,14 @@ async def test_bigquery_load_from_arrow_passes_c_data_interface_and_columns(sour
             _ = (args, kwargs)
             return {}
 
+        def submit_query_job_and_wait(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+            _ = (args, kwargs)
+            return {}
+
+        def cancel_job(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+            _ = (args, kwargs)
+            return {}
+
         def read_table_arrow(self, *args: Any, **kwargs: Any) -> Any:
             _ = (args, kwargs)
             raise NotImplementedError
@@ -645,6 +669,14 @@ async def test_bigquery_load_from_arrow_passes_c_data_interface_and_columns(sour
             return {}
 
         async def dry_run(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+            _ = (args, kwargs)
+            return {}
+
+        async def submit_query_job_and_wait(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+            _ = (args, kwargs)
+            return {}
+
+        async def cancel_job(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
             _ = (args, kwargs)
             return {}
 
@@ -723,6 +755,12 @@ def test_bigquery_driver_base_query_job_config_and_preparation_parity() -> None:
             raise NotImplementedError
 
         def dry_run(self, *args: Any, **kwargs: Any) -> Any:
+            raise NotImplementedError
+
+        def submit_query_job_and_wait(self, *args: Any, **kwargs: Any) -> Any:
+            raise NotImplementedError
+
+        def cancel_job(self, *args: Any, **kwargs: Any) -> Any:
             raise NotImplementedError
 
         def read_table_arrow(self, *args: Any, **kwargs: Any) -> Any:
@@ -884,6 +922,14 @@ async def test_bigquery_driver_cursor_omits_create_session_when_falsy(
             return {}
 
         def dry_run(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+            _ = (args, kwargs)
+            return {}
+
+        def submit_query_job_and_wait(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+            _ = (args, kwargs)
+            return {}
+
+        def cancel_job(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
             _ = (args, kwargs)
             return {}
 
@@ -1451,3 +1497,345 @@ def test_bigquery_prepare_sql_skips_identity_cache_and_caches_create_session_sig
     assert cast("Any", second_cur)["create_session"] is True
     assert cast("Any", third_cur)["create_session"] is True
     assert sig_calls == 1
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_bigquery_submit_query_job_and_wait_and_cancel_job(
+    mode: Literal["sync", "async"],
+) -> None:
+    """Verify submit_query_job_and_wait and cancel_job inherit config defaults and propagate errors."""
+    recorded_submit: list[tuple[Any, ...]] = []
+    recorded_cancel: list[tuple[str, str | None, str | None]] = []
+
+    class _RecordingJobClient(BigQueryToolClient):
+        def submit_query_job_and_wait(
+            self,
+            sql: str,
+            params_json: str | None = None,
+            session_id: str | None = None,
+            create_session: bool = False,
+            destination_table: str | None = None,
+            write_disposition: str | None = None,
+            maximum_bytes_billed: int | None = None,
+            job_timeout_ms: int | None = None,
+            priority: str | None = None,
+            labels: dict[str, str] | None = None,
+        ) -> dict[str, Any]:
+            recorded_submit.append(
+                (
+                    sql,
+                    params_json,
+                    session_id,
+                    create_session,
+                    destination_table,
+                    write_disposition,
+                    maximum_bytes_billed,
+                    job_timeout_ms,
+                    priority,
+                    labels,
+                )
+            )
+            if "FAIL_JOB" in sql:
+                err = BigQueryError("query job failed")
+                err.code = 3
+                raise err
+            return {
+                "project_id": "proj-jobs",
+                "dataset_id": "_anon",
+                "table_id": "anon_99",
+                "job_id": "job-99",
+                "location": "EU",
+                "table_resource": "projects/proj-jobs/datasets/_anon/tables/anon_99",
+            }
+
+        def cancel_job(
+            self,
+            job_id: str,
+            *,
+            project_id: str | None = None,
+            location: str | None = None,
+        ) -> dict[str, Any]:
+            recorded_cancel.append((job_id, project_id, location))
+            if job_id == "missing-job":
+                err = BigQueryError("job not found")
+                err.code = 5
+                raise err
+            return {
+                "project_id": project_id or "proj-jobs",
+                "job_id": job_id,
+                "location": location,
+                "state": "DONE",
+            }
+
+    cfg = BigQueryConfig(
+        project_id="proj-jobs",
+        dataset_id="analytics",
+        location="EU",
+        maximum_bytes_billed=10_000_000,
+        job_timeout_ms=30_000,
+        priority="BATCH",
+        labels={"Env Name": "Prod"},
+    )
+    sync_client = _RecordingJobClient()
+    driver = (
+        SyncBigQueryDriver(cfg, client=sync_client)
+        if mode == "sync"
+        else AsyncBigQueryDriver(cfg, client=AsyncBigQueryToolClient(sync_client))
+    )
+    try:
+        dest = await settle(
+            mode,
+            driver.submit_query_job_and_wait(
+                "SELECT * FROM events WHERE id > @min_id",
+                {"min_id": 5},
+                job_labels={"Team": "Data"},
+                destination_table="analytics.out_tbl",
+                write_disposition="WRITE_TRUNCATE",
+            ),
+        )
+        assert dest["table_resource"] == "projects/proj-jobs/datasets/_anon/tables/anon_99"
+        assert dest["job_id"] == "job-99"
+        assert len(recorded_submit) == 1
+        call = recorded_submit[0]
+        assert call[0] == "SELECT * FROM events WHERE id > @min_id"
+        assert call[1] is not None and "min_id" in call[1]
+        assert call[4] == "analytics.out_tbl"
+        assert call[5] == "WRITE_TRUNCATE"
+        assert call[6] == 10_000_000
+        assert call[7] == 30_000
+        assert call[8] == "BATCH"
+        assert call[9] == {"env_name": "prod", "team": "data"}
+
+        with pytest.raises(BigQueryError, match="query job failed"):
+            await settle(mode, driver.submit_query_job_and_wait("SELECT FAIL_JOB"))
+
+        cancel_default = await settle(mode, driver.cancel_job("job-99"))
+        assert cancel_default == {
+            "project_id": "proj-jobs",
+            "job_id": "job-99",
+            "location": "EU",
+            "state": "DONE",
+        }
+        cancel_override = await settle(
+            mode,
+            driver.cancel_job("job-100", project_id="other-proj", location="US"),
+        )
+        assert cancel_override["project_id"] == "other-proj"
+        assert cancel_override["location"] == "US"
+        assert recorded_cancel == [
+            ("job-99", "proj-jobs", "EU"),
+            ("job-100", "other-proj", "US"),
+        ]
+
+        with pytest.raises(BigQueryError, match="job not found"):
+            await settle(mode, driver.cancel_job("missing-job"))
+    finally:
+        await settle(mode, driver.close())
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_bigquery_native_submit_query_job_and_wait_and_cancel_job_over_rest(
+    bq_rest_server: MockBigQueryRestServer,
+    mode: Literal["sync", "async"],
+) -> None:
+    """Verify Sync/AsyncBigQueryDriver native clients execute submit_query_job_and_wait and cancel_job over REST."""
+    bq_rest_server.job_poll_states = ["RUNNING", "DONE"]
+    bq_rest_server.job_destination_table = {
+        "projectId": "test-proj",
+        "datasetId": "_anon_ds",
+        "tableId": "anon_result_42",
+    }
+    cfg = BigQueryConfig(
+        project_id="test-proj",
+        dataset_id="analytics",
+        location="US",
+        rest_endpoint=f"http://{bq_rest_server.host_port}",
+        storage_endpoint="http://127.0.0.1:9",
+        labels={"Env": "Test"},
+    )
+    driver: Any = SyncBigQueryDriver(cfg) if mode == "sync" else AsyncBigQueryDriver(cfg)
+    trace = TraceContext.generate(sampled=True)
+    token = TraceContext.set_current(trace)
+    try:
+        dest = await settle(
+            mode,
+            driver.submit_query_job_and_wait(
+                "SELECT id, name FROM metrics WHERE id >= @min_id",
+                {"min_id": 1},
+                job_labels={"Team": "Data"},
+            ),
+        )
+        assert dest["project_id"] == "test-proj"
+        assert dest["dataset_id"] == "_anon_ds"
+        assert dest["table_id"] == "anon_result_42"
+        assert dest["table_resource"] == "projects/test-proj/datasets/_anon_ds/tables/anon_result_42"
+        assert isinstance(dest["job_id"], str) and dest["job_id"]
+        assert dest["location"] == "US"
+
+        assert len(bq_rest_server.requests) == 3
+        post_req = bq_rest_server.requests[0]
+        assert post_req["method"] == "POST"
+        assert post_req["path"] == "/bigquery/v2/projects/test-proj/jobs"
+        submitted_sql = post_req["body"]["configuration"]["query"]["query"]
+        assert "db_driver='vertebra-bigquery'" in submitted_sql
+        assert f"traceparent='{trace.format()}'" in submitted_sql
+        assert post_req["body"]["configuration"]["labels"] == {"env": "test", "team": "data"}
+        assert bq_rest_server.requests[1]["method"] == "GET"
+        assert bq_rest_server.requests[1]["path"].startswith("/bigquery/v2/projects/test-proj/jobs/")
+        assert bq_rest_server.requests[2]["method"] == "GET"
+        assert bq_rest_server.requests[2]["path"].startswith("/bigquery/v2/projects/test-proj/jobs/")
+        assert not any("/queries/" in req["path"] for req in bq_rest_server.requests)
+
+        with pytest.raises(BigQueryError) as submit_err:
+            await settle(mode, driver.submit_query_job_and_wait("SELECT FAIL_HTTP_JOB"))
+        assert submit_err.value.code == 3
+        assert submit_err.value.http_status == 400
+
+        cancelled = await settle(mode, driver.cancel_job("job-cancel-7"))
+        assert cancelled == {
+            "project_id": "test-proj",
+            "job_id": "job-cancel-7",
+            "location": "US",
+            "state": "DONE",
+        }
+        assert bq_rest_server.cancel_requests[-1]["route"] == "/bigquery/v2/projects/test-proj/jobs/job-cancel-7/cancel"
+        assert bq_rest_server.cancel_requests[-1]["query"] == {"location": ["US"]}
+
+        cancelled_other = await settle(
+            mode,
+            driver.cancel_job("job/special", project_id="other-proj", location="EU"),
+        )
+        assert cancelled_other == {
+            "project_id": "other-proj",
+            "job_id": "job/special",
+            "location": "EU",
+            "state": "DONE",
+        }
+        assert (
+            bq_rest_server.cancel_requests[-1]["route"] == "/bigquery/v2/projects/other-proj/jobs/job%2Fspecial/cancel"
+        )
+        assert bq_rest_server.cancel_requests[-1]["query"] == {"location": ["EU"]}
+
+        with pytest.raises(BigQueryError) as cancel_err:
+            await settle(mode, driver.cancel_job("missing-job"))
+        assert cancel_err.value.code == 5
+        assert cancel_err.value.http_status == 404
+    finally:
+        TraceContext.reset_current(token)
+        await settle(mode, driver.close())
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_bigquery_select_to_arrow_snapshot_time_forwarding_and_rest_fallback(
+    mode: Literal["sync", "async"],
+) -> None:
+    """Verify snapshot_time_unix_micros forwards to Storage Read, rewrites table REST fallback, and rejects raw SQL."""
+    storage_calls: list[tuple[Any, ...]] = []
+    rest_queries: list[str] = []
+
+    class _SnapshotClient(BigQueryToolClient):
+        def __init__(self, *, fallback_storage: bool = False) -> None:
+            super().__init__()
+            self._fallback_storage = fallback_storage
+
+        def read_table_arrow(
+            self,
+            project_id: str,
+            dataset_id: str,
+            table_id: str,
+            selected_fields: Sequence[str] | None = None,
+            row_restriction: str | None = None,
+            max_streams: int = 4,
+            compression: str = "LZ4_FRAME",
+            snapshot_time_unix_micros: int | None = None,
+        ) -> Any:
+            storage_calls.append(
+                (
+                    project_id,
+                    dataset_id,
+                    table_id,
+                    selected_fields,
+                    row_restriction,
+                    max_streams,
+                    compression,
+                    snapshot_time_unix_micros,
+                )
+            )
+            if self._fallback_storage:
+                err = BigQueryError("Storage API unavailable")
+                err.code = 14
+                raise err
+            return bytes(ArrowCursor.from_rows([[1, "snap"]], columns=["id", "name"]).buffer_view())
+
+        def query(self, sql: str, *args: Any, **kwargs: Any) -> dict[str, Any]:
+            rest_queries.append(sql)
+            return {"columns": ["id", "name"], "rows": [[1, "rest-snap"]], "total_rows": 1}
+
+    snapshot_us = 1_700_000_000_123_456
+    cfg = BigQueryConfig(project_id="snap-proj", dataset_id="analytics")
+
+    direct_client = _SnapshotClient(fallback_storage=False)
+    driver = (
+        SyncBigQueryDriver(cfg, client=direct_client)
+        if mode == "sync"
+        else AsyncBigQueryDriver(cfg, client=AsyncBigQueryToolClient(direct_client))
+    )
+    try:
+        cursor = await settle(
+            mode,
+            driver.select_to_arrow(
+                "analytics.events",
+                selected_fields=["id", "name"],
+                row_restriction="id > 0",
+                snapshot_time_unix_micros=snapshot_us,
+            ),
+        )
+        assert cursor.to_pylist() == [{"id": 1, "name": "snap"}]
+        assert len(storage_calls) == 1
+        assert storage_calls[0][0:3] == ("snap-proj", "analytics", "events")
+        assert storage_calls[0][7] == snapshot_us
+
+        with pytest.raises(ValueError, match="snapshot_time_unix_micros"):
+            await settle(
+                mode,
+                driver.select_to_arrow(
+                    "SELECT id, name FROM analytics.events",
+                    snapshot_time_unix_micros=snapshot_us,
+                ),
+            )
+
+        with pytest.raises(ValueError, match="snapshot_time_unix_micros"):
+            await settle(
+                mode,
+                driver.select_to_arrow(
+                    "analytics.events",
+                    snapshot_time_unix_micros=cast("Any", True),
+                ),
+            )
+    finally:
+        await settle(mode, driver.close())
+
+    fallback_client = _SnapshotClient(fallback_storage=True)
+    fallback_driver = (
+        SyncBigQueryDriver(cfg, client=fallback_client)
+        if mode == "sync"
+        else AsyncBigQueryDriver(cfg, client=AsyncBigQueryToolClient(fallback_client))
+    )
+    try:
+        rest_cursor = await settle(
+            mode,
+            fallback_driver.select_to_arrow(
+                "analytics.events",
+                selected_fields=["id", "name"],
+                row_restriction="id > 0",
+                snapshot_time_unix_micros=snapshot_us,
+            ),
+        )
+        assert rest_cursor.to_pylist() == [{"id": 1, "name": "rest-snap"}]
+        assert len(rest_queries) == 1
+        assert (
+            rest_queries[0]
+            == f"SELECT id, name FROM `analytics`.`events` FOR SYSTEM_TIME AS OF TIMESTAMP_MICROS({snapshot_us}) WHERE id > 0"
+        )
+    finally:
+        await settle(mode, fallback_driver.close())

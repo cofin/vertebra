@@ -110,10 +110,10 @@ class BigQueryConfig(BaseDatabaseConfig, frozen=True):
     """Maximum parallel `ReadRows` streams requested in `CreateReadSession`."""
 
     ca_pem: bytes | None = None
-    """PEM root certificates added to the REST v2 API client. The Storage Read/Write gRPC API clients use the system trust store and ignore this value."""
+    """PEM root certificates added to the REST v2 API client and Storage Read gRPC client. Storage Write gRPC fails closed on HTTPS endpoints when set because upstream ``Write::builder()`` omits ``with_extension``."""
 
     tls_profile: Literal["compatible", "strict"] = "compatible"
-    """TLS profile applied to the REST v2 API client (`"compatible"` or `"strict"`). The Storage Read/Write gRPC clients use the pinned crate defaults."""
+    """TLS profile applied to the REST v2 API client (`"compatible"` or `"strict"`). Storage Read/Write gRPC clients fail closed under `"strict"` because upstream `google-cloud-gax`/`tonic` omits custom `rustls::ClientConfig` hooks."""
 
     broker: Any = None
     """Optional shared-memory `LeaseBroker` instance."""

@@ -5,7 +5,7 @@ chapter_id: ch10-bigquery-streaming-jobs-cancel
 title: "Add DestinationTableRef, submit_query_job_and_wait, cancel_job & OKF sync"
 description: "Extract DestinationTableRef from configuration.query.destinationTable, add non-draining submit_query_job_and_wait and cancel_job in pure Rust, PyO3, and Python drivers, add mock/unit tests, and update OKF gcp-bigquery-and-spanner-drivers.md."
 status: stable
-state: pending
+state: completed
 priority: P0
 verification_strategy: behavior_tdd
 worksheet_format: full
@@ -40,7 +40,7 @@ plan_revision: 2
 plan_commit: "9e85026a8"
 claimed_by: null
 claimed_at: null
-commit: null
+commit: "182b1beef"
 sources:
   - id: bq-codec
     resource: repo:crates/vertebra-bigquery/src/codec.rs::BigQueryQueryOptions
@@ -150,11 +150,11 @@ cargo fmt --all -- --check && cargo check -p vertebra-bigquery --no-default-feat
 
 ## Acceptance Criteria
 
-- [ ] `DestinationTableRef` extracts `configuration.query.destinationTable` and formats `projects/{p}/datasets/{d}/tables/{t}`.
-- [ ] `submit_query_job_and_wait` submits via `jobs.insert`, polls `jobs.get` until `DONE` without calling `jobs.getQueryResults`, and handles `errorResult` and deadline timeouts cleanly.
-- [ ] `cancel_job` invokes `POST .../jobs/{jobId}/cancel` with URL-encoded path/query parameters and returns structured cancel status.
-- [ ] Both methods compile cleanly in pure Rust (`--no-default-features`), are bound in PyO3 (`SyncBigQueryClient`, `AsyncBigQueryClient`), typed in `_native.pyi`, and exposed on `SyncBigQueryDriver` / `AsyncBigQueryDriver`, alongside `snapshot_time_unix_micros: int | None = None` on `Sync/AsyncBigQueryClientProtocol.read_table_arrow` and `Sync/AsyncBigQueryDriver.select_to_arrow` with fail-closed or `FOR SYSTEM_TIME AS OF TIMESTAMP_MICROS(...)` REST fallback semantics.
-- [ ] Unit/mock tests pass in Rust and Python (`tests/unit/db/adapters/bigquery/test_driver.py` covering `submit_query_job_and_wait`, `cancel_job`, and `snapshot_time_unix_micros` forwarding + REST fallback), and `.agents/bundles/knowledge/domains/data/gcp-bigquery-and-spanner-drivers.md` passes `flow okf validate --strict --json`.
+- [x] `DestinationTableRef` extracts `configuration.query.destinationTable` and formats `projects/{p}/datasets/{d}/tables/{t}`.
+- [x] `submit_query_job_and_wait` submits via `jobs.insert`, polls `jobs.get` until `DONE` without calling `jobs.getQueryResults`, and handles `errorResult` and deadline timeouts cleanly.
+- [x] `cancel_job` invokes `POST .../jobs/{jobId}/cancel` with URL-encoded path/query parameters and returns structured cancel status.
+- [x] Both methods compile cleanly in pure Rust (`--no-default-features`), are bound in PyO3 (`SyncBigQueryClient`, `AsyncBigQueryClient`), typed in `_native.pyi`, and exposed on `SyncBigQueryDriver` / `AsyncBigQueryDriver`, alongside `snapshot_time_unix_micros: int | None = None` on `Sync/AsyncBigQueryClientProtocol.read_table_arrow` and `Sync/AsyncBigQueryDriver.select_to_arrow` with fail-closed or `FOR SYSTEM_TIME AS OF TIMESTAMP_MICROS(...)` REST fallback semantics.
+- [x] Unit/mock tests pass in Rust and Python (`tests/unit/db/adapters/bigquery/test_driver.py` covering `submit_query_job_and_wait`, `cancel_job`, and `snapshot_time_unix_micros` forwarding + REST fallback), and `.agents/bundles/knowledge/domains/data/gcp-bigquery-and-spanner-drivers.md` passes `flow okf validate --strict --json`.
 
 ## Notes & Discoveries
 

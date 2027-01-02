@@ -14,18 +14,26 @@ use tokio::net::TcpListener;
 use tokio::sync::{Mutex, mpsc};
 
 use _bigquery::client::{
-    ArrowAppendPlan, BigQueryArrowCompression, BigQueryCellValue, BigQueryClient,
-    BigQueryClientConfig, BigQueryError, BigQueryParamValue, BigQueryQueryOptions,
-    BigQueryQueryParameter, BigQueryWriteMode, DEFAULT_BIGQUERY_STORAGE_ENDPOINT,
-    MAX_APPEND_ROWS_CHUNK_BYTES, parse_tls_profile,
+    ArrowAppendPlan, BigQueryArrowCompression, BigQueryCancelJobResult, BigQueryCellValue,
+    BigQueryClient, BigQueryClientConfig, BigQueryError, BigQueryParamValue, BigQueryQueryOptions,
+    BigQueryQueryParameter, BigQueryReadResumePolicy, BigQueryReadStreamOptions, BigQueryWriteMode,
+    DEFAULT_BIGQUERY_STORAGE_ENDPOINT, DestinationTableRef, MAX_APPEND_ROWS_CHUNK_BYTES,
+    parse_tls_profile,
 };
+use arrow_array::{Int64Array, RecordBatch, StringArray};
+use arrow_ipc::CompressionType;
+use arrow_ipc::writer::{IpcWriteOptions, StreamWriter};
+use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use google_cloud_bigquery::client::Read;
 use google_cloud_bigquery::model;
+use google_cloud_gax::error::Error as GaxError;
+use google_cloud_gax::error::rpc::{Code as RpcCode, Status as RpcStatus};
 use google_cloud_gax::options::RequestOptions;
 use google_cloud_gax::response::Response as GaxResponse;
 use google_cloud_gax::streaming::ResponseStream;
 use vertebra_core::TlsProfile;
 use vertebra_db::arrow_shm::{ARROW_IPC_EOS_MARKER, ShmArrowFrameHeader};
+use vertebra_db::{ArrowStreamSource, ArrowStreamSourceExt, TransportError};
 
 fn build_mock_arrow_ipc_stream(schema_payload: &[u8], batch_payloads: &[(&[u8], i64)]) -> Vec<u8> {
     let mut out = Vec::new();
@@ -1278,4 +1286,1250 @@ fn test_parse_tls_profile_valid_and_invalid() {
             "unexpected error for {raw:?}: {err:?}"
         );
     }
+}
+
+fn encode_storage_read_frames(
+    schema: &SchemaRef,
+    batches: &[RecordBatch],
+    compression: Option<CompressionType>,
+) -> (Bytes, Vec<(Bytes, i64)>) {
+    let opts = IpcWriteOptions::default()
+        .try_with_compression(compression)
+        .expect("ipc write options");
+    let mut buf = Vec::new();
+    let mut writer =
+        StreamWriter::try_new_with_options(&mut buf, schema.as_ref(), opts).expect("writer");
+    let schema_end = writer.get_ref().len();
+    let mut ranges = Vec::with_capacity(batches.len());
+    let mut prev = schema_end;
+    for batch in batches {
+        writer.write(batch).expect("write batch");
+        let end = writer.get_ref().len();
+        ranges.push((prev, end, batch.num_rows() as i64));
+        prev = end;
+    }
+    writer.finish().expect("finish");
+    let all = Bytes::from(buf);
+    let schema_bytes = all.slice(0..schema_end);
+    let batch_frames = ranges
+        .into_iter()
+        .map(|(start, end, rows)| (all.slice(start..end), rows))
+        .collect();
+    (schema_bytes, batch_frames)
+}
+
+fn test_stream_schema() -> SchemaRef {
+    Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("label", DataType::Utf8, true),
+    ]))
+}
+
+fn test_stream_batch(schema: &SchemaRef, ids: &[i64], labels: &[Option<&str>]) -> RecordBatch {
+    RecordBatch::try_new(
+        Arc::clone(schema),
+        vec![
+            Arc::new(Int64Array::from(ids.to_vec())),
+            Arc::new(StringArray::from(labels.to_vec())),
+        ],
+    )
+    .expect("record batch")
+}
+
+#[derive(Clone, Debug)]
+struct StreamingReadStub {
+    schema_bytes: Bytes,
+    stream_batches: HashMap<String, Vec<(Bytes, i64)>>,
+    sessions: Arc<std::sync::Mutex<Vec<model::CreateReadSessionRequest>>>,
+    sent_batches: Arc<AtomicUsize>,
+    active_streams: Arc<AtomicUsize>,
+    sent_notify: Arc<tokio::sync::Notify>,
+    drained_notify: Arc<tokio::sync::Notify>,
+}
+
+struct ActiveStreamGuard {
+    active: Arc<AtomicUsize>,
+    drained_notify: Arc<tokio::sync::Notify>,
+}
+
+impl Drop for ActiveStreamGuard {
+    fn drop(&mut self) {
+        if self.active.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.drained_notify.notify_waiters();
+        }
+    }
+}
+
+impl google_cloud_bigquery::stub::Read for StreamingReadStub {
+    async fn create_read_session(
+        &self,
+        req: model::CreateReadSessionRequest,
+        _options: RequestOptions,
+    ) -> google_cloud_bigquery::Result<GaxResponse<model::ReadSession>> {
+        self.sessions.lock().unwrap().push(req);
+        let mut names: Vec<String> = self.stream_batches.keys().cloned().collect();
+        names.sort();
+        let streams = names
+            .into_iter()
+            .map(|name| model::ReadStream::new().set_name(name))
+            .collect::<Vec<_>>();
+        let session = model::ReadSession::new()
+            .set_name("projects/p1/locations/US/sessions/s-stream")
+            .set_arrow_schema(
+                model::ArrowSchema::new().set_serialized_schema(self.schema_bytes.clone()),
+            )
+            .set_streams(streams);
+        Ok(GaxResponse::from(session))
+    }
+
+    async fn read_rows(
+        &self,
+        req: model::ReadRowsRequest,
+        _options: RequestOptions,
+    ) -> google_cloud_bigquery::Result<ResponseStream<model::ReadRowsResponse>> {
+        let batches = self
+            .stream_batches
+            .get(&req.read_stream)
+            .cloned()
+            .unwrap_or_default();
+        let sent_counter = Arc::clone(&self.sent_batches);
+        let active = Arc::clone(&self.active_streams);
+        let sent_notify = Arc::clone(&self.sent_notify);
+        let drained_notify = Arc::clone(&self.drained_notify);
+        active.fetch_add(1, Ordering::SeqCst);
+        let (tx, rx) = mpsc::channel(1);
+        tokio::spawn(async move {
+            let _guard = ActiveStreamGuard {
+                active,
+                drained_notify,
+            };
+            for (payload, rows) in batches {
+                let resp = model::ReadRowsResponse::new()
+                    .set_row_count(rows)
+                    .set_arrow_record_batch(
+                        model::ArrowRecordBatch::new().set_serialized_record_batch(payload),
+                    );
+                if tx.send(Ok(resp)).await.is_err() {
+                    return;
+                }
+                sent_counter.fetch_add(1, Ordering::SeqCst);
+                sent_notify.notify_waiters();
+            }
+        });
+        Ok(ResponseStream::from(rx))
+    }
+}
+
+#[tokio::test]
+async fn read_table_stream_enforces_backpressure_snapshot_time_compression_and_cancel() {
+    let schema = test_stream_schema();
+    let s0_batches: Vec<RecordBatch> = (0..5)
+        .map(|i| test_stream_batch(&schema, &[i * 2, i * 2 + 1], &[Some("lz4"), None]))
+        .collect();
+    let s1_batches: Vec<RecordBatch> = (0..5)
+        .map(|i| test_stream_batch(&schema, &[100 + i], &[Some("zstd")]))
+        .collect();
+
+    let (schema_bytes, s0_frames) =
+        encode_storage_read_frames(&schema, &s0_batches, Some(CompressionType::LZ4_FRAME));
+    let (_, s1_frames) =
+        encode_storage_read_frames(&schema, &s1_batches, Some(CompressionType::ZSTD));
+
+    let mut stream_batches = HashMap::new();
+    stream_batches.insert(
+        "projects/p1/locations/US/sessions/s-stream/streams/0".to_string(),
+        s0_frames,
+    );
+    stream_batches.insert(
+        "projects/p1/locations/US/sessions/s-stream/streams/1".to_string(),
+        s1_frames,
+    );
+
+    let stub = StreamingReadStub {
+        schema_bytes: schema_bytes.clone(),
+        stream_batches: stream_batches.clone(),
+        sessions: Arc::new(std::sync::Mutex::new(Vec::new())),
+        sent_batches: Arc::new(AtomicUsize::new(0)),
+        active_streams: Arc::new(AtomicUsize::new(0)),
+        sent_notify: Arc::new(tokio::sync::Notify::new()),
+        drained_notify: Arc::new(tokio::sync::Notify::new()),
+    };
+    let cfg = BigQueryClientConfig::new("p1");
+    let client =
+        BigQueryClient::with_read_client(cfg, Read::from_stub(stub.clone())).expect("client");
+
+    let snapshot_micros = 1_700_000_000_123_456_i64;
+    let opts = BigQueryReadStreamOptions {
+        selected_fields: vec!["id".to_string(), "label".to_string()],
+        row_restriction: Some("id >= 0".to_string()),
+        max_streams: 2,
+        compression: BigQueryArrowCompression::Lz4Frame,
+        snapshot_time_unix_micros: Some(snapshot_micros),
+        channel_capacity: 1,
+        resume_policy: BigQueryReadResumePolicy::default(),
+    };
+    let mut stream = client
+        .read_table_stream("p1", "d1", "t1", opts)
+        .await
+        .expect("read_table_stream");
+    assert_eq!(stream.schema(), schema);
+
+    // Verify snapshot_time propagated into TableModifiers.
+    let req = stub.sessions.lock().unwrap()[0].clone();
+    let ts = req
+        .read_session
+        .expect("session")
+        .table_modifiers
+        .expect("table_modifiers")
+        .snapshot_time
+        .expect("snapshot_time");
+    assert_eq!(ts.seconds(), 1_700_000_000);
+    assert_eq!(ts.nanos(), 123_456_000);
+
+    // Before polling, wait deterministically for initial batches to fill bounded buffers and verify
+    // backpressure halts producers strictly below all 10 batches.
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let notified = stub.sent_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if stub.sent_batches.load(Ordering::SeqCst) >= 2 {
+                break;
+            }
+            notified.await;
+        }
+    })
+    .await
+    .expect("producers should send initial batches before backpressure halts them");
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    let sent_before_poll = stub.sent_batches.load(Ordering::SeqCst);
+    assert!(
+        (2..10).contains(&sent_before_poll),
+        "expected backpressure to buffer between 2 and 9 batches before polling, got {sent_before_poll}"
+    );
+
+    let mut total_rows = 0usize;
+    let mut total_batches = 0usize;
+    while let Some(item) = stream.next_batch().await {
+        let batch = item.expect("batch ok");
+        total_rows += batch.num_rows();
+        total_batches += 1;
+    }
+    assert_eq!(total_batches, 10);
+    assert_eq!(total_rows, 15);
+
+    // Empty read session (0 streams) must yield valid schema and immediate EOF.
+    let empty_stub = StreamingReadStub {
+        schema_bytes: schema_bytes.clone(),
+        stream_batches: HashMap::new(),
+        sessions: Arc::new(std::sync::Mutex::new(Vec::new())),
+        sent_batches: Arc::new(AtomicUsize::new(0)),
+        active_streams: Arc::new(AtomicUsize::new(0)),
+        sent_notify: Arc::new(tokio::sync::Notify::new()),
+        drained_notify: Arc::new(tokio::sync::Notify::new()),
+    };
+    let empty_client = BigQueryClient::with_read_client(
+        BigQueryClientConfig::new("p1"),
+        Read::from_stub(empty_stub),
+    )
+    .expect("empty client");
+    let mut empty_stream = empty_client
+        .read_table_stream("p1", "d1", "t1", BigQueryReadStreamOptions::default())
+        .await
+        .expect("empty stream");
+    assert_eq!(empty_stream.schema(), schema);
+    assert!(empty_stream.next_batch().await.is_none());
+
+    // Out-of-range snapshot_time_unix_micros must fail before session RPC.
+    let bad_ts_opts = BigQueryReadStreamOptions {
+        snapshot_time_unix_micros: Some(i64::MAX),
+        ..Default::default()
+    };
+    let bad_ts_err = match client
+        .read_table_stream("p1", "d1", "t1", bad_ts_opts)
+        .await
+    {
+        Ok(_) => panic!("out-of-range snapshot_time must fail"),
+        Err(err) => err,
+    };
+    assert!(matches!(bad_ts_err, BigQueryError::InvalidArgument(_)));
+
+    // Mid-stream cancel_handle().cancel() and drop must abort worker tasks promptly.
+    let cancel_stub = StreamingReadStub {
+        schema_bytes,
+        stream_batches,
+        sessions: Arc::new(std::sync::Mutex::new(Vec::new())),
+        sent_batches: Arc::new(AtomicUsize::new(0)),
+        active_streams: Arc::new(AtomicUsize::new(0)),
+        sent_notify: Arc::new(tokio::sync::Notify::new()),
+        drained_notify: Arc::new(tokio::sync::Notify::new()),
+    };
+    let cancel_client = BigQueryClient::with_read_client(
+        BigQueryClientConfig::new("p1"),
+        Read::from_stub(cancel_stub.clone()),
+    )
+    .expect("cancel client");
+    let mut cancel_stream = cancel_client
+        .read_table_stream(
+            "p1",
+            "d1",
+            "t1",
+            BigQueryReadStreamOptions {
+                channel_capacity: 1,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("cancel stream");
+    let _first = cancel_stream
+        .next_batch()
+        .await
+        .expect("first")
+        .expect("ok");
+    cancel_stream
+        .cancel_handle()
+        .expect("cancel handle")
+        .cancel()
+        .await
+        .expect("cancel ok");
+    let cancel_err = cancel_stream
+        .next_batch()
+        .await
+        .expect("cancelled item")
+        .expect_err("must yield Cancelled");
+    assert!(matches!(cancel_err, TransportError::Cancelled));
+    assert_eq!(cancel_err.sqlstate(), Some("57014"));
+    drop(cancel_stream);
+
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let notified = cancel_stub.drained_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if cancel_stub.active_streams.load(Ordering::SeqCst) == 0 {
+                break;
+            }
+            notified.await;
+        }
+    })
+    .await
+    .expect("all spawned ReadRows streams must close after cancel/drop");
+    assert_eq!(
+        cancel_stub.active_streams.load(Ordering::SeqCst),
+        0,
+        "all spawned ReadRows streams must close after cancel/drop"
+    );
+}
+
+#[derive(Clone, Debug)]
+struct FatalSiblingReadStub {
+    schema_bytes: Bytes,
+    sibling_started: Arc<tokio::sync::Notify>,
+    active_siblings: Arc<AtomicUsize>,
+    drained_notify: Arc<tokio::sync::Notify>,
+}
+
+impl google_cloud_bigquery::stub::Read for FatalSiblingReadStub {
+    async fn create_read_session(
+        &self,
+        _req: model::CreateReadSessionRequest,
+        _options: RequestOptions,
+    ) -> google_cloud_bigquery::Result<GaxResponse<model::ReadSession>> {
+        let session = model::ReadSession::new()
+            .set_name("projects/p1/locations/US/sessions/s-fatal")
+            .set_arrow_schema(
+                model::ArrowSchema::new().set_serialized_schema(self.schema_bytes.clone()),
+            )
+            .set_streams(vec![
+                model::ReadStream::new()
+                    .set_name("projects/p1/locations/US/sessions/s-fatal/streams/sibling"),
+                model::ReadStream::new()
+                    .set_name("projects/p1/locations/US/sessions/s-fatal/streams/failing"),
+            ]);
+        Ok(GaxResponse::from(session))
+    }
+
+    async fn read_rows(
+        &self,
+        req: model::ReadRowsRequest,
+        _options: RequestOptions,
+    ) -> google_cloud_bigquery::Result<ResponseStream<model::ReadRowsResponse>> {
+        let (tx, rx) = mpsc::channel(1);
+        if req.read_stream.ends_with("/streams/sibling") {
+            let active = Arc::clone(&self.active_siblings);
+            let drained_notify = Arc::clone(&self.drained_notify);
+            let started = Arc::clone(&self.sibling_started);
+            active.fetch_add(1, Ordering::SeqCst);
+            started.notify_waiters();
+            tokio::spawn(async move {
+                let _guard = ActiveStreamGuard {
+                    active,
+                    drained_notify,
+                };
+                tx.closed().await;
+            });
+        } else {
+            let started = Arc::clone(&self.sibling_started);
+            let active = Arc::clone(&self.active_siblings);
+            tokio::spawn(async move {
+                let notified = started.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if active.load(Ordering::SeqCst) == 0 {
+                    notified.await;
+                }
+                let err = GaxError::service(
+                    RpcStatus::default()
+                        .set_code(RpcCode::PermissionDenied)
+                        .set_message("fatal stream error"),
+                );
+                let _ = tx.send(Err(err)).await;
+            });
+        }
+        Ok(ResponseStream::from(rx))
+    }
+}
+
+#[tokio::test]
+async fn read_table_stream_fatal_error_terminates_sibling_streams_promptly() {
+    let schema = test_stream_schema();
+    let (schema_bytes, _) = encode_storage_read_frames(&schema, &[], None);
+    let stub = FatalSiblingReadStub {
+        schema_bytes,
+        sibling_started: Arc::new(tokio::sync::Notify::new()),
+        active_siblings: Arc::new(AtomicUsize::new(0)),
+        drained_notify: Arc::new(tokio::sync::Notify::new()),
+    };
+    let client = BigQueryClient::with_read_client(
+        BigQueryClientConfig::new("p1"),
+        Read::from_stub(stub.clone()),
+    )
+    .expect("client");
+
+    let mut stream = client
+        .read_table_stream("p1", "d1", "t1", BigQueryReadStreamOptions::default())
+        .await
+        .expect("stream");
+
+    let err = stream
+        .next_batch()
+        .await
+        .expect("fatal error item")
+        .expect_err("fatal error must propagate");
+    assert!(
+        matches!(err, TransportError::Io(_)),
+        "expected fatal TransportError::Io (not Cancelled), got {err:?}"
+    );
+
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let notified = stub.drained_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if stub.active_siblings.load(Ordering::SeqCst) == 0 {
+                break;
+            }
+            notified.await;
+        }
+    })
+    .await
+    .expect("sibling ReadRows stream must terminate promptly on fatal error");
+    assert_eq!(stub.active_siblings.load(Ordering::SeqCst), 0);
+}
+
+#[derive(Clone, Debug)]
+struct ResumingReadStub {
+    schema_bytes: Bytes,
+    first_batch: (Bytes, i64),
+    second_batch: (Bytes, i64),
+    fail_code: RpcCode,
+    fail_count: usize,
+    requests: Arc<std::sync::Mutex<Vec<model::ReadRowsRequest>>>,
+}
+
+impl google_cloud_bigquery::stub::Read for ResumingReadStub {
+    async fn create_read_session(
+        &self,
+        _req: model::CreateReadSessionRequest,
+        _options: RequestOptions,
+    ) -> google_cloud_bigquery::Result<GaxResponse<model::ReadSession>> {
+        let session = model::ReadSession::new()
+            .set_name("projects/p1/locations/US/sessions/s-resume")
+            .set_arrow_schema(
+                model::ArrowSchema::new().set_serialized_schema(self.schema_bytes.clone()),
+            )
+            .set_streams(vec![
+                model::ReadStream::new()
+                    .set_name("projects/p1/locations/US/sessions/s-resume/streams/0"),
+            ]);
+        Ok(GaxResponse::from(session))
+    }
+
+    async fn read_rows(
+        &self,
+        req: model::ReadRowsRequest,
+        _options: RequestOptions,
+    ) -> google_cloud_bigquery::Result<ResponseStream<model::ReadRowsResponse>> {
+        let call_idx = {
+            let mut guard = self.requests.lock().unwrap();
+            let idx = guard.len();
+            guard.push(req);
+            idx
+        };
+        let (tx, rx) = mpsc::channel(4);
+        if call_idx == 0 && self.fail_code == RpcCode::Unavailable {
+            let r0 = model::ReadRowsResponse::new()
+                .set_row_count(self.first_batch.1)
+                .set_arrow_record_batch(
+                    model::ArrowRecordBatch::new()
+                        .set_serialized_record_batch(self.first_batch.0.clone()),
+                );
+            let _ = tx.try_send(Ok(r0));
+            let err = GaxError::service(
+                RpcStatus::default()
+                    .set_code(self.fail_code)
+                    .set_message("transient stream drop"),
+            );
+            let _ = tx.try_send(Err(err));
+        } else if call_idx < self.fail_count {
+            let err = GaxError::service(
+                RpcStatus::default()
+                    .set_code(self.fail_code)
+                    .set_message("injected gRPC error"),
+            );
+            let _ = tx.try_send(Err(err));
+        } else {
+            let r1 = model::ReadRowsResponse::new()
+                .set_row_count(self.second_batch.1)
+                .set_arrow_record_batch(
+                    model::ArrowRecordBatch::new()
+                        .set_serialized_record_batch(self.second_batch.0.clone()),
+                );
+            let _ = tx.try_send(Ok(r1));
+        }
+        drop(tx);
+        Ok(ResponseStream::from(rx))
+    }
+}
+
+#[tokio::test]
+async fn read_table_stream_resumes_at_exact_offset_and_fails_fast_on_non_retryable() {
+    let schema = test_stream_schema();
+    let b1 = test_stream_batch(&schema, &[1, 2], &[Some("one"), Some("two")]);
+    let b2 = test_stream_batch(
+        &schema,
+        &[3, 4, 5],
+        &[Some("three"), Some("four"), Some("five")],
+    );
+    let (schema_bytes, frames) = encode_storage_read_frames(
+        &schema,
+        &[b1.clone(), b2.clone()],
+        Some(CompressionType::ZSTD),
+    );
+
+    // Retryable UNAVAILABLE after 2 rows must reconnect with offset = 2 and deliver all 5 rows without duplicates.
+    let resume_stub = ResumingReadStub {
+        schema_bytes: schema_bytes.clone(),
+        first_batch: frames[0].clone(),
+        second_batch: frames[1].clone(),
+        fail_code: RpcCode::Unavailable,
+        fail_count: 1,
+        requests: Arc::new(std::sync::Mutex::new(Vec::new())),
+    };
+    let client = BigQueryClient::with_read_client(
+        BigQueryClientConfig::new("p1"),
+        Read::from_stub(resume_stub.clone()),
+    )
+    .expect("client");
+
+    let mut stream = client
+        .read_table_stream(
+            "p1",
+            "d1",
+            "t1",
+            BigQueryReadStreamOptions {
+                resume_policy: BigQueryReadResumePolicy {
+                    max_retries_per_stream: 2,
+                    initial_backoff: std::time::Duration::from_millis(1),
+                    max_backoff: std::time::Duration::from_millis(5),
+                },
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("stream");
+
+    let mut all_ids = Vec::new();
+    while let Some(item) = stream.next_batch().await {
+        let batch = item.expect("batch ok");
+        let ids = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("id col");
+        for idx in 0..ids.len() {
+            all_ids.push(ids.value(idx));
+        }
+    }
+    assert_eq!(all_ids, vec![1, 2, 3, 4, 5]);
+    let reqs = resume_stub.requests.lock().unwrap().clone();
+    assert_eq!(reqs.len(), 2);
+    assert_eq!(reqs[0].offset, 0);
+    assert_eq!(reqs[1].offset, 2);
+
+    // Non-retryable PERMISSION_DENIED must fail immediately with 1 call (zero retries).
+    let perm_stub = ResumingReadStub {
+        schema_bytes: schema_bytes.clone(),
+        first_batch: frames[0].clone(),
+        second_batch: frames[1].clone(),
+        fail_code: RpcCode::PermissionDenied,
+        fail_count: 5,
+        requests: Arc::new(std::sync::Mutex::new(Vec::new())),
+    };
+    let perm_client = BigQueryClient::with_read_client(
+        BigQueryClientConfig::new("p1"),
+        Read::from_stub(perm_stub.clone()),
+    )
+    .expect("perm client");
+    let mut perm_stream = perm_client
+        .read_table_stream(
+            "p1",
+            "d1",
+            "t1",
+            BigQueryReadStreamOptions {
+                resume_policy: BigQueryReadResumePolicy {
+                    max_retries_per_stream: 3,
+                    initial_backoff: std::time::Duration::from_millis(1),
+                    max_backoff: std::time::Duration::from_millis(5),
+                },
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("perm stream");
+    let err = perm_stream
+        .next_batch()
+        .await
+        .expect("error item")
+        .expect_err("permission denied must surface");
+    assert!(matches!(err, TransportError::Io(_)));
+    assert_eq!(
+        perm_stub.requests.lock().unwrap().len(),
+        1,
+        "non-retryable PERMISSION_DENIED must not retry"
+    );
+
+    // Retry exhaustion: UNAVAILABLE failing 5 times with max_retries_per_stream = 2 makes 3 calls
+    // (1 initial + 2 retries) and surfaces TransportError::Io.
+    let exhaust_stub = ResumingReadStub {
+        schema_bytes,
+        first_batch: frames[0].clone(),
+        second_batch: frames[1].clone(),
+        fail_code: RpcCode::Unavailable,
+        fail_count: 5,
+        requests: Arc::new(std::sync::Mutex::new(Vec::new())),
+    };
+    let exhaust_client = BigQueryClient::with_read_client(
+        BigQueryClientConfig::new("p1"),
+        Read::from_stub(exhaust_stub.clone()),
+    )
+    .expect("exhaust client");
+    let mut exhaust_stream = exhaust_client
+        .read_table_stream(
+            "p1",
+            "d1",
+            "t1",
+            BigQueryReadStreamOptions {
+                resume_policy: BigQueryReadResumePolicy {
+                    max_retries_per_stream: 2,
+                    initial_backoff: std::time::Duration::from_millis(1),
+                    max_backoff: std::time::Duration::from_millis(5),
+                },
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("exhaust stream");
+    let first_ok = exhaust_stream
+        .next_batch()
+        .await
+        .expect("first batch before disconnect")
+        .expect("first batch ok");
+    assert_eq!(first_ok.num_rows(), 2);
+    let exhaust_err = exhaust_stream
+        .next_batch()
+        .await
+        .expect("exhaustion error item")
+        .expect_err("exhausted retries must surface error");
+    assert!(matches!(exhaust_err, TransportError::Io(_)));
+    let exhaust_reqs = exhaust_stub.requests.lock().unwrap().clone();
+    assert_eq!(
+        exhaust_reqs.len(),
+        3,
+        "expected 1 initial attempt + 2 retries = 3 requests, got {}",
+        exhaust_reqs.len()
+    );
+    assert_eq!(exhaust_reqs[0].offset, 0);
+    assert_eq!(exhaust_reqs[1].offset, 2);
+    assert_eq!(exhaust_reqs[2].offset, 2);
+}
+
+#[tokio::test]
+async fn grpc_storage_read_honors_ca_pem_and_strict_tls_fails_closed() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let certified =
+        rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string(), "localhost".to_string()])
+            .expect("self-signed cert");
+    let ca_pem = certified.cert.pem().into_bytes();
+    let cert_der = certified.cert.der().clone();
+    let key_der =
+        rustls::pki_types::PrivateKeyDer::Pkcs8(certified.signing_key.serialize_der().into());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let mut tls_cfg = rustls::ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .expect("tls versions")
+        .with_no_client_auth()
+        .with_single_cert(vec![cert_der], key_der)
+        .expect("server config");
+    tls_cfg.alpn_protocols = vec![b"h2".to_vec()];
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls_cfg));
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let (trusted_tx, trusted_rx) = tokio::sync::oneshot::channel();
+    let (untrusted_tx, untrusted_rx) = tokio::sync::oneshot::channel();
+
+    let server_task = tokio::spawn(async move {
+        // First connection: client WITH custom ca_pem must complete TLS handshake cleanly.
+        let mut h2_task = None;
+        if let Ok((stream, _)) = listener.accept().await {
+            let res = acceptor.accept(stream).await;
+            let _ = trusted_tx.send(res.is_ok());
+            if let Ok(tls_stream) = res {
+                let io = TokioIo::new(tls_stream);
+                let svc = service_fn(|_req: Request<Incoming>| async move {
+                    Ok::<_, Infallible>(
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header("content-type", "application/grpc")
+                            .header("grpc-status", "12")
+                            .header("grpc-message", "loopback-tls-verified")
+                            .body(Full::new(Bytes::new()))
+                            .unwrap(),
+                    )
+                });
+                h2_task = Some(tokio::spawn(async move {
+                    let _ = hyper::server::conn::http2::Builder::new(
+                        hyper_util::rt::TokioExecutor::new(),
+                    )
+                    .serve_connection(io, svc)
+                    .await;
+                }));
+            }
+        }
+        // Second connection: client WITHOUT custom ca_pem must fail TLS certificate verification.
+        if let Ok((stream, _)) = listener.accept().await {
+            let res = acceptor.accept(stream).await;
+            let _ = untrusted_tx.send(res.is_err());
+        }
+        if let Some(handle) = h2_task {
+            handle.abort();
+        }
+    });
+
+    // 1. Storage Read with custom ca_pem completes TLS handshake and reaches gRPC status 12.
+    let mut ca_cfg = BigQueryClientConfig::new("p1");
+    ca_cfg.storage_endpoint = format!("https://127.0.0.1:{}", addr.port());
+    ca_cfg.ca_pem = Some(ca_pem.clone());
+    ca_cfg.job_timeout_ms = Some(2_000);
+    ca_cfg
+        .auth_options
+        .insert("access_token".to_string(), "test-token".to_string());
+    let ca_client = BigQueryClient::new(ca_cfg).expect("ca client");
+    let read_res = ca_client
+        .read_table_stream("p1", "d1", "t1", BigQueryReadStreamOptions::default())
+        .await;
+    match read_res {
+        Err(BigQueryError::Client(err)) => {
+            let info = vertebra_db::gcp::gax_error_info(&err);
+            assert_eq!(
+                info.code, 12,
+                "expected gRPC UNIMPLEMENTED (12), got {info:?}"
+            );
+            assert!(
+                info.message.contains("loopback-tls-verified"),
+                "expected 'loopback-tls-verified' in gRPC error message, got {info:?}"
+            );
+        }
+        Err(other) => {
+            panic!("expected BigQueryError::Client with gRPC status 12, got {other:?}")
+        }
+        Ok(_) => panic!("stub returns gRPC UNIMPLEMENTED after TLS handshake"),
+    }
+    assert!(
+        trusted_rx.await.expect("trusted handshake signal"),
+        "Storage Read gRPC client with ca_pem must complete TLS handshake"
+    );
+
+    // 2. Storage Write with custom ca_pem on HTTPS fails closed due to upstream Write::builder() gap.
+    let schema = test_stream_schema();
+    let b1 = test_stream_batch(&schema, &[1], &[Some("a")]);
+    let mut ipc = Vec::new();
+    {
+        let mut w = StreamWriter::try_new(&mut ipc, schema.as_ref()).expect("writer");
+        w.write(&b1).expect("write");
+        w.finish().expect("finish");
+    }
+    let write_ca_err = ca_client
+        .append_arrow_stream("projects/p1/datasets/d1/tables/t1", &ipc, "_default")
+        .await
+        .expect_err("Storage Write with ca_pem must fail closed");
+    assert!(
+        matches!(write_ca_err, BigQueryError::InvalidArgument(ref msg) if msg.contains("ca_pem") && msg.contains("Write::builder")),
+        "unexpected error: {write_ca_err:?}"
+    );
+
+    // 3. Storage Read WITHOUT ca_pem fails TLS verification against self-signed cert.
+    let mut no_ca_cfg = BigQueryClientConfig::new("p1");
+    no_ca_cfg.storage_endpoint = format!("https://127.0.0.1:{}", addr.port());
+    no_ca_cfg.job_timeout_ms = Some(500);
+    no_ca_cfg
+        .auth_options
+        .insert("access_token".to_string(), "test-token".to_string());
+    let no_ca_client = BigQueryClient::new(no_ca_cfg).expect("no-ca client");
+    assert!(
+        no_ca_client
+            .read_table_stream("p1", "d1", "t1", BigQueryReadStreamOptions::default())
+            .await
+            .is_err(),
+        "Storage Read gRPC client without ca_pem must fail TLS verification"
+    );
+    assert!(
+        untrusted_rx.await.expect("untrusted handshake signal"),
+        "Storage Read gRPC client without ca_pem must reject untrusted self-signed cert"
+    );
+    server_task.abort();
+
+    // 4. tls_profile = Strict fails closed on both Storage Read and Storage Write.
+    let mut strict_cfg = BigQueryClientConfig::new("p1");
+    strict_cfg.tls_profile = TlsProfile::Strict;
+    strict_cfg.ca_pem = Some(ca_pem);
+    strict_cfg
+        .auth_options
+        .insert("access_token".to_string(), "test-token".to_string());
+    let strict_client = BigQueryClient::new(strict_cfg).expect("strict client");
+
+    let strict_read_err = match strict_client
+        .read_table_stream("p1", "d1", "t1", BigQueryReadStreamOptions::default())
+        .await
+    {
+        Ok(_) => panic!("strict profile must fail closed on Storage Read"),
+        Err(err) => err,
+    };
+    assert!(
+        matches!(strict_read_err, BigQueryError::InvalidArgument(ref msg) if msg.contains("strict")),
+        "unexpected strict read error: {strict_read_err:?}"
+    );
+
+    let strict_write_err = strict_client
+        .append_arrow_stream("projects/p1/datasets/d1/tables/t1", &ipc, "_default")
+        .await
+        .expect_err("strict profile must fail closed on Storage Write");
+    assert!(
+        matches!(strict_write_err, BigQueryError::InvalidArgument(ref msg) if msg.contains("strict")),
+        "unexpected strict write error: {strict_write_err:?}"
+    );
+}
+
+#[tokio::test]
+async fn submit_query_job_and_wait_polls_jobs_get_without_draining_query_results() {
+    let (addr, recorded) = serve_json_routes(vec![
+        (
+            "POST",
+            "/bigquery/v2/projects/proj/jobs",
+            200,
+            json!({
+                "jobReference": { "projectId": "proj", "jobId": "job-poll-1", "location": "US" },
+                "status": { "state": "RUNNING" }
+            }),
+        ),
+        (
+            "GET",
+            "/bigquery/v2/projects/proj/jobs/job-poll-1",
+            200,
+            json!({
+                "jobReference": { "projectId": "proj", "jobId": "job-poll-1", "location": "US" },
+                "status": { "state": "RUNNING" }
+            }),
+        ),
+        (
+            "GET",
+            "/bigquery/v2/projects/proj/jobs/job-poll-1",
+            200,
+            json!({
+                "jobReference": { "projectId": "proj", "jobId": "job-poll-1", "location": "US" },
+                "configuration": {
+                    "query": {
+                        "destinationTable": {
+                            "projectId": "proj",
+                            "datasetId": "_anon_ds",
+                            "tableId": "anon_tbl_42"
+                        }
+                    }
+                },
+                "status": { "state": "DONE" }
+            }),
+        ),
+    ])
+    .await;
+
+    let mut cfg = BigQueryClientConfig::new("proj");
+    cfg.location = Some("US".to_string());
+    cfg.rest_endpoint = format!("http://{addr}");
+    let client = BigQueryClient::new(cfg).expect("client");
+
+    let dest = client
+        .submit_query_job_and_wait(
+            "SELECT * FROM analytics.big_table",
+            &[],
+            &BigQueryQueryOptions::default(),
+        )
+        .await
+        .expect("submit_query_job_and_wait");
+
+    assert_eq!(
+        dest,
+        DestinationTableRef {
+            project_id: "proj".to_string(),
+            dataset_id: "_anon_ds".to_string(),
+            table_id: "anon_tbl_42".to_string(),
+            job_id: Some("job-poll-1".to_string()),
+            location: Some("US".to_string()),
+        }
+    );
+    assert_eq!(
+        dest.table_resource(),
+        "projects/proj/datasets/_anon_ds/tables/anon_tbl_42"
+    );
+
+    let targets = recorded.lock().unwrap().clone();
+    assert_eq!(targets.len(), 3);
+    assert_eq!(targets[0], "/bigquery/v2/projects/proj/jobs");
+    assert_eq!(
+        targets[1],
+        "/bigquery/v2/projects/proj/jobs/job-poll-1?location=US"
+    );
+    assert_eq!(
+        targets[2],
+        "/bigquery/v2/projects/proj/jobs/job-poll-1?location=US"
+    );
+    assert!(
+        !targets.iter().any(|t| t.contains("/queries/")),
+        "submit_query_job_and_wait must never hit /queries/: {targets:?}"
+    );
+
+    // dry_run=true must be rejected locally.
+    let dry_err = client
+        .submit_query_job_and_wait(
+            "SELECT 1",
+            &[],
+            &BigQueryQueryOptions {
+                dry_run: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("dry_run must fail");
+    assert!(matches!(dry_err, BigQueryError::InvalidArgument(_)));
+}
+
+#[tokio::test]
+async fn submit_query_job_and_wait_handles_immediate_done_error_result_and_timeout() {
+    let (addr, recorded) = serve_json_routes(vec![
+        (
+            "POST",
+            "/bigquery/v2/projects/proj/jobs",
+            200,
+            json!({
+                "jobReference": { "projectId": "proj", "jobId": "job-fast", "location": "US" },
+                "configuration": {
+                    "query": {
+                        "destinationTable": {
+                            "projectId": "proj",
+                            "datasetId": "_anon",
+                            "tableId": "fast_tbl"
+                        }
+                    }
+                },
+                "status": { "state": "DONE" }
+            }),
+        ),
+        (
+            "POST",
+            "/bigquery/v2/projects/proj/jobs",
+            200,
+            json!({
+                "jobReference": { "projectId": "proj", "jobId": "job-err", "location": "US" },
+                "status": { "state": "RUNNING" }
+            }),
+        ),
+        (
+            "GET",
+            "/bigquery/v2/projects/proj/jobs/job-err",
+            200,
+            json!({
+                "jobReference": { "projectId": "proj", "jobId": "job-err", "location": "US" },
+                "status": {
+                    "state": "DONE",
+                    "errorResult": { "reason": "invalidQuery", "message": "Bad column" }
+                }
+            }),
+        ),
+        (
+            "POST",
+            "/bigquery/v2/projects/proj/jobs",
+            200,
+            json!({
+                "jobReference": { "projectId": "proj", "jobId": "job-slow", "location": "US" },
+                "status": { "state": "RUNNING" }
+            }),
+        ),
+        (
+            "GET",
+            "/bigquery/v2/projects/proj/jobs/job-slow",
+            200,
+            json!({
+                "jobReference": { "projectId": "proj", "jobId": "job-slow", "location": "US" },
+                "status": { "state": "RUNNING" }
+            }),
+        ),
+    ])
+    .await;
+
+    let mut cfg = BigQueryClientConfig::new("proj");
+    cfg.rest_endpoint = format!("http://{addr}");
+    let client = BigQueryClient::new(cfg).expect("client");
+
+    // Immediate DONE skips jobs.get entirely.
+    let fast = client
+        .submit_query_job_and_wait("SELECT 1", &[], &BigQueryQueryOptions::default())
+        .await
+        .expect("immediate done");
+    assert_eq!(fast.table_id, "fast_tbl");
+    assert_eq!(recorded.lock().unwrap().len(), 1);
+
+    // errorResult on jobs.get surfaces BigQueryError::Api.
+    let err = client
+        .submit_query_job_and_wait("SELECT bad", &[], &BigQueryQueryOptions::default())
+        .await
+        .expect_err("errorResult must fail");
+    assert!(matches!(
+        err,
+        BigQueryError::Api {
+            status: 400,
+            ref message,
+            ref reason,
+            ..
+        } if message == "Bad column" && reason.as_deref() == Some("invalidQuery")
+    ));
+
+    // Tight job_timeout_ms produces DEADLINE_EXCEEDED (HTTP 504).
+    let timeout_err = client
+        .submit_query_job_and_wait(
+            "SELECT slow",
+            &[],
+            &BigQueryQueryOptions {
+                job_timeout_ms: Some(15),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("timeout must fail");
+    assert!(matches!(
+        timeout_err,
+        BigQueryError::Api {
+            status: 504,
+            ref canonical_status,
+            ..
+        } if canonical_status.as_deref() == Some("DEADLINE_EXCEEDED")
+    ));
+}
+
+#[tokio::test]
+async fn cancel_job_url_encodes_parameters_and_validates_inputs() {
+    let (addr, recorded) = serve_json_routes(vec![
+        (
+            "POST",
+            "/bigquery/v2/projects/proj/jobs/",
+            200,
+            json!({
+                "kind": "bigquery#jobCancelResponse",
+                "job": {
+                    "jobReference": {
+                        "projectId": "proj",
+                        "jobId": "job/42",
+                        "location": "asia northeast1"
+                    },
+                    "status": { "state": "DONE" }
+                }
+            }),
+        ),
+        (
+            "POST",
+            "/bigquery/v2/projects/proj/jobs/",
+            404,
+            json!({
+                "error": {
+                    "code": 404,
+                    "message": "Not found: Job proj:missing",
+                    "status": "NOT_FOUND"
+                }
+            }),
+        ),
+    ])
+    .await;
+
+    let mut cfg = BigQueryClientConfig::new("proj");
+    cfg.location = Some("EU".to_string());
+    cfg.rest_endpoint = format!("http://{addr}");
+    let client = BigQueryClient::new(cfg).expect("client");
+
+    let cancelled = client
+        .cancel_job("proj", Some("asia northeast1"), "job/42")
+        .await
+        .expect("cancel_job succeeds");
+    assert_eq!(
+        cancelled,
+        BigQueryCancelJobResult {
+            project_id: "proj".to_string(),
+            job_id: "job/42".to_string(),
+            location: Some("asia northeast1".to_string()),
+            state: "DONE".to_string(),
+        }
+    );
+
+    let targets = recorded.lock().unwrap().clone();
+    assert_eq!(
+        targets[0],
+        "/bigquery/v2/projects/proj/jobs/job%2F42/cancel?location=asia+northeast1"
+    );
+
+    let not_found = client
+        .cancel_job("", None, "missing")
+        .await
+        .expect_err("404 must propagate");
+    assert!(matches!(
+        not_found,
+        BigQueryError::Api {
+            status: 404,
+            ref canonical_status,
+            ..
+        } if canonical_status.as_deref() == Some("NOT_FOUND")
+    ));
+    assert_eq!(
+        recorded.lock().unwrap()[1],
+        "/bigquery/v2/projects/proj/jobs/missing/cancel?location=EU"
+    );
+
+    let empty_err = client
+        .cancel_job("proj", None, "   ")
+        .await
+        .expect_err("empty job_id must fail");
+    assert!(matches!(empty_err, BigQueryError::InvalidArgument(_)));
+
+    for bad_seg in [".", ".."] {
+        let bad_job = client
+            .cancel_job("proj", None, bad_seg)
+            .await
+            .expect_err("dot segment job_id must fail");
+        assert!(
+            matches!(bad_job, BigQueryError::InvalidArgument(_)),
+            "expected InvalidArgument for job_id {bad_seg:?}, got {bad_job:?}"
+        );
+        let bad_proj = client
+            .cancel_job(bad_seg, None, "job-1")
+            .await
+            .expect_err("dot segment project_id must fail");
+        assert!(
+            matches!(bad_proj, BigQueryError::InvalidArgument(_)),
+            "expected InvalidArgument for project_id {bad_seg:?}, got {bad_proj:?}"
+        );
+    }
+
+    client.close();
+    let closed_err = client
+        .cancel_job("proj", None, "job-1")
+        .await
+        .expect_err("closed client must fail");
+    assert!(matches!(closed_err, BigQueryError::InvalidArgument(_)));
+}
+
+#[tokio::test]
+async fn cancel_job_overrides_routing_header_for_target_project() {
+    let captured_headers: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let cap_clone = Arc::clone(&captured_headers);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        if let Ok((stream, _)) = listener.accept().await {
+            let io = TokioIo::new(stream);
+            let svc = service_fn(move |req: Request<Incoming>| {
+                let cap = Arc::clone(&cap_clone);
+                async move {
+                    let hdrs = req
+                        .headers()
+                        .iter()
+                        .map(|(k, v)| {
+                            (
+                                k.as_str().to_string(),
+                                v.to_str().unwrap_or_default().to_string(),
+                            )
+                        })
+                        .collect::<Vec<_>>();
+                    *cap.lock().await = hdrs;
+                    let _ = req.into_body().collect().await;
+                    let resp_json = json!({
+                        "kind": "bigquery#jobCancelResponse",
+                        "job": {
+                            "jobReference": {
+                                "projectId": "other-proj",
+                                "jobId": "job-99",
+                                "location": "US"
+                            },
+                            "status": { "state": "DONE" }
+                        }
+                    });
+                    Ok::<_, Infallible>(
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header("content-type", "application/json")
+                            .body(Full::new(Bytes::from(resp_json.to_string())))
+                            .unwrap(),
+                    )
+                }
+            });
+            let _ = hyper::server::conn::http1::Builder::new()
+                .serve_connection(io, svc)
+                .await;
+        }
+    });
+
+    let mut cfg = BigQueryClientConfig::new("default-proj");
+    cfg.rest_endpoint = format!("http://{addr}");
+    let client = BigQueryClient::new(cfg).expect("client");
+
+    let cancelled = client
+        .cancel_job("other-proj", Some("US"), "job-99")
+        .await
+        .expect("cancel_job succeeds");
+    assert_eq!(cancelled.project_id, "other-proj");
+
+    let hdrs = captured_headers.lock().await;
+    assert!(
+        hdrs.iter()
+            .any(|(k, v)| k == "x-goog-request-params" && v == "project_id=other-proj"),
+        "expected overridden x-goog-request-params header in {hdrs:?}"
+    );
 }

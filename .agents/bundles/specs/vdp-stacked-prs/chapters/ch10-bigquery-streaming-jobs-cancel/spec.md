@@ -6,7 +6,7 @@ chapter_id: ch10-bigquery-streaming-jobs-cancel
 title: "BigQuery Streaming Storage Read, LZ4/ZSTD IPC, Jobs & Cancel"
 description: "Enable LZ4/ZSTD Arrow IPC validation, add backpressured ArrowStreamSource Storage Read with snapshot_time, offset resume, and gRPC ca_pem/TLS, plus submit_query_job_and_wait DestinationTableRef and cancel_job."
 status: stable
-state: planned
+state: completed
 planning_quality: standard
 planning_degraded_reason: null
 planning_status: complete
@@ -15,13 +15,16 @@ depends_on_chapters:
 replan_trigger: null
 plan_revision: 2
 plan_commit: "9e85026a8"
-current_task: "ch10:t01"
-last_verified_checkpoint: null
-last_reviewed_commit: null
+current_task: null
+last_verified_checkpoint: "182b1beef"
+last_reviewed_commit: 182b1beef
 generated:
   by: "flow/0.30.1"
   at: "2027-01-01T22:30:00Z"
 verified:
+  - by: "agent:code-reviewer"
+    at: "2027-01-02T04:00:00Z"
+    commit: "182b1beef"
   - by: "agent:spec-reviewer"
     at: "2027-01-01T23:21:01Z"
     commit: "9e85026a8"
@@ -144,7 +147,7 @@ This chapter stacks on `ch02-arrow-stream-and-c-abi` (which builds on `ch01-opti
 
 ## 3. Documentation & OKF Knowledge Plan
 
-Status: [0/3 files documented]
+Status: [3/3 files documented]
 
 | Target File | Kind | Task | Summary of Update |
 | --- | --- | --- | --- |
@@ -162,9 +165,9 @@ Status: [0/3 files documented]
 
 ## 5. Implementation Plan
 
-- [ ] `ch10:t01` — Enable `arrow-ipc` `lz4`/`zstd` features and accept validated `BodyCompression` in `validate_ipc_record_batch` ([`tasks/t01-arrow-ipc-lz4-zstd-validation.md`](tasks/t01-arrow-ipc-lz4-zstd-validation.md))
-- [ ] `ch10:t02` — Add backpressured `read_table_stream` (`ArrowStreamSource`), `snapshot_time`, `offset` resume, and gRPC `ca_pem`/TLS ([`tasks/t02-bigquery-streaming-read-and-grpc-tls.md`](tasks/t02-bigquery-streaming-read-and-grpc-tls.md))
-- [ ] `ch10:t03` — Add `DestinationTableRef`, `submit_query_job_and_wait`, and `cancel_job` across Rust, PyO3, Python, and OKF docs ([`tasks/t03-bigquery-destination-table-and-cancel.md`](tasks/t03-bigquery-destination-table-and-cancel.md))
+- [x] [182b1be] `ch10:t01` — Enable `arrow-ipc` `lz4`/`zstd` features and accept validated `BodyCompression` in `validate_ipc_record_batch` ([`tasks/t01-arrow-ipc-lz4-zstd-validation.md`](tasks/t01-arrow-ipc-lz4-zstd-validation.md))
+- [x] [182b1be] `ch10:t02` — Add backpressured `read_table_stream` (`ArrowStreamSource`), `snapshot_time`, `offset` resume, and gRPC `ca_pem`/TLS ([`tasks/t02-bigquery-streaming-read-and-grpc-tls.md`](tasks/t02-bigquery-streaming-read-and-grpc-tls.md))
+- [x] [182b1be] `ch10:t03` — Add `DestinationTableRef`, `submit_query_job_and_wait`, and `cancel_job` across Rust, PyO3, Python, and OKF docs ([`tasks/t03-bigquery-destination-table-and-cancel.md`](tasks/t03-bigquery-destination-table-and-cancel.md))
 
 ### Fast Chapter Check (`< 60s`)
 
@@ -176,9 +179,9 @@ Reserve live GCP/emulator BigQuery conformance (`make db-conformance ENGINE=bigq
 
 ## 6. Current State & Remaining Plan Snapshot
 
-- **State**: `planned` (`status: stable`, `plan_revision: 2`, `plan_commit: "9e85026a8"`).
-- **Progress**: `0/3` tasks completed (`ch10:t01` next after `ch02-arrow-stream-and-c-abi` lands).
-- **Blockers**: Empirical inspection of upgraded `google-cloud-gax` / `tonic` for custom `rustls::ClientConfig` occurs during `ch10:t02` under the Upstream Honesty Policy.
+- **State**: `completed` (`status: stable`, `plan_revision: 2`, `plan_commit: "9e85026a8"`, `last_verified_checkpoint: "182b1beef"`, `last_reviewed_commit: "182b1beef"`).
+- **Progress**: `3/3` tasks completed (`182b1beef`); independently audited (2/2 `APPROVE`), `vertebra-bigquery` wheel rebuilt + `stubtest` passing, 7/7 `vertebra-db arrow_ffi`, 31/31 Rust lib, 23/23 Rust wire tests (including loopback gRPC TLS `ca_pem`), and 209/209 Python unit tests passing.
+- **Upstream Blocker Review Notes**: Recorded for `google-cloud-bigquery = "=0.21.0"` / `google-cloud-gax-internal = "0.7.23"` / `tonic = "0.14.11"` (Storage Write `ca_pem` and Storage Read/Write `tls_profile="strict"` fail closed) in `database-driver-limitations.md`.
 
 [^root-spec]: `.agents/bundles/specs/vdp-stacked-prs/spec.md` — Master stacked-PR roadmap, ArrowStreamSource contract, and Upstream Blocker Policy.
 [^db-cargo]: `crates/vertebra-db/Cargo.toml` — `vertebra-db` `arrow-ffi` feature and `arrow-ipc` dependency.

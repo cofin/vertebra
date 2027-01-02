@@ -1,13 +1,15 @@
 //! BigQuery Storage Read/Write shared-memory `VTBARROW` IPC writers, Arrow frame planners,
 //! and pure-Rust [`BigQueryArrowStream`] streaming source.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
-use arrow_array::RecordBatch;
+use arrow_array::{ArrayRef, RecordBatch};
+use arrow_buffer::Buffer;
 use arrow_ipc::writer::StreamWriter;
 use arrow_schema::{Schema, SchemaRef};
 use bytes::Bytes;
@@ -15,8 +17,9 @@ use google_cloud_bigquery::model as bq_model;
 use tokio::sync::mpsc;
 use vertebra_core::shm::ShmRegion;
 use vertebra_db::arrow_ffi::{
-    ArrowFfiInput, decode_arrow_ipc_stream_guarded, project_record_batch, read_ipc_meta_header,
-    record_batch_logical_memory_size, resolve_column_indices, unpack_dictionary_batch,
+    ArrowFfiInput, decode_arrow_ipc_stream_guarded, ipc_panic_message, project_record_batch,
+    read_ipc_meta_header, record_batch_logical_memory_size, resolve_column_indices,
+    unpack_dictionary_batch, validate_ipc_record_batch,
 };
 use vertebra_db::arrow_shm::next_shm_name;
 use vertebra_db::arrow_shm::{
@@ -37,6 +40,181 @@ pub const MAX_APPEND_ROWS_CHUNK_BYTES: usize = 9 * 1024 * 1024;
 
 /// Conservative IPC framing headroom reserved when estimating batch splits before serialization.
 pub const APPEND_ROWS_FRAME_HEADROOM_BYTES: usize = 64 * 1024;
+
+/// Decode a BigQuery Storage Read `ArrowSchema.serialized_schema` encapsulated FlatBuffer
+/// `Schema` message once via [`read_ipc_meta_header`] and [`arrow_ipc::convert::fb_to_schema`].
+pub fn decode_storage_read_schema(serialized_schema: &[u8]) -> Result<SchemaRef, BigQueryError> {
+    let raw = strip_trailing_eos(serialized_schema);
+    if raw.is_empty() {
+        return Err(BigQueryError::InvalidArgument(
+            "BigQuery Storage Read ArrowSchema payload is empty".to_string(),
+        ));
+    }
+    let (meta_start, meta_len) = read_ipc_meta_header(raw, 0).map_err(|e| {
+        BigQueryError::InvalidArgument(format!(
+            "invalid BigQuery Storage Read ArrowSchema header: {e}"
+        ))
+    })?;
+    if meta_len == 0 {
+        return Err(BigQueryError::InvalidArgument(
+            "invalid BigQuery Storage Read ArrowSchema: unexpected end-of-stream marker"
+                .to_string(),
+        ));
+    }
+    let meta_end = meta_start + meta_len;
+    let message = arrow_ipc::root_as_message(&raw[meta_start..meta_end]).map_err(|e| {
+        BigQueryError::InvalidArgument(format!(
+            "invalid BigQuery Storage Read ArrowSchema message: {e:?}"
+        ))
+    })?;
+    if message.header_type() != arrow_ipc::MessageHeader::Schema {
+        return Err(BigQueryError::InvalidArgument(format!(
+            "expected Arrow IPC Schema message in ReadSession.arrow_schema, got {:?}",
+            message.header_type()
+        )));
+    }
+    let fb_schema = message.header_as_schema().ok_or_else(|| {
+        BigQueryError::InvalidArgument(
+            "missing Schema table in ReadSession.arrow_schema message".to_string(),
+        )
+    })?;
+    match catch_unwind(AssertUnwindSafe(|| {
+        arrow_ipc::convert::try_fb_to_schema(fb_schema)
+    })) {
+        Ok(Ok(schema)) => Ok(Arc::new(schema)),
+        Ok(Err(err)) => Err(BigQueryError::InvalidArgument(format!(
+            "invalid BigQuery Storage Read ArrowSchema: {err}"
+        ))),
+        Err(payload) => Err(BigQueryError::InvalidArgument(format!(
+            "BigQuery Storage Read ArrowSchema decoder panicked: {}",
+            ipc_panic_message(payload.as_ref())
+        ))),
+    }
+}
+
+/// Decode a single BigQuery Storage Read `ArrowRecordBatch.serialized_record_batch` encapsulated
+/// IPC frame directly against a pre-decoded [`SchemaRef`] without re-instantiating `StreamReader`.
+///
+/// Validates `RecordBatch` (and any preceding `DictionaryBatch`) headers, buffer bounds, and
+/// `BodyCompression` (`LZ4_FRAME` / `ZSTD`) via [`validate_ipc_record_batch`] before calling
+/// [`arrow_ipc::reader::read_record_batch`] under `catch_unwind`.
+pub fn decode_storage_read_record_batch(
+    schema: &SchemaRef,
+    batch_bytes: &[u8],
+) -> Result<RecordBatch, BigQueryError> {
+    let raw = strip_trailing_eos(batch_bytes);
+    if raw.is_empty() {
+        return Err(BigQueryError::InvalidArgument(
+            "BigQuery Storage Read ArrowRecordBatch payload is empty".to_string(),
+        ));
+    }
+    let mut pos = 0usize;
+    let mut dictionaries: HashMap<i64, ArrayRef> = HashMap::new();
+    while pos < raw.len() {
+        let (meta_start, meta_len) = read_ipc_meta_header(raw, pos).map_err(|e| {
+            BigQueryError::InvalidArgument(format!(
+                "invalid BigQuery Storage Read ArrowRecordBatch header: {e}"
+            ))
+        })?;
+        if meta_len == 0 {
+            break;
+        }
+        let meta_end = meta_start + meta_len;
+        let message = arrow_ipc::root_as_message(&raw[meta_start..meta_end]).map_err(|e| {
+            BigQueryError::InvalidArgument(format!(
+                "invalid BigQuery Storage Read ArrowRecordBatch message: {e:?}"
+            ))
+        })?;
+        let body_len = usize::try_from(message.bodyLength()).map_err(|_| {
+            BigQueryError::InvalidArgument(format!(
+                "corrupt BigQuery Arrow IPC frame: negative body length {}",
+                message.bodyLength()
+            ))
+        })?;
+        if raw.len() - meta_end < body_len {
+            return Err(BigQueryError::InvalidArgument(
+                "corrupt BigQuery Arrow IPC frame: truncated message body".to_string(),
+            ));
+        }
+        let body_slice = &raw[meta_end..meta_end + body_len];
+        let version = message.version();
+        match message.header_type() {
+            arrow_ipc::MessageHeader::DictionaryBatch => {
+                let dict = message.header_as_dictionary_batch().ok_or_else(|| {
+                    BigQueryError::InvalidArgument(
+                        "missing DictionaryBatch header in BigQuery Arrow IPC frame".to_string(),
+                    )
+                })?;
+                if let Some(batch) = dict.data() {
+                    validate_ipc_record_batch(&batch, body_len)
+                        .map_err(BigQueryError::InvalidArgument)?;
+                }
+                let body = Buffer::from_slice_ref(body_slice);
+                match catch_unwind(AssertUnwindSafe(|| {
+                    arrow_ipc::reader::read_dictionary(
+                        &body,
+                        dict,
+                        schema.as_ref(),
+                        &mut dictionaries,
+                        &version,
+                    )
+                })) {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => {
+                        return Err(BigQueryError::InvalidArgument(format!(
+                            "failed to decode BigQuery Arrow DictionaryBatch: {err}"
+                        )));
+                    }
+                    Err(payload) => {
+                        return Err(BigQueryError::InvalidArgument(format!(
+                            "BigQuery Arrow DictionaryBatch decoder panicked: {}",
+                            ipc_panic_message(payload.as_ref())
+                        )));
+                    }
+                }
+                pos = meta_end + body_len;
+            }
+            arrow_ipc::MessageHeader::RecordBatch => {
+                let fb_batch = message.header_as_record_batch().ok_or_else(|| {
+                    BigQueryError::InvalidArgument(
+                        "missing RecordBatch header in BigQuery Arrow IPC frame".to_string(),
+                    )
+                })?;
+                validate_ipc_record_batch(&fb_batch, body_len)
+                    .map_err(BigQueryError::InvalidArgument)?;
+                let body = Buffer::from_slice_ref(body_slice);
+                let schema_clone = Arc::clone(schema);
+                return match catch_unwind(AssertUnwindSafe(|| {
+                    arrow_ipc::reader::read_record_batch(
+                        &body,
+                        fb_batch,
+                        schema_clone,
+                        &dictionaries,
+                        None,
+                        &version,
+                    )
+                })) {
+                    Ok(Ok(batch)) => Ok(batch),
+                    Ok(Err(err)) => Err(BigQueryError::InvalidArgument(format!(
+                        "failed to decode BigQuery Arrow RecordBatch: {err}"
+                    ))),
+                    Err(payload) => Err(BigQueryError::InvalidArgument(format!(
+                        "BigQuery Arrow RecordBatch decoder panicked: {}",
+                        ipc_panic_message(payload.as_ref())
+                    ))),
+                };
+            }
+            other => {
+                return Err(BigQueryError::InvalidArgument(format!(
+                    "expected Arrow IPC RecordBatch message in BigQuery ReadRows frame, got {other:?}"
+                )));
+            }
+        }
+    }
+    Err(BigQueryError::InvalidArgument(
+        "BigQuery Storage Read frame contained no RecordBatch message".to_string(),
+    ))
+}
 
 /// Strip an optional `VTBARROW` shared-memory frame header zero-copy from `stream`.
 pub fn strip_vtbarrow_frame(stream: Bytes) -> Result<Bytes, BigQueryError> {
@@ -1133,5 +1311,60 @@ mod tests {
             .unwrap()
             .unwrap_err();
         assert!(matches!(parked_err, TransportError::Cancelled));
+    }
+
+    #[test]
+    fn decode_storage_read_schema_and_compressed_batches_round_trip() {
+        use arrow_ipc::CompressionType;
+        use arrow_ipc::writer::IpcWriteOptions;
+
+        let schema = sample_bq_schema();
+        let batch = sample_bq_batch(
+            &schema,
+            &[10, 20, 30],
+            &[Some("alpha"), None, Some("gamma")],
+        );
+
+        for compression in [
+            None,
+            Some(CompressionType::LZ4_FRAME),
+            Some(CompressionType::ZSTD),
+        ] {
+            let options = IpcWriteOptions::default()
+                .try_with_compression(compression)
+                .expect("write options");
+            let mut stream_bytes = Vec::new();
+            let mut writer =
+                StreamWriter::try_new_with_options(&mut stream_bytes, schema.as_ref(), options)
+                    .expect("writer");
+            let schema_end = writer.get_ref().len();
+            writer.write(&batch).expect("write batch");
+            let batch_end = writer.get_ref().len();
+            writer.finish().expect("finish");
+
+            let schema_frame = &stream_bytes[..schema_end];
+            let batch_frame = &stream_bytes[schema_end..batch_end];
+
+            let decoded_schema =
+                decode_storage_read_schema(schema_frame).expect("decode schema frame");
+            assert_eq!(decoded_schema, schema);
+
+            let decoded_batch = decode_storage_read_record_batch(&decoded_schema, batch_frame)
+                .expect("decode record batch frame");
+            assert_eq!(decoded_batch, batch);
+        }
+
+        assert!(matches!(
+            decode_storage_read_schema(&[]),
+            Err(BigQueryError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            decode_storage_read_record_batch(&schema, &[]),
+            Err(BigQueryError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            decode_storage_read_record_batch(&schema, b"corrupt-frame"),
+            Err(BigQueryError::InvalidArgument(_))
+        ));
     }
 }

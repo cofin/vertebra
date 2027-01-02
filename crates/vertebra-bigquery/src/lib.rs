@@ -8,10 +8,18 @@ pub mod codec;
 pub mod cursor;
 pub mod errors;
 
-pub use crate::arrow_ipc::{BigQueryArrowStream, bigquery_error_to_transport};
+pub use crate::arrow_ipc::{
+    BigQueryArrowStream, bigquery_error_to_transport, decode_storage_read_record_batch,
+    decode_storage_read_schema,
+};
 pub use crate::broker::BigQueryBrokerBackend;
 #[cfg(feature = "pyo3")]
 pub use crate::broker::broker_engine_capsule;
+pub use crate::client::{BigQueryReadCancelHandle, BigQueryReadStream};
+pub use crate::codec::{
+    BigQueryCancelJobResult, BigQueryReadResumePolicy, BigQueryReadStreamOptions,
+    DestinationTableRef, extract_destination_table_ref,
+};
 
 #[cfg(any(feature = "pyo3", test))]
 use std::collections::HashMap;
@@ -171,6 +179,29 @@ fn append_result_to_py(py: Python<'_>, res: BigQueryAppendResult) -> PyResult<Py
     let dict = PyDict::new(py);
     dict.set_item("appended_rows", res.appended_rows)?;
     dict.set_item("write_stream", res.write_stream)?;
+    Ok(dict.into_any().unbind())
+}
+
+#[cfg(feature = "pyo3")]
+fn destination_table_ref_to_py(py: Python<'_>, res: DestinationTableRef) -> PyResult<Py<PyAny>> {
+    let dict = PyDict::new(py);
+    let table_resource = res.table_resource();
+    dict.set_item("project_id", res.project_id)?;
+    dict.set_item("dataset_id", res.dataset_id)?;
+    dict.set_item("table_id", res.table_id)?;
+    dict.set_item("job_id", res.job_id)?;
+    dict.set_item("location", res.location)?;
+    dict.set_item("table_resource", table_resource)?;
+    Ok(dict.into_any().unbind())
+}
+
+#[cfg(feature = "pyo3")]
+fn cancel_job_result_to_py(py: Python<'_>, res: BigQueryCancelJobResult) -> PyResult<Py<PyAny>> {
+    let dict = PyDict::new(py);
+    dict.set_item("project_id", res.project_id)?;
+    dict.set_item("job_id", res.job_id)?;
+    dict.set_item("location", res.location)?;
+    dict.set_item("state", res.state)?;
     Ok(dict.into_any().unbind())
 }
 
@@ -940,13 +971,81 @@ impl_bigquery_client_pymethods!(
         }
 
         #[pyo3(signature = (
+            sql,
+            params_json=None,
+            session_id=None,
+            create_session=false,
+            destination_table=None,
+            write_disposition=None,
+            maximum_bytes_billed=None,
+            job_timeout_ms=None,
+            priority=None,
+            labels=None
+        ))]
+        fn submit_query_job_and_wait(
+            &self,
+            py: Python<'_>,
+            sql: &str,
+            params_json: Option<&str>,
+            session_id: Option<String>,
+            create_session: bool,
+            destination_table: Option<String>,
+            write_disposition: Option<String>,
+            maximum_bytes_billed: Option<i64>,
+            job_timeout_ms: Option<u64>,
+            priority: Option<String>,
+            labels: Option<HashMap<String, String>>,
+        ) -> PyResult<Py<PyAny>> {
+            self.inner
+                .ensure_open()
+                .map_err(|e| bigquery_error_to_py(py, e))?;
+            let params = parse_query_parameters_json(params_json)
+                .map_err(|e| bigquery_error_to_py(py, e))?;
+            let opts = BigQueryQueryOptions {
+                session_id,
+                create_session,
+                dry_run: false,
+                destination_table,
+                write_disposition,
+                maximum_bytes_billed,
+                job_timeout_ms,
+                max_results: None,
+                priority,
+                labels: labels.unwrap_or_default(),
+            };
+            let res = py
+                .detach(|| block_on_db(self.inner.submit_query_job_and_wait(sql, &params, &opts)))
+                .map_err(|e| bigquery_error_to_py(py, e))?;
+            destination_table_ref_to_py(py, res)
+        }
+
+        #[pyo3(signature = (job_id, *, project_id=None, location=None))]
+        fn cancel_job(
+            &self,
+            py: Python<'_>,
+            job_id: &str,
+            project_id: Option<String>,
+            location: Option<String>,
+        ) -> PyResult<Py<PyAny>> {
+            self.inner
+                .ensure_open()
+                .map_err(|e| bigquery_error_to_py(py, e))?;
+            let proj = project_id.as_deref().unwrap_or("");
+            let res = py
+                .detach(|| block_on_db(self.inner.cancel_job(proj, location.as_deref(), job_id)))
+                .map_err(|e| bigquery_error_to_py(py, e))?;
+            cancel_job_result_to_py(py, res)
+        }
+
+        #[pyo3(signature = (
         project_id,
         dataset_id,
         table_id,
         selected_fields=None,
         row_restriction=None,
         max_streams=4,
-        compression="LZ4_FRAME"
+        compression="LZ4_FRAME",
+        snapshot_time_unix_micros=None
     ))]
         fn read_table_arrow(
             &self,
@@ -958,6 +1057,7 @@ impl_bigquery_client_pymethods!(
             row_restriction: Option<String>,
             max_streams: i32,
             compression: &str,
+            snapshot_time_unix_micros: Option<i64>,
         ) -> PyResult<Py<PyAny>> {
             self.inner
                 .ensure_open()
@@ -967,7 +1067,7 @@ impl_bigquery_client_pymethods!(
             let fields = selected_fields.unwrap_or_default();
             let (shm_name, byte_len, row_count, region) = py
                 .detach(|| {
-                    block_on_db(self.inner.read_table_to_shm_arrow_with_compression(
+                    block_on_db(self.inner.read_table_to_shm_arrow_with_options(
                         project_id,
                         dataset_id,
                         table_id,
@@ -975,6 +1075,7 @@ impl_bigquery_client_pymethods!(
                         row_restriction.as_deref(),
                         max_streams,
                         codec,
+                        snapshot_time_unix_micros,
                     ))
                 })
                 .map_err(|e| bigquery_error_to_py(py, e))?;
@@ -1144,13 +1245,96 @@ impl_bigquery_client_pymethods!(
         }
 
         #[pyo3(signature = (
+            sql,
+            params_json=None,
+            session_id=None,
+            create_session=false,
+            destination_table=None,
+            write_disposition=None,
+            maximum_bytes_billed=None,
+            job_timeout_ms=None,
+            priority=None,
+            labels=None
+        ))]
+        fn submit_query_job_and_wait(
+            &self,
+            py: Python<'_>,
+            sql: String,
+            params_json: Option<String>,
+            session_id: Option<String>,
+            create_session: bool,
+            destination_table: Option<String>,
+            write_disposition: Option<String>,
+            maximum_bytes_billed: Option<i64>,
+            job_timeout_ms: Option<u64>,
+            priority: Option<String>,
+            labels: Option<HashMap<String, String>>,
+        ) -> PyResult<TaskAwaitable> {
+            self.inner
+                .ensure_open()
+                .map_err(|e| bigquery_error_to_py(py, e))?;
+            let params = parse_query_parameters_json(params_json.as_deref())
+                .map_err(|e| bigquery_error_to_py(py, e))?;
+            let opts = BigQueryQueryOptions {
+                session_id,
+                create_session,
+                dry_run: false,
+                destination_table,
+                write_disposition,
+                maximum_bytes_billed,
+                job_timeout_ms,
+                max_results: None,
+                priority,
+                labels: labels.unwrap_or_default(),
+            };
+            let client = Arc::clone(&self.inner);
+            spawn_rust_db_task_with_attr(
+                py,
+                async move { client.submit_query_job_and_wait(&sql, &params, &opts).await },
+                destination_table_ref_to_py,
+                bigquery_error_to_py,
+                BIGQUERY_COMPLETION_DRAINER_ATTR,
+            )
+        }
+
+        #[pyo3(signature = (job_id, *, project_id=None, location=None))]
+        fn cancel_job(
+            &self,
+            py: Python<'_>,
+            job_id: String,
+            project_id: Option<String>,
+            location: Option<String>,
+        ) -> PyResult<TaskAwaitable> {
+            self.inner
+                .ensure_open()
+                .map_err(|e| bigquery_error_to_py(py, e))?;
+            let client = Arc::clone(&self.inner);
+            spawn_rust_db_task_with_attr(
+                py,
+                async move {
+                    client
+                        .cancel_job(
+                            project_id.as_deref().unwrap_or(""),
+                            location.as_deref(),
+                            &job_id,
+                        )
+                        .await
+                },
+                cancel_job_result_to_py,
+                bigquery_error_to_py,
+                BIGQUERY_COMPLETION_DRAINER_ATTR,
+            )
+        }
+
+        #[pyo3(signature = (
         project_id,
         dataset_id,
         table_id,
         selected_fields=None,
         row_restriction=None,
         max_streams=4,
-        compression="LZ4_FRAME"
+        compression="LZ4_FRAME",
+        snapshot_time_unix_micros=None
     ))]
         fn read_table_arrow(
             &self,
@@ -1162,6 +1346,7 @@ impl_bigquery_client_pymethods!(
             row_restriction: Option<String>,
             max_streams: i32,
             compression: &str,
+            snapshot_time_unix_micros: Option<i64>,
         ) -> PyResult<TaskAwaitable> {
             self.inner
                 .ensure_open()
@@ -1174,7 +1359,7 @@ impl_bigquery_client_pymethods!(
                 py,
                 async move {
                     client
-                        .read_table_to_shm_arrow_with_compression(
+                        .read_table_to_shm_arrow_with_options(
                             &project_id,
                             &dataset_id,
                             &table_id,
@@ -1182,6 +1367,7 @@ impl_bigquery_client_pymethods!(
                             row_restriction.as_deref(),
                             max_streams,
                             codec,
+                            snapshot_time_unix_micros,
                         )
                         .await
                 },

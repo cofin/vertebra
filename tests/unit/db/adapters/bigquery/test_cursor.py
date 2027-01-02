@@ -954,6 +954,12 @@ async def test_bigquery_execute_cursor_closes_cursor_on_base_exception() -> None
         def dry_run(self, *args: Any, **kwargs: Any) -> Any:
             raise NotImplementedError
 
+        def submit_query_job_and_wait(self, *args: Any, **kwargs: Any) -> Any:
+            raise NotImplementedError
+
+        def cancel_job(self, *args: Any, **kwargs: Any) -> Any:
+            raise NotImplementedError
+
         def read_table_arrow(self, *args: Any, **kwargs: Any) -> Any:
             raise NotImplementedError
 

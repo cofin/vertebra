@@ -5,7 +5,7 @@ chapter_id: ch10-bigquery-streaming-jobs-cancel
 title: "Add backpressured read_table_stream, snapshot_time, offset resume, and gRPC TLS"
 description: "Implement backpressured ArrowStreamSource BigQuery Storage Read over bounded mpsc with TableModifiers.snapshot_time, verified offset resume policy on transient gRPC failures, and gRPC ca_pem plus strict TLS handling."
 status: stable
-state: pending
+state: completed
 priority: P0
 verification_strategy: behavior_tdd
 worksheet_format: full
@@ -40,7 +40,7 @@ plan_revision: 2
 plan_commit: "9e85026a8"
 claimed_by: null
 claimed_at: null
-commit: null
+commit: "182b1beef"
 sources:
   - id: root-spec
     resource: repo:.agents/bundles/specs/vdp-stacked-prs/spec.md
@@ -164,12 +164,18 @@ cargo check -p vertebra-bigquery --no-default-features && cargo test -p vertebra
 
 ## Acceptance Criteria
 
-- [ ] `BigQueryClient::read_table_stream` implements `ArrowStreamSource` backed by a bounded `tokio::sync::mpsc` channel with working `CancelHandle` (`crates/vertebra-db/src/cancel.rs`) and drop cleanup, using per-frame IPC decoding (`read_ipc_meta_header` / `arrow_ipc::root_as_message` -> `validate_ipc_record_batch` -> `arrow_ipc::reader::read_record_batch` or persistent `StreamDecoder`) instead of re-instantiating `StreamReader::try_new` per batch.
-- [ ] `TableModifiers::new().set_snapshot_time(...)` is wired for Storage Read sessions.
-- [ ] Per-stream `offset` resume recovers from transient gRPC `UNAVAILABLE` errors up to `max_retries_per_stream` without duplicating or dropping rows, verified by stub tests.
-- [ ] Custom `ca_pem` is wired into both `Read::builder()` and `Write::builder()` via `with_extension(tonic::transport::ClientTlsConfig)` if supported upstream, or fails closed with `Err(BigQueryError::InvalidArgument(...))` + Upstream Blocker Review Note in `database-driver-limitations.md` if upgraded `google-cloud-gax` lacks a working `ClientTlsConfig` hook.
-- [ ] `tls_profile="strict"` on Storage Read/Write gRPC either wires custom `rustls::ClientConfig` (if supported upstream) or fails closed with `Err(BigQueryError::InvalidArgument(...))` + Upstream Blocker Review Note in `database-driver-limitations.md`, while REST `tls_profile="strict"` tests stay green.
-- [ ] Both `--no-default-features` pure-Rust compilation and `cargo test -p vertebra-bigquery` pass cleanly.
+- [x] `BigQueryClient::read_table_stream` implements `ArrowStreamSource` backed by a bounded `tokio::sync::mpsc` channel with working `CancelHandle` (`crates/vertebra-db/src/cancel.rs`) and drop cleanup, using per-frame IPC decoding (`read_ipc_meta_header` / `arrow_ipc::root_as_message` -> `validate_ipc_record_batch` -> `arrow_ipc::reader::read_record_batch` or persistent `StreamDecoder`) instead of re-instantiating `StreamReader::try_new` per batch.
+- [x] `TableModifiers::new().set_snapshot_time(...)` is wired for Storage Read sessions.
+- [x] Per-stream `offset` resume recovers from transient gRPC `UNAVAILABLE` errors up to `max_retries_per_stream` without duplicating or dropping rows, verified by stub tests.
+- [x] Custom `ca_pem` is wired into both `Read::builder()` and `Write::builder()` via `with_extension(tonic::transport::ClientTlsConfig)` if supported upstream, or fails closed with `Err(BigQueryError::InvalidArgument(...))` + Upstream Blocker Review Note in `database-driver-limitations.md` if upgraded `google-cloud-gax` lacks a working `ClientTlsConfig` hook.
+- [x] `tls_profile="strict"` on Storage Read/Write gRPC either wires custom `rustls::ClientConfig` (if supported upstream) or fails closed with `Err(BigQueryError::InvalidArgument(...))` + Upstream Blocker Review Note in `database-driver-limitations.md`, while REST `tls_profile="strict"` tests stay green.
+- [x] Both `--no-default-features` pure-Rust compilation and `cargo test -p vertebra-bigquery` pass cleanly.
+
+## Upstream Blocker Review Notes
+
+- Storage Read custom `ca_pem` is supported on HTTPS endpoints via `Read::builder().with_extension(tonic::transport::ClientTlsConfig)` (`google-cloud-bigquery = "=0.21.0"`, `google-cloud-gax-internal = "0.7.23"`).
+- Storage Write `Write::builder()` keeps `config: gaxi::options::ClientConfig` `pub(super)` and omits `with_extension(...)`; `storage_write()` fails closed on HTTPS endpoints when `ca_pem` is set.
+- Neither `google-cloud-gax-internal 0.7.23` nor `tonic 0.14.11::transport::ClientTlsConfig` accepts a custom `rustls::ClientConfig`; both `storage_read()` and `storage_write()` fail closed under `TlsProfile::Strict` while REST v2 enforces full `TlsProfile::Strict`. Recorded in `.agents/bundles/knowledge/domains/data/database-driver-limitations.md`.
 
 ## Notes & Discoveries
 
