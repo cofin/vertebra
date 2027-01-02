@@ -38,8 +38,9 @@ use vertebra_db::{BrokerEngineBackend, BrokerPoolBackend, DbRpcScalar, Placehold
 use crate::client::{DecodedCell, DecodedResultSet, MySQLClientCore, execute_result_set_on_conn};
 
 pub use arrow_ipc::{
-    DEFAULT_MYSQL_ARROW_SHM_CAPACITY, MYSQL_ARROW_DECIMAL_SCALE, ShmArrowBatchHandle,
-    decode_arrow_ipc_to_mysql_rows, encode_result_set_to_arrow, encode_result_set_to_shm_batches,
+    DEFAULT_MYSQL_ARROW_SHM_CAPACITY, MYSQL_ARROW_DECIMAL_SCALE, MySQLArrowStream,
+    MySQLCancelHandle, ShmArrowBatchHandle, decode_arrow_ipc_to_mysql_rows,
+    encode_result_set_to_arrow, encode_result_set_to_shm_batches, mysql_error_to_transport,
 };
 pub use client::MYSQL_COMPLETION_DRAINER_ATTR;
 #[cfg(feature = "pyo3")]

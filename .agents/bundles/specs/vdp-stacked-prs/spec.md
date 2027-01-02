@@ -25,8 +25,8 @@ chapters:
   - ch14-cdc-durable-checkpoints
   - ch15-ords-clean-break-and-api
   - ch16-datafusion-federation
-current_chapter: ch02-arrow-stream-and-c-abi
-current_task: "ch02:t01"
+current_chapter: ch03-streaming-arrow-wire-vre2
+current_task: "ch03:t01"
 parent_flow: null
 chapter_id: null
 planning_status: complete
@@ -34,13 +34,16 @@ depends_on_chapters: []
 replan_trigger: null
 plan_revision: 2
 plan_commit: "9e85026a8"
-last_verified_checkpoint: "b28f0f11b"
-last_reviewed_chapter: ch01-optional-pyo3-and-upgrades
-last_reviewed_commit: "b28f0f11b"
+last_verified_checkpoint: "4ad1d2188"
+last_reviewed_chapter: ch02-arrow-stream-and-c-abi
+last_reviewed_commit: "4ad1d2188"
 generated:
   by: "flow/0.30.1"
   at: "2027-01-01T22:28:00Z"
 verified:
+  - by: "agent:code-reviewer"
+    at: "2027-01-02T02:27:00Z"
+    commit: "4ad1d2188"
   - by: "agent:code-reviewer"
     at: "2027-01-02T00:43:00Z"
     commit: "b28f0f11b"
@@ -214,9 +217,9 @@ This master roadmap organizes all 20 issues plus a baseline dependency refresh i
 #### Pure-Rust Arrow Streaming & C Data Interface Contract (`ch02`)
 - `crates/vertebra-db/src/cancel.rs` (unconditional, re-exported in `crates/vertebra-db/src/connection.rs` when `feature = "transport"`): owns `BoxFuture`, `CancelHandle`, and `TransportError` so `ArrowStreamSource` and `arrow_c_abi.rs` compile under `--no-default-features --features arrow-ffi` (`arrow-ffi` implies `runtime`, `dep:bytes`, and `dep:tokio` with `sync`) without pulling in SQL transport/TLS crates (`rustls`/`rcgen`/`socket2`).
 - `crates/vertebra-db/src/arrow_stream.rs`:
-  - `pub trait ArrowStreamSource: Send { fn schema(&self) -> SchemaRef; fn poll_next_batch(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<RecordBatch, TransportError>>>; fn cancel_handle(&self) -> Option<Arc<dyn CancelHandle>>; }` plus async extension `next_batch(&mut self)` and sync `RecordBatchReader` adapter (`ArrowStreamBlockingReader`) using `vertebra_db::runtime::block_on_runtime`.
+  - `pub trait ArrowStreamSource: Send + Unpin { fn schema(&self) -> SchemaRef; fn poll_next_batch(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<RecordBatch, TransportError>>>; fn cancel_handle(&self) -> Option<Arc<dyn CancelHandle>>; }` plus async extension `next_batch(&mut self)` and sync `RecordBatchReader` adapter (`ArrowStreamBlockingReader`) using `vertebra_db::runtime::block_on_runtime`.
 - `crates/vertebra-db/src/arrow_c_abi.rs`:
-  - Pure-Rust (`arrow-ffi`, no `pyo3`) conversions: `export_record_batch_ffi(&RecordBatch) -> Result<(FFI_ArrowArray, FFI_ArrowSchema), TransportError>`, `import_record_batch_ffi(FFI_ArrowArray, &FFI_ArrowSchema) -> Result<RecordBatch, TransportError>`, `export_stream_ffi(Box<dyn ArrowStreamSource>) -> FFI_ArrowArrayStream`, `import_stream_ffi(FFI_ArrowArrayStream) -> Result<Box<dyn ArrowStreamSource>, TransportError>`, and raw IPC `Bytes` frame encoders/decoders.
+  - Pure-Rust (`arrow-ffi`, no `pyo3`) conversions: `export_record_batch_ffi(&RecordBatch) -> Result<(FFI_ArrowArray, FFI_ArrowSchema), TransportError>`, `unsafe fn import_record_batch_ffi(FFI_ArrowArray, &FFI_ArrowSchema) -> Result<RecordBatch, TransportError>`, `export_stream_ffi(Box<dyn ArrowStreamSource>) -> FFI_ArrowArrayStream`, `import_stream_ffi(FFI_ArrowArrayStream) -> Result<Box<dyn ArrowStreamSource>, TransportError>`, and raw IPC `Bytes` frame encoders/decoders.
 - `BaseBrokerTransport` (`python/vertebra/extensions/broker/transport.py`): adds `7` (`bigquery`) and `13` (`databricks`) to `_SUPPORTED_BROKER_DIALECT_TAGS` and `"databricks": 13` / `"mongodb": 14` to `_DIALECT_TAGS` alongside `BrokerEngineDiscovery::ENGINE_MODULES`.
 
 #### Cross-Crate Wire, IPC & HTTP Pass-Through Contracts (`ch03`, `ch05`, `ch07`, `ch08`)
@@ -303,7 +306,7 @@ Wave 4:  ├── ch08 (#737 vertebra-wire Arrow Flight + Flight SQL)        [a
 
 ## 3. Documentation & OKF Knowledge Plan
 
-Status: `[1/39 files documented]` (each owning chapter updates its corresponding user docs, skills, and OKF chapters in present tense before chapter review):
+Status: `[3/39 files documented]` (each owning chapter updates its corresponding user docs, skills, and OKF chapters in present tense before chapter review):
 
 | Target File | Kind | Owning Chapter | Summary of Update |
 | --- | --- | --- | --- |
@@ -370,8 +373,8 @@ Status: `[1/39 files documented]` (each owning chapter updates its corresponding
 
 ## 5. Implementation Plan
 
-- [x] [b28f0f11b] `ch01-optional-pyo3-and-upgrades` — Upgrade dependencies and make `pyo3` optional across all driver and storage crates (`chapters/ch01-optional-pyo3-and-upgrades/spec.md`)
-- [ ] `ch02-arrow-stream-and-c-abi` — Add `ArrowStreamSource`, Arrow C Data Interface, and OLAP broker capsule parity (`chapters/ch02-arrow-stream-and-c-abi/spec.md`)
+- [x] [b28f0f1] `ch01-optional-pyo3-and-upgrades` — Upgrade dependencies and make `pyo3` optional across all driver and storage crates (`chapters/ch01-optional-pyo3-and-upgrades/spec.md`)
+- [x] [4ad1d21] `ch02-arrow-stream-and-c-abi` — Add `ArrowStreamSource`, Arrow C Data Interface, and OLAP broker capsule parity (`chapters/ch02-arrow-stream-and-c-abi/spec.md`)
 - [ ] `ch03-streaming-arrow-wire-vre2` — Lift streaming `ArrowWireTranscoder`, zero-copy `ArrowCursor`, and >64 MiB `VRE2` streaming (`chapters/ch03-streaming-arrow-wire-vre2/spec.md`)
 - [ ] `ch04-ipc-cross-uid-slab-dbrpc` — Add cross-UID broker attach, `ArrowSlabRing` with spill fallback, and cross-process DBRPC (`chapters/ch04-ipc-cross-uid-slab-dbrpc/spec.md`)
 - [ ] `ch05-http-lame-duck-h2-otlp` — Add HTTP lame-duck drain, streaming HTTP/2 gRPC pass-through, ALPN config, and Rust OTLP (`chapters/ch05-http-lame-duck-h2-otlp/spec.md`)
@@ -399,9 +402,9 @@ Reserve slow release gates (full workspace tests, wheel isolation verification, 
 
 ## 6. Current State & Remaining Plan Snapshot
 
-- **State**: `active` (`status: stable`, `plan_revision: 2`, `plan_commit: "9e85026a8"`, `last_verified_checkpoint: "b28f0f11b"`, `last_reviewed_chapter: ch01-optional-pyo3-and-upgrades`, `last_reviewed_commit: "b28f0f11b"`).
-- **Progress**: `1/16` chapters completed (`ch01-optional-pyo3-and-upgrades` `#718` implemented, verified, and independently reviewed at `b28f0f11b`); `15` chapters remain (`ch02`–`ch16`).
-- **Next Active Chapter**: `ch02-arrow-stream-and-c-abi` (Wave 2 unblocked: `ch02`, `ch05`, `ch06`, `ch09`).
+- **State**: `active` (`status: stable`, `plan_revision: 2`, `plan_commit: "9e85026a8"`, `last_verified_checkpoint: "4ad1d2188"`, `last_reviewed_chapter: ch02-arrow-stream-and-c-abi`, `last_reviewed_commit: "4ad1d2188"`).
+- **Progress**: `2/16` chapters completed (`ch01-optional-pyo3-and-upgrades` `#718` at `b28f0f11b`, `ch02-arrow-stream-and-c-abi` `#733`/`#736` at `4ad1d2188`); `14` chapters remain (`ch03`–`ch16`).
+- **Next Active Chapter**: `ch05-http-lame-duck-h2-otlp` (Wave 2 remaining: `ch05`, `ch06`, `ch09`; Wave 3 now unblocked by `ch02`).
 
 [^root-pyproject]: `pyproject.toml` — Root `vertebra-core` manifest, extras, and tool configuration.
 [^server-pyproject]: `crates/vertebra-http/pyproject.toml` — `vertebra-server` package manifest and wheel include/exclude boundaries.

@@ -1,8 +1,7 @@
 //! Shared async transport stream (`TCP`, `tokio-rustls`, Unix socket), Cloud SQL (`:3307`) and
 //! AlloyDB (`:5433`) mTLS handshakes, and the [`Connection`] / [`CancelHandle`] traits.
 
-use std::future::Future;
-use std::io::{self, ErrorKind};
+use std::io;
 use std::net::SocketAddr;
 #[cfg(unix)]
 use std::os::fd::{AsRawFd, RawFd};
@@ -28,8 +27,8 @@ use crate::dialer::{
     AlloyDbClusterUri, AuthType, CloudSqlInstanceUri, exchange_alloydb_metadata_over_stream,
 };
 
-/// Boxed `Send` future alias used by [`CancelHandle`] and [`Connection`].
-pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+/// Boxed `Send` future, [`CancelHandle`], and [`TransportError`] lifted into [`crate::cancel`].
+pub use crate::cancel::{BoxFuture, CancelHandle, TransportError};
 
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -114,56 +113,6 @@ pub fn validate_tls_profile_mode(
         ));
     }
     Ok(())
-}
-
-/// Transport error classified by transience and SQLSTATE (`08xxx` / `57014`).
-#[derive(Debug, thiserror::Error)]
-pub enum TransportError {
-    #[error("I/O transport error: {0}")]
-    Io(#[from] io::Error),
-    #[error("TLS error: {0}")]
-    Tls(String),
-    #[error("connection timed out after {0:?}")]
-    Timeout(Duration),
-    #[error("cloud dialer handshake failed: {0}")]
-    Dialer(String),
-    #[error("invalid connection configuration: {0}")]
-    InvalidConfig(String),
-    #[error("operation cancelled")]
-    Cancelled,
-    #[error("connection closed")]
-    Closed,
-}
-
-impl TransportError {
-    /// Return `true` when retrying on a fresh connection may succeed without caller changes.
-    pub fn is_transient(&self) -> bool {
-        match self {
-            Self::Timeout(_) | Self::Closed => true,
-            Self::Io(err) => matches!(
-                err.kind(),
-                ErrorKind::ConnectionRefused
-                    | ErrorKind::ConnectionReset
-                    | ErrorKind::ConnectionAborted
-                    | ErrorKind::BrokenPipe
-                    | ErrorKind::TimedOut
-                    | ErrorKind::UnexpectedEof
-                    | ErrorKind::WouldBlock
-                    | ErrorKind::Interrupted
-            ),
-            Self::Tls(_) | Self::Dialer(_) | Self::InvalidConfig(_) | Self::Cancelled => false,
-        }
-    }
-
-    /// Return the canonical 5-character SQLSTATE code associated with this transport failure.
-    pub const fn sqlstate(&self) -> Option<&'static str> {
-        match self {
-            Self::Io(_) | Self::Timeout(_) | Self::Tls(_) | Self::Dialer(_) => Some("08001"),
-            Self::Closed => Some("08006"),
-            Self::Cancelled => Some("57014"),
-            Self::InvalidConfig(_) => None,
-        }
-    }
 }
 
 /// Expected server certificate identity for Cloud SQL (`:3307`) or AlloyDB (`:5433`) TLS 1.3 mTLS.
@@ -785,12 +734,6 @@ impl AsyncWrite for TransportStream {
     }
 }
 
-/// Out-of-band query cancellation handle safe to invoke concurrently while a [`Connection`] is borrowed.
-pub trait CancelHandle: Send + Sync {
-    /// Signal cancellation for the active operation on the parent connection.
-    fn cancel(&self) -> BoxFuture<'_, Result<(), TransportError>>;
-}
-
 /// Shared lifecycle contract implemented by native Rust database wire connections.
 pub trait Connection: Send {
     /// Execute a lightweight wire-level liveness check.
@@ -1357,7 +1300,8 @@ mod tests {
 
     #[test]
     fn transport_error_transience_and_sqlstate_mapping() {
-        let refused = TransportError::Io(io::Error::new(ErrorKind::ConnectionRefused, "refused"));
+        let refused =
+            TransportError::Io(io::Error::new(io::ErrorKind::ConnectionRefused, "refused"));
         assert!(refused.is_transient());
         assert_eq!(refused.sqlstate(), Some("08001"));
 

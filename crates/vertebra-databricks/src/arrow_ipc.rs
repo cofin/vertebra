@@ -1,21 +1,34 @@
-//! LZ4_FRAME decompression, Databricks-to-Arrow schema mapping, and streaming `VTBARROW` SHM writer.
+//! LZ4_FRAME decompression, Databricks-to-Arrow schema mapping, streaming `VTBARROW` SHM writer,
+//! and pure-Rust [`DatabricksArrowStream`] source.
 
-use std::io::Read as _;
+use std::collections::VecDeque;
+use std::io::{self, Read as _};
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 
+use arrow_array::RecordBatch;
 use arrow_ipc::writer::StreamWriter;
 use arrow_ipc::{convert::try_fb_to_schema, root_as_message};
-use arrow_schema::{DataType, Field, Schema, TimeUnit};
+use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
+use bytes::Bytes;
 use lz4_flex::frame::FrameDecoder;
+use tokio::sync::mpsc;
 use vertebra_core::shm::ShmRegion;
+use vertebra_db::arrow_ffi::decode_arrow_ipc_stream_guarded;
 use vertebra_db::arrow_shm::next_shm_name;
 use vertebra_db::arrow_shm::{
     IpcDataFrameKind, ShmArrowStreamWriter, parse_ipc_stream_frames,
     write_batches_to_shm_unregistered,
 };
+use vertebra_db::{
+    ArrowStreamSource, BoxFuture, CancelHandle, CancelSignal, ChannelArrowStreamSource,
+    TransportError, poll_channel_with_cancel, wrap_cancel_with_signal,
+};
 
+use crate::client::DatabricksClient;
 use crate::codec::DatabricksColumnSchema;
-use crate::errors::DatabricksError;
+use crate::errors::{DatabricksError, sanitize_secret_text};
 
 /// Default initial byte capacity for Databricks shared-memory Arrow regions (`64 KiB`).
 pub const DEFAULT_SHM_INITIAL_CAPACITY: usize = 64 * 1024;
@@ -329,9 +342,291 @@ impl DatabricksArrowShmStream {
     }
 }
 
+/// Convert a [`DatabricksError`] into an engine-neutral [`TransportError`] with secrets redacted.
+pub fn databricks_error_to_transport(err: DatabricksError) -> TransportError {
+    match err {
+        DatabricksError::Cancelled(_) => TransportError::Cancelled,
+        DatabricksError::Closed => TransportError::Closed,
+        DatabricksError::Timeout(msg) => TransportError::Io(io::Error::new(
+            io::ErrorKind::TimedOut,
+            sanitize_secret_text(&msg),
+        )),
+        DatabricksError::InvalidArgument(msg) | DatabricksError::Codec(msg) => {
+            TransportError::InvalidConfig(sanitize_secret_text(&msg))
+        }
+        DatabricksError::Api {
+            status,
+            message,
+            sqlstate,
+            ..
+        } => {
+            if sqlstate.as_deref() == Some("57014") {
+                return TransportError::Cancelled;
+            }
+            let sanitized = sanitize_secret_text(&message);
+            if status == 400 {
+                TransportError::InvalidConfig(sanitized)
+            } else {
+                TransportError::Io(io::Error::other(sanitized))
+            }
+        }
+        DatabricksError::Thrift {
+            message, sqlstate, ..
+        } => {
+            if sqlstate.as_deref() == Some("57014") {
+                return TransportError::Cancelled;
+            }
+            TransportError::Io(io::Error::other(sanitize_secret_text(&message)))
+        }
+        DatabricksError::Auth(msg) | DatabricksError::Http(msg) | DatabricksError::Shm(msg) => {
+            TransportError::Io(io::Error::other(sanitize_secret_text(&msg)))
+        }
+    }
+}
+
+/// Out-of-band cancellation handle invoking [`DatabricksClient::cancel_active`] for an active
+/// REST statement or Thrift operation.
+pub struct DatabricksCancelHandle {
+    client: Arc<DatabricksClient>,
+    statement_id: Option<String>,
+}
+
+impl DatabricksCancelHandle {
+    /// Create a cancellation handle bound to `client` and an optional explicit `statement_id`.
+    #[must_use]
+    pub fn new(client: Arc<DatabricksClient>, statement_id: Option<String>) -> Self {
+        Self {
+            client,
+            statement_id,
+        }
+    }
+}
+
+impl CancelHandle for DatabricksCancelHandle {
+    fn cancel(&self) -> BoxFuture<'_, Result<(), TransportError>> {
+        Box::pin(async move {
+            self.client
+                .cancel_active(self.statement_id.as_deref())
+                .await
+                .map_err(databricks_error_to_transport)
+        })
+    }
+}
+
+/// One Databricks Arrow IPC result chunk (raw IPC or `LZ4_FRAME`-compressed IPC).
+#[derive(Clone, Debug)]
+pub struct DatabricksIpcChunk {
+    pub payload: Bytes,
+    pub lz4_compressed: bool,
+}
+
+impl DatabricksIpcChunk {
+    /// Construct an uncompressed Arrow IPC stream chunk.
+    #[must_use]
+    pub fn raw(payload: impl Into<Bytes>) -> Self {
+        Self {
+            payload: payload.into(),
+            lz4_compressed: false,
+        }
+    }
+
+    /// Construct an `LZ4_FRAME`-compressed Arrow IPC stream chunk.
+    #[must_use]
+    pub fn lz4(payload: impl Into<Bytes>) -> Self {
+        Self {
+            payload: payload.into(),
+            lz4_compressed: true,
+        }
+    }
+}
+
+enum DatabricksArrowStreamInner {
+    Channel(ChannelArrowStreamSource),
+    IpcChunks {
+        chunks: VecDeque<DatabricksIpcChunk>,
+        pending: VecDeque<RecordBatch>,
+        max_decompressed_chunk_bytes: usize,
+    },
+}
+
+/// Pure-Rust [`ArrowStreamSource`] streaming decompressed `LZ4_FRAME` / raw Arrow IPC chunks or
+/// bounded-channel [`RecordBatch`] values from Databricks, paired with an optional [`CancelHandle`].
+pub struct DatabricksArrowStream {
+    schema: SchemaRef,
+    inner: DatabricksArrowStreamInner,
+    cancel_signal: Arc<CancelSignal>,
+    cancel: Option<Arc<dyn CancelHandle>>,
+    exhausted: bool,
+}
+
+const _: fn() = || {
+    fn assert_stream<T: ArrowStreamSource + Send + Unpin>() {}
+    assert_stream::<DatabricksArrowStream>();
+};
+
+impl DatabricksArrowStream {
+    /// Wrap a bounded [`mpsc::Receiver`] carrying decoded [`RecordBatch`] values.
+    #[must_use]
+    pub fn from_channel(
+        schema: SchemaRef,
+        rx: mpsc::Receiver<Result<RecordBatch, TransportError>>,
+        cancel: Option<Arc<dyn CancelHandle>>,
+    ) -> Self {
+        let cancel_signal = Arc::new(CancelSignal::new());
+        let wrapped = wrap_cancel_with_signal(&cancel_signal, cancel);
+        Self {
+            schema: Arc::clone(&schema),
+            inner: DatabricksArrowStreamInner::Channel(ChannelArrowStreamSource::new(
+                schema, rx, None,
+            )),
+            cancel_signal,
+            cancel: wrapped,
+            exhausted: false,
+        }
+    }
+
+    /// Construct a lazy streaming decoder over raw or `LZ4_FRAME`-compressed Arrow IPC chunks
+    /// under `schema`.
+    #[must_use]
+    pub fn from_ipc_chunks(
+        schema: SchemaRef,
+        chunks: impl IntoIterator<Item = DatabricksIpcChunk>,
+        cancel: Option<Arc<dyn CancelHandle>>,
+    ) -> Self {
+        let cancel_signal = Arc::new(CancelSignal::new());
+        let wrapped = wrap_cancel_with_signal(&cancel_signal, cancel);
+        Self {
+            schema,
+            inner: DatabricksArrowStreamInner::IpcChunks {
+                chunks: chunks.into_iter().collect(),
+                pending: VecDeque::new(),
+                max_decompressed_chunk_bytes: DEFAULT_MAX_DECOMPRESSED_CHUNK_BYTES,
+            },
+            cancel_signal,
+            cancel: wrapped,
+            exhausted: false,
+        }
+    }
+
+    /// Construct a lazy streaming decoder deriving the Arrow [`SchemaRef`] from Databricks column
+    /// metadata so zero-row results preserve every declared column.
+    pub fn from_columns_and_chunks(
+        columns: &[DatabricksColumnSchema],
+        chunks: impl IntoIterator<Item = DatabricksIpcChunk>,
+        cancel: Option<Arc<dyn CancelHandle>>,
+    ) -> Result<Self, TransportError> {
+        let schema =
+            Arc::new(arrow_schema_from_columns(columns).map_err(databricks_error_to_transport)?);
+        Ok(Self::from_ipc_chunks(schema, chunks, cancel))
+    }
+
+    /// Override the maximum decompressed byte size permitted per `LZ4_FRAME` chunk.
+    #[must_use]
+    pub fn with_max_decompressed_chunk_bytes(mut self, max_bytes: usize) -> Self {
+        if let DatabricksArrowStreamInner::IpcChunks {
+            ref mut max_decompressed_chunk_bytes,
+            ..
+        } = self.inner
+        {
+            *max_decompressed_chunk_bytes = max_bytes;
+        }
+        self
+    }
+
+    /// Attach or replace the out-of-band [`CancelHandle`] paired with this stream.
+    #[must_use]
+    pub fn with_cancel(mut self, cancel: Arc<dyn CancelHandle>) -> Self {
+        self.cancel = wrap_cancel_with_signal(&self.cancel_signal, Some(cancel));
+        self
+    }
+
+    fn decode_chunk(
+        schema: &Schema,
+        chunk: DatabricksIpcChunk,
+        max_decompressed_chunk_bytes: usize,
+    ) -> Result<Vec<RecordBatch>, TransportError> {
+        if chunk.payload.is_empty() {
+            return Ok(Vec::new());
+        }
+        let decompressed;
+        let ipc_bytes: &[u8] = if chunk.lz4_compressed {
+            decompressed = decompress_lz4_frame(&chunk.payload, max_decompressed_chunk_bytes)
+                .map_err(databricks_error_to_transport)?;
+            &decompressed
+        } else {
+            &chunk.payload
+        };
+        if ipc_bytes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let (chunk_schema, batches, _) = decode_arrow_ipc_stream_guarded(ipc_bytes, None)
+            .map_err(TransportError::InvalidConfig)?;
+        if !schemas_compatible(schema, chunk_schema.as_ref()) {
+            return Err(TransportError::InvalidConfig(format!(
+                "Databricks Arrow IPC chunk schema mismatch: expected {} field(s), got {} field(s)",
+                schema.fields().len(),
+                chunk_schema.fields().len()
+            )));
+        }
+        Ok(batches)
+    }
+}
+
+impl ArrowStreamSource for DatabricksArrowStream {
+    fn schema(&self) -> SchemaRef {
+        Arc::clone(&self.schema)
+    }
+
+    fn poll_next_batch(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<RecordBatch, TransportError>>> {
+        let this = self.get_mut();
+        if this.exhausted {
+            return Poll::Ready(None);
+        }
+        if this.cancel_signal.is_cancelled() {
+            this.exhausted = true;
+            return Poll::Ready(Some(Err(TransportError::Cancelled)));
+        }
+
+        match &mut this.inner {
+            DatabricksArrowStreamInner::Channel(channel) => {
+                poll_channel_with_cancel(channel, &this.cancel_signal, &mut this.exhausted, cx)
+            }
+            DatabricksArrowStreamInner::IpcChunks {
+                chunks,
+                pending,
+                max_decompressed_chunk_bytes,
+            } => loop {
+                if let Some(batch) = pending.pop_front() {
+                    return Poll::Ready(Some(Ok(batch)));
+                }
+                let Some(chunk) = chunks.pop_front() else {
+                    this.exhausted = true;
+                    return Poll::Ready(None);
+                };
+                match Self::decode_chunk(this.schema.as_ref(), chunk, *max_decompressed_chunk_bytes)
+                {
+                    Ok(batches) => pending.extend(batches),
+                    Err(err) => {
+                        this.exhausted = true;
+                        return Poll::Ready(Some(Err(err)));
+                    }
+                }
+            },
+        }
+    }
+
+    fn cancel_handle(&self) -> Option<Arc<dyn CancelHandle>> {
+        self.cancel.as_ref().map(Arc::clone)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::{Cursor, Write as _};
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     use arrow_array::{Int64Array, RecordBatch, StringArray};
     use arrow_ipc::reader::StreamReader;
@@ -563,5 +858,293 @@ mod tests {
                 .expect_err(&format!("expected failure for {}", col.name));
             assert!(matches!(err, DatabricksError::Codec(_)));
         }
+    }
+
+    struct FlagCancel {
+        fired: Arc<AtomicBool>,
+    }
+
+    impl CancelHandle for FlagCancel {
+        fn cancel(&self) -> BoxFuture<'_, Result<(), TransportError>> {
+            self.fired.store(true, Ordering::SeqCst);
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn databricks_arrow_stream_decodes_multi_batch_lz4_raw_and_channel() {
+        use vertebra_db::ArrowStreamSourceExt as _;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("name", DataType::Utf8, true),
+        ]));
+        let b1 = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2])),
+                Arc::new(StringArray::from(vec![Some("a"), None])),
+            ],
+        )
+        .expect("b1");
+        let b2 = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(vec![3, 4, 5])),
+                Arc::new(StringArray::from(vec![Some("c"), Some("d"), Some("e")])),
+            ],
+        )
+        .expect("b2");
+
+        let ipc1 = encode_batch_ipc(&b1);
+        let ipc2 = encode_batch_ipc(&b2);
+
+        // Mixed LZ4_FRAME external-link chunk + raw inline IPC chunk.
+        let mut stream = DatabricksArrowStream::from_ipc_chunks(
+            Arc::clone(&schema),
+            vec![
+                DatabricksIpcChunk::lz4(compress_lz4(&ipc1)),
+                DatabricksIpcChunk::raw(ipc2),
+            ],
+            None,
+        );
+        assert_eq!(stream.schema(), schema);
+        assert!(stream.cancel_handle().is_none());
+
+        let first = stream.next_batch().await.expect("b1").expect("ok");
+        let second = stream.next_batch().await.expect("b2").expect("ok");
+        assert_eq!(first.num_rows(), 2);
+        assert_eq!(second.num_rows(), 3);
+        assert!(stream.next_batch().await.is_none());
+        assert!(stream.next_batch().await.is_none());
+
+        // Channel-backed stream.
+        let (tx, rx) = mpsc::channel(2);
+        tx.send(Ok(b1)).await.expect("send b1");
+        tx.send(Ok(b2)).await.expect("send b2");
+        drop(tx);
+        let mut chan_stream = DatabricksArrowStream::from_channel(Arc::clone(&schema), rx, None);
+        assert_eq!(chan_stream.schema(), schema);
+        assert_eq!(
+            chan_stream
+                .next_batch()
+                .await
+                .expect("b1")
+                .expect("ok")
+                .num_rows(),
+            2
+        );
+        assert_eq!(
+            chan_stream
+                .next_batch()
+                .await
+                .expect("b2")
+                .expect("ok")
+                .num_rows(),
+            3
+        );
+        assert!(chan_stream.next_batch().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn databricks_arrow_stream_zero_row_preserves_schema() {
+        use vertebra_db::ArrowStreamSourceExt as _;
+
+        let cols = vec![
+            DatabricksColumnSchema {
+                name: "id".into(),
+                type_name: "BIGINT".into(),
+                type_text: "BIGINT".into(),
+                position: 0,
+                type_precision: None,
+                type_scale: None,
+                nullable: false,
+            },
+            DatabricksColumnSchema {
+                name: "amount".into(),
+                type_name: "DECIMAL".into(),
+                type_text: "DECIMAL(10,2)".into(),
+                position: 1,
+                type_precision: Some(10),
+                type_scale: Some(2),
+                nullable: true,
+            },
+        ];
+
+        let mut empty_stream =
+            DatabricksArrowStream::from_columns_and_chunks(&cols, Vec::new(), None)
+                .expect("empty stream");
+        let schema = empty_stream.schema();
+        assert_eq!(schema.fields().len(), 2);
+        assert_eq!(schema.field(0).data_type(), &DataType::Int64);
+        assert_eq!(schema.field(1).data_type(), &DataType::Decimal128(10, 2));
+        assert!(empty_stream.next_batch().await.is_none());
+
+        let schema_only_ipc = encode_empty_schema_ipc(schema.as_ref()).expect("empty ipc");
+        let mut schema_only_stream = DatabricksArrowStream::from_ipc_chunks(
+            Arc::clone(&schema),
+            vec![DatabricksIpcChunk::lz4(compress_lz4(&schema_only_ipc))],
+            None,
+        );
+        assert_eq!(schema_only_stream.schema(), schema);
+        assert!(schema_only_stream.next_batch().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn databricks_arrow_stream_rejects_invalid_payloads_and_maps_errors() {
+        use vertebra_db::ArrowStreamSourceExt as _;
+
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int64Array::from(vec![1, 2]))],
+        )
+        .expect("batch");
+        let ipc = encode_batch_ipc(&batch);
+        let lz4 = compress_lz4(&ipc);
+
+        // Truncated LZ4_FRAME payload fails cleanly without panicking.
+        let truncated = &lz4[..lz4.len().saturating_sub(3)];
+        let mut trunc_stream = DatabricksArrowStream::from_ipc_chunks(
+            Arc::clone(&schema),
+            vec![DatabricksIpcChunk::lz4(truncated.to_vec())],
+            None,
+        );
+        assert!(matches!(
+            trunc_stream.next_batch().await.expect("err"),
+            Err(TransportError::InvalidConfig(_))
+        ));
+        assert!(trunc_stream.next_batch().await.is_none());
+
+        // Decompressed size bound enforcement.
+        let mut bounded_stream = DatabricksArrowStream::from_ipc_chunks(
+            Arc::clone(&schema),
+            vec![DatabricksIpcChunk::lz4(lz4)],
+            None,
+        )
+        .with_max_decompressed_chunk_bytes(8);
+        assert!(matches!(
+            bounded_stream.next_batch().await.expect("err"),
+            Err(TransportError::InvalidConfig(_))
+        ));
+
+        // Corrupt raw IPC payload.
+        let mut corrupt_stream = DatabricksArrowStream::from_ipc_chunks(
+            Arc::clone(&schema),
+            vec![DatabricksIpcChunk::raw(b"not-valid-ipc".to_vec())],
+            None,
+        );
+        assert!(matches!(
+            corrupt_stream.next_batch().await.expect("err"),
+            Err(TransportError::InvalidConfig(_))
+        ));
+
+        // Mismatched chunk schema.
+        let wrong_schema = Arc::new(Schema::new(vec![Field::new("s", DataType::Utf8, true)]));
+        let wrong_batch = RecordBatch::try_new(
+            Arc::clone(&wrong_schema),
+            vec![Arc::new(StringArray::from(vec!["x"]))],
+        )
+        .expect("wrong");
+        let mut mismatch_stream = DatabricksArrowStream::from_ipc_chunks(
+            Arc::clone(&schema),
+            vec![DatabricksIpcChunk::raw(encode_batch_ipc(&wrong_batch))],
+            None,
+        );
+        assert!(matches!(
+            mismatch_stream.next_batch().await.expect("err"),
+            Err(TransportError::InvalidConfig(_))
+        ));
+
+        // Error mapping and secret redaction.
+        assert!(matches!(
+            databricks_error_to_transport(DatabricksError::Cancelled("aborted".into())),
+            TransportError::Cancelled
+        ));
+        assert!(matches!(
+            databricks_error_to_transport(DatabricksError::Closed),
+            TransportError::Closed
+        ));
+        let redacted = databricks_error_to_transport(DatabricksError::Http(
+            "failed Authorization: Bearer dapi_secret_tok".into(),
+        ));
+        assert!(matches!(redacted, TransportError::Io(_)));
+        assert!(!redacted.to_string().contains("dapi_secret_tok"));
+    }
+
+    #[tokio::test]
+    async fn databricks_arrow_stream_cancel_handle_signals_and_aborts() {
+        use vertebra_db::ArrowStreamSourceExt as _;
+
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let b1 = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int64Array::from(vec![1]))],
+        )
+        .expect("b1");
+        let b2 = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int64Array::from(vec![2]))],
+        )
+        .expect("b2");
+
+        let fired = Arc::new(AtomicBool::new(false));
+        let cancel: Arc<dyn CancelHandle> = Arc::new(FlagCancel {
+            fired: Arc::clone(&fired),
+        });
+        let mut stream = DatabricksArrowStream::from_ipc_chunks(
+            Arc::clone(&schema),
+            vec![
+                DatabricksIpcChunk::raw(encode_batch_ipc(&b1)),
+                DatabricksIpcChunk::raw(encode_batch_ipc(&b2)),
+            ],
+            Some(cancel),
+        );
+        assert_eq!(
+            stream
+                .next_batch()
+                .await
+                .expect("b1")
+                .expect("ok")
+                .num_rows(),
+            1
+        );
+        stream
+            .cancel_handle()
+            .expect("cancel handle")
+            .cancel()
+            .await
+            .expect("cancel ok");
+        assert!(fired.load(Ordering::SeqCst));
+
+        let err = stream
+            .next_batch()
+            .await
+            .expect("cancel err")
+            .expect_err("must yield Cancelled");
+        assert!(matches!(err, TransportError::Cancelled));
+        assert_eq!(err.sqlstate(), Some("57014"));
+        assert!(stream.next_batch().await.is_none());
+
+        // Channel-backed cancellation.
+        let fired_chan = Arc::new(AtomicBool::new(false));
+        let cancel_chan: Arc<dyn CancelHandle> = Arc::new(FlagCancel {
+            fired: Arc::clone(&fired_chan),
+        });
+        let (tx, rx) = mpsc::channel(1);
+        tx.send(Ok(b1)).await.expect("send");
+        let mut chan_stream =
+            DatabricksArrowStream::from_channel(Arc::clone(&schema), rx, Some(cancel_chan));
+        chan_stream
+            .cancel_handle()
+            .expect("handle")
+            .cancel()
+            .await
+            .expect("cancel");
+        assert!(fired_chan.load(Ordering::SeqCst));
+        assert!(matches!(
+            chan_stream.next_batch().await.expect("err"),
+            Err(TransportError::Cancelled)
+        ));
     }
 }

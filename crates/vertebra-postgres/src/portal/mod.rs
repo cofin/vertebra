@@ -7,7 +7,7 @@ mod arrow_select;
 mod arrow_stream;
 mod row;
 
-pub use self::arrow_stream::ArrowPortalStream;
+pub use self::arrow_stream::{ArrowPortalStream, PostgresArrowStream, postgres_error_to_transport};
 pub use self::row::{Portal, PortalEvent};
 
 #[cfg(feature = "pyo3")]

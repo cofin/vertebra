@@ -28,6 +28,10 @@ pub mod py_raw_cursor;
 pub mod py_sync_client;
 pub mod tls_ca;
 
+pub use crate::arrow_export::{
+    MongoArrowStream, MongoCursorCancelHandle, mongo_error_to_transport,
+};
+
 #[cfg(feature = "pyo3")]
 use pyo3::prelude::*;
 

@@ -1,6 +1,9 @@
 //! Zero-copy `VTBARROW` POSIX shared-memory Arrow IPC serialization and bulk-load decoding for `vertebra-mysql`.
 
+use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::{Context, Poll};
 
 use arrow_array::builder::{
     BinaryBuilder, BooleanBuilder, Date32Builder, Decimal128Builder, Float64Builder, Int64Builder,
@@ -22,9 +25,10 @@ use arrow_array::{
     TimestampNanosecondArray, TimestampSecondArray, UInt8Array, UInt16Array, UInt32Array,
     UInt64Array,
 };
-use arrow_schema::{DataType, Field, Schema, TimeUnit};
+use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use mysql_async::Value;
 use mysql_async::consts::ColumnType;
+use tokio::sync::mpsc;
 use vertebra_core::shm::ShmRegion;
 use vertebra_db::arrow_ffi::ArrowFfiInput;
 use vertebra_db::arrow_shm::next_shm_name;
@@ -32,9 +36,13 @@ use vertebra_db::arrow_shm::{ArrowIpcDelivery, ShmArrowBatchWriter, ThresholdArr
 use vertebra_db::civil::{
     civil_from_days, days_from_civil as shared_days_from_civil, format_iso_date_ymd,
 };
+use vertebra_db::{
+    ArrowStreamSource, BoxFuture, CancelHandle, ChannelArrowStreamSource, TransportError,
+    VecArrowStreamSource,
+};
 
-use crate::client::DecodedCell;
-use crate::errors::MySQLError;
+use crate::client::{DecodedCell, DecodedResultSet, MySQLClientCore};
+use crate::errors::{MySQLError, MySQLErrorKind};
 
 /// Default initial byte capacity (`64 KiB`) when opening a MySQL `VTBARROW` stream writer.
 pub const DEFAULT_MYSQL_ARROW_SHM_CAPACITY: usize = 64 * 1024;
@@ -929,6 +937,284 @@ pub fn decode_arrow_ipc_to_mysql_rows(
     Ok((target_cols, out_rows))
 }
 
+/// Map a [`MySQLError`] onto a canonical [`TransportError`] without panicking.
+#[must_use]
+pub fn mysql_error_to_transport(err: MySQLError) -> TransportError {
+    match err.kind {
+        MySQLErrorKind::QueryCancelled => TransportError::Cancelled,
+        MySQLErrorKind::ImproperConfiguration | MySQLErrorKind::DataError => {
+            TransportError::InvalidConfig(err.message)
+        }
+        MySQLErrorKind::ConnectionFailure => {
+            let lower = err.message.to_ascii_lowercase();
+            if matches!(err.errno, Some(2006 | 2013))
+                || lower.contains("closed")
+                || lower.contains("disconnected")
+                || lower.contains("gone away")
+                || lower.contains("eof")
+            {
+                TransportError::Closed
+            } else {
+                TransportError::Io(std::io::Error::other(err.message))
+            }
+        }
+        MySQLErrorKind::IntegrityError
+        | MySQLErrorKind::SerializationFailure
+        | MySQLErrorKind::ProgrammingError
+        | MySQLErrorKind::OperationalError
+        | MySQLErrorKind::NotFound => TransportError::Io(std::io::Error::other(err.message)),
+    }
+}
+
+/// Out-of-band MySQL query cancellation handle implementing [`CancelHandle`].
+///
+/// Marks cancellation atomically and, when bound to a [`MySQLClientCore`] connection ID, dispatches
+/// `KILL QUERY <conn_id>` over a dedicated control connection.
+#[derive(Clone)]
+pub struct MySQLCancelHandle {
+    core: Option<Arc<MySQLClientCore>>,
+    conn_id: u32,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl std::fmt::Debug for MySQLCancelHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MySQLCancelHandle")
+            .field("conn_id", &self.conn_id)
+            .field("has_core", &self.core.is_some())
+            .field("cancelled", &self.is_cancelled())
+            .finish()
+    }
+}
+
+impl MySQLCancelHandle {
+    /// Construct a handle targeting `conn_id` on `core` (`KILL QUERY <conn_id>`).
+    #[must_use]
+    pub fn for_connection(core: Arc<MySQLClientCore>, conn_id: u32) -> Self {
+        Self {
+            core: Some(core),
+            conn_id,
+            cancelled: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// Construct a local cancellation handle without a live control connection.
+    #[must_use]
+    pub fn local() -> Self {
+        Self {
+            core: None,
+            conn_id: 0,
+            cancelled: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// Return `true` after cancellation has been signaled.
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+
+    fn cancelled_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.cancelled)
+    }
+}
+
+impl CancelHandle for MySQLCancelHandle {
+    fn cancel(&self) -> BoxFuture<'_, Result<(), TransportError>> {
+        self.cancelled.store(true, Ordering::SeqCst);
+        let core = self.core.clone();
+        let conn_id = self.conn_id;
+        Box::pin(async move {
+            if let Some(core) = core
+                && conn_id != 0
+            {
+                core.cancel_query_by_id(conn_id)
+                    .await
+                    .map(|_| ())
+                    .map_err(mysql_error_to_transport)?;
+            }
+            Ok(())
+        })
+    }
+}
+
+enum MySQLArrowStreamInner {
+    Channel(ChannelArrowStreamSource),
+    ChunkedRows {
+        kinds: Vec<ArrowColKind>,
+        rows: Vec<Vec<DecodedCell>>,
+        offset: usize,
+        batch_size: usize,
+        cancelled: Option<Arc<AtomicBool>>,
+        exhausted: bool,
+    },
+    Batches(VecArrowStreamSource),
+}
+
+/// Pure-Rust [`ArrowStreamSource`] streaming chunked Arrow [`RecordBatch`]es for MySQL and MariaDB.
+pub struct MySQLArrowStream {
+    schema: SchemaRef,
+    cancel: Option<Arc<dyn CancelHandle>>,
+    inner: MySQLArrowStreamInner,
+}
+
+impl std::fmt::Debug for MySQLArrowStream {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let kind = match &self.inner {
+            MySQLArrowStreamInner::Channel(_) => "channel",
+            MySQLArrowStreamInner::ChunkedRows { .. } => "chunked_rows",
+            MySQLArrowStreamInner::Batches(_) => "batches",
+        };
+        f.debug_struct("MySQLArrowStream")
+            .field("kind", &kind)
+            .field("columns", &self.schema.fields().len())
+            .field("has_cancel", &self.cancel.is_some())
+            .finish()
+    }
+}
+
+impl MySQLArrowStream {
+    /// Create a bounded-channel [`MySQLArrowStream`] paired with an optional [`CancelHandle`].
+    #[must_use]
+    pub fn from_channel(
+        schema: SchemaRef,
+        rx: mpsc::Receiver<Result<RecordBatch, TransportError>>,
+        cancel: Option<Arc<dyn CancelHandle>>,
+    ) -> Self {
+        let source = ChannelArrowStreamSource::new(Arc::clone(&schema), rx, None);
+        Self {
+            schema,
+            cancel,
+            inner: MySQLArrowStreamInner::Channel(source),
+        }
+    }
+
+    /// Create a [`MySQLArrowStream`] over pre-built [`RecordBatch`]es, preserving `schema()` even
+    /// when `batches` is empty.
+    #[must_use]
+    pub fn from_batches(
+        schema: SchemaRef,
+        batches: Vec<RecordBatch>,
+        cancel: Option<Arc<dyn CancelHandle>>,
+    ) -> Self {
+        let source = VecArrowStreamSource::new(Arc::clone(&schema), batches);
+        Self {
+            schema,
+            cancel,
+            inner: MySQLArrowStreamInner::Batches(source),
+        }
+    }
+
+    /// Create an incrementally chunked [`MySQLArrowStream`] from decoded MySQL `columns` and
+    /// `rows`, preserving the declared schema when `rows` is empty.
+    #[must_use]
+    pub fn from_rows(
+        columns: &[(String, u8)],
+        rows: Vec<Vec<DecodedCell>>,
+        batch_size: usize,
+        cancel: Option<Arc<dyn CancelHandle>>,
+    ) -> Self {
+        let (schema, kinds) = infer_result_set_schema(columns, &rows);
+        Self {
+            schema,
+            cancel,
+            inner: MySQLArrowStreamInner::ChunkedRows {
+                kinds,
+                rows,
+                offset: 0,
+                batch_size: batch_size.max(1),
+                cancelled: None,
+                exhausted: false,
+            },
+        }
+    }
+
+    /// Create an incrementally chunked [`MySQLArrowStream`] from a [`DecodedResultSet`].
+    #[must_use]
+    pub fn from_result_set(
+        result_set: DecodedResultSet,
+        batch_size: usize,
+        cancel: Option<Arc<dyn CancelHandle>>,
+    ) -> Self {
+        Self::from_rows(&result_set.columns, result_set.rows, batch_size, cancel)
+    }
+
+    /// Pair this stream with a [`MySQLCancelHandle`] so out-of-band `cancel()` signals abort
+    /// subsequent chunk pulls with [`TransportError::Cancelled`].
+    #[must_use]
+    pub fn with_mysql_cancel(mut self, handle: MySQLCancelHandle) -> Self {
+        if let MySQLArrowStreamInner::ChunkedRows { cancelled, .. } = &mut self.inner {
+            *cancelled = Some(handle.cancelled_flag());
+        }
+        self.cancel = Some(Arc::new(handle));
+        self
+    }
+
+    /// Attach or replace the stream's out-of-band [`CancelHandle`].
+    #[must_use]
+    pub fn with_cancel(mut self, cancel: Arc<dyn CancelHandle>) -> Self {
+        self.cancel = Some(cancel);
+        self
+    }
+}
+
+impl ArrowStreamSource for MySQLArrowStream {
+    fn schema(&self) -> SchemaRef {
+        Arc::clone(&self.schema)
+    }
+
+    fn poll_next_batch(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<RecordBatch, TransportError>>> {
+        let schema = Arc::clone(&self.schema);
+        match &mut self.inner {
+            MySQLArrowStreamInner::Channel(source) => Pin::new(source).poll_next_batch(cx),
+            MySQLArrowStreamInner::Batches(source) => Pin::new(source).poll_next_batch(cx),
+            MySQLArrowStreamInner::ChunkedRows {
+                kinds,
+                rows,
+                offset,
+                batch_size,
+                cancelled,
+                exhausted,
+            } => {
+                if *exhausted {
+                    return Poll::Ready(None);
+                }
+                if cancelled
+                    .as_ref()
+                    .is_some_and(|flag| flag.load(Ordering::Acquire))
+                {
+                    *exhausted = true;
+                    return Poll::Ready(Some(Err(TransportError::Cancelled)));
+                }
+                if *offset >= rows.len() {
+                    *exhausted = true;
+                    return Poll::Ready(None);
+                }
+                let end = (*offset).saturating_add(*batch_size).min(rows.len());
+                let chunk = &rows[*offset..end];
+                *offset = end;
+                if *offset >= rows.len() {
+                    *exhausted = true;
+                }
+                match build_record_batch(&schema, kinds, chunk) {
+                    Ok(batch) => Poll::Ready(Some(Ok(batch))),
+                    Err(err) => {
+                        *exhausted = true;
+                        Poll::Ready(Some(Err(mysql_error_to_transport(err))))
+                    }
+                }
+            }
+        }
+    }
+
+    fn cancel_handle(&self) -> Option<Arc<dyn CancelHandle>> {
+        self.cancel.as_ref().map(Arc::clone)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use vertebra_db::arrow_shm::ShmArrowFrameHeader;
@@ -1012,5 +1298,146 @@ mod tests {
         assert_eq!(decoded_rows[0][9], Value::Bytes(b"alpha".to_vec()));
         assert_eq!(decoded_rows[1][1], Value::NULL);
         assert_eq!(decoded_rows[1][9], Value::Bytes(b"beta".to_vec()));
+    }
+
+    fn assert_mysql_stream_send_unpin<T: ArrowStreamSource + Send + Unpin>() {}
+
+    #[tokio::test]
+    async fn mysql_arrow_stream_multi_batch_zero_row_and_cancel() {
+        use vertebra_db::ArrowStreamSourceExt;
+
+        assert_mysql_stream_send_unpin::<MySQLArrowStream>();
+
+        let columns = vec![
+            ("id".to_string(), ColumnType::MYSQL_TYPE_LONGLONG as u8),
+            ("label".to_string(), ColumnType::MYSQL_TYPE_VAR_STRING as u8),
+        ];
+        let rows = vec![
+            vec![DecodedCell::Int(1), DecodedCell::Text("one".to_string())],
+            vec![DecodedCell::Int(2), DecodedCell::Null],
+            vec![DecodedCell::Int(3), DecodedCell::Text("three".to_string())],
+        ];
+
+        let mut stream = MySQLArrowStream::from_rows(&columns, rows.clone(), 2, None);
+        let schema = stream.schema();
+        assert_eq!(schema.fields().len(), 2);
+        assert_eq!(schema.field(0).name(), "id");
+        assert_eq!(schema.field(0).data_type(), &DataType::Int64);
+        assert_eq!(schema.field(1).name(), "label");
+        assert_eq!(schema.field(1).data_type(), &DataType::Utf8);
+
+        let b1 = stream.next_batch().await.expect("batch 1").expect("ok");
+        assert_eq!(b1.num_rows(), 2);
+        let b2 = stream.next_batch().await.expect("batch 2").expect("ok");
+        assert_eq!(b2.num_rows(), 1);
+        assert!(stream.next_batch().await.is_none());
+        assert!(stream.next_batch().await.is_none());
+
+        // Zero-row result preserves declared schema.
+        let mut empty = MySQLArrowStream::from_rows(&columns, Vec::new(), 4, None);
+        assert_eq!(empty.schema(), schema);
+        assert!(empty.next_batch().await.is_none());
+        assert_eq!(empty.schema(), schema);
+
+        // MySQLCancelHandle interrupts streaming cleanly with Cancelled.
+        let cancel_handle = MySQLCancelHandle::local();
+        let mut cancel_stream = MySQLArrowStream::from_rows(&columns, rows, 1, None)
+            .with_mysql_cancel(cancel_handle.clone());
+        assert_eq!(
+            cancel_stream
+                .next_batch()
+                .await
+                .unwrap()
+                .unwrap()
+                .num_rows(),
+            1
+        );
+        cancel_stream
+            .cancel_handle()
+            .expect("cancel handle")
+            .cancel()
+            .await
+            .expect("cancel ok");
+        assert!(cancel_handle.is_cancelled());
+        let err = cancel_stream.next_batch().await.unwrap().unwrap_err();
+        assert!(matches!(err, TransportError::Cancelled));
+        assert_eq!(err.sqlstate(), Some("57014"));
+        assert!(cancel_stream.next_batch().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn mysql_arrow_stream_channel_and_error_mapping() {
+        use vertebra_db::ArrowStreamSourceExt;
+
+        let columns = vec![
+            ("id".to_string(), ColumnType::MYSQL_TYPE_LONGLONG as u8),
+            ("label".to_string(), ColumnType::MYSQL_TYPE_VAR_STRING as u8),
+        ];
+        let rows = vec![vec![
+            DecodedCell::Int(42),
+            DecodedCell::Text("mysql".to_string()),
+        ]];
+        let (schema, kinds) = infer_result_set_schema(&columns, &rows);
+        let batch = build_record_batch(&schema, &kinds, &rows).unwrap();
+        let cancel_handle = MySQLCancelHandle::local();
+
+        let (tx, rx) = mpsc::channel(2);
+        tx.send(Ok(batch)).await.unwrap();
+        tx.send(Err(mysql_error_to_transport(
+            MySQLError::from_server_error(1317, Some("70100"), "Query execution was interrupted"),
+        )))
+        .await
+        .unwrap();
+        drop(tx);
+
+        let mut stream: Box<dyn ArrowStreamSource> = Box::new(MySQLArrowStream::from_channel(
+            Arc::clone(&schema),
+            rx,
+            Some(Arc::new(cancel_handle.clone())),
+        ));
+        assert_eq!(stream.schema(), schema);
+        stream
+            .cancel_handle()
+            .expect("cancel handle")
+            .cancel()
+            .await
+            .unwrap();
+        assert!(cancel_handle.is_cancelled());
+
+        assert_eq!(stream.next_batch().await.unwrap().unwrap().num_rows(), 1);
+        assert!(matches!(
+            stream.next_batch().await.unwrap().unwrap_err(),
+            TransportError::Cancelled
+        ));
+        assert!(stream.next_batch().await.is_none());
+
+        assert!(matches!(
+            mysql_error_to_transport(MySQLError::cancelled("cancelled")),
+            TransportError::Cancelled
+        ));
+        assert!(matches!(
+            mysql_error_to_transport(MySQLError::from_server_error(
+                2006,
+                Some("08S01"),
+                "MySQL server has gone away"
+            )),
+            TransportError::Closed
+        ));
+        assert!(matches!(
+            mysql_error_to_transport(MySQLError::connection("connection refused")),
+            TransportError::Io(_)
+        ));
+        assert!(matches!(
+            mysql_error_to_transport(MySQLError::data("data truncated")),
+            TransportError::InvalidConfig(_)
+        ));
+        assert!(matches!(
+            mysql_error_to_transport(MySQLError::config("invalid dsn")),
+            TransportError::InvalidConfig(_)
+        ));
+        assert!(matches!(
+            mysql_error_to_transport(MySQLError::protocol("RecordBatch schema error")),
+            TransportError::Io(_)
+        ));
     }
 }

@@ -10,6 +10,11 @@ pub mod errors;
 mod py_client;
 pub mod rw_tx;
 
+pub use crate::arrow_ipc::{
+    DEFAULT_SPANNER_ARROW_BATCH_ROWS, SpannerArrowStream, spanner_error_to_transport,
+    spanner_rows_to_record_batch, spanner_schema_to_arrow,
+};
+
 #[cfg(feature = "pyo3")]
 use pyo3::prelude::*;
 

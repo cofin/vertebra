@@ -7243,6 +7243,7 @@ dependencies = [
  "url",
  "vertebra-core",
  "vertebra-db",
+ "vertebra-test-support",
 ]
 
 [[package]]
@@ -7355,6 +7356,7 @@ dependencies = [
  "url",
  "vertebra-core",
  "vertebra-db",
+ "vertebra-test-support",
 ]
 
 [[package]]

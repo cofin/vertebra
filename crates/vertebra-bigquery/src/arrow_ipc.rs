@@ -1,19 +1,32 @@
-//! BigQuery Storage Read/Write shared-memory `VTBARROW` IPC writers and Arrow frame planners.
+//! BigQuery Storage Read/Write shared-memory `VTBARROW` IPC writers, Arrow frame planners,
+//! and pure-Rust [`BigQueryArrowStream`] streaming source.
 
+use std::collections::VecDeque;
+use std::io;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 
+use arrow_array::RecordBatch;
 use arrow_ipc::writer::StreamWriter;
+use arrow_schema::{Schema, SchemaRef};
 use bytes::Bytes;
 use google_cloud_bigquery::model as bq_model;
+use tokio::sync::mpsc;
 use vertebra_core::shm::ShmRegion;
 use vertebra_db::arrow_ffi::{
-    ArrowFfiInput, decode_arrow_ipc_stream_guarded, project_record_batch,
+    ArrowFfiInput, decode_arrow_ipc_stream_guarded, project_record_batch, read_ipc_meta_header,
     record_batch_logical_memory_size, resolve_column_indices, unpack_dictionary_batch,
 };
 use vertebra_db::arrow_shm::next_shm_name;
 use vertebra_db::arrow_shm::{
     ARROW_IPC_EOS_MARKER, IpcDataFrameKind, SHM_ARROW_MAGIC, ShmArrowFrameHeader,
     ShmArrowStreamWriter, parse_ipc_stream_frames,
+};
+use vertebra_db::gcp::gax_error_info;
+use vertebra_db::{
+    ArrowStreamSource, CancelHandle, CancelSignal, ChannelArrowStreamSource, TransportError,
+    poll_channel_with_cancel, wrap_cancel_with_signal,
 };
 
 use crate::client::BigQueryError;
@@ -341,13 +354,355 @@ impl ArrowAppendPlan {
     }
 }
 
+/// Convert a [`BigQueryError`] into an engine-neutral [`TransportError`].
+pub fn bigquery_error_to_transport(err: BigQueryError) -> TransportError {
+    match err {
+        BigQueryError::Api {
+            status,
+            message,
+            canonical_status,
+            ..
+        } => {
+            if status == 499
+                || canonical_status
+                    .as_deref()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("CANCELLED"))
+            {
+                return TransportError::Cancelled;
+            }
+            if status == 504
+                || canonical_status
+                    .as_deref()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("DEADLINE_EXCEEDED"))
+            {
+                return TransportError::Io(io::Error::new(io::ErrorKind::TimedOut, message));
+            }
+            if status == 400
+                || canonical_status
+                    .as_deref()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("INVALID_ARGUMENT"))
+            {
+                return TransportError::InvalidConfig(message);
+            }
+            TransportError::Io(io::Error::other(format!(
+                "BigQuery API error (HTTP {status}): {message}"
+            )))
+        }
+        BigQueryError::Client(gax_err) => {
+            let info = gax_error_info(&gax_err);
+            match info.code {
+                1 => TransportError::Cancelled,
+                3 => TransportError::InvalidConfig(info.message),
+                4 => TransportError::Io(io::Error::new(io::ErrorKind::TimedOut, info.message)),
+                14 => {
+                    TransportError::Io(io::Error::new(io::ErrorKind::ConnectionReset, info.message))
+                }
+                _ => TransportError::Io(io::Error::other(info.message)),
+            }
+        }
+        BigQueryError::InvalidArgument(msg) => {
+            if msg == "BigQuery client is closed" {
+                TransportError::Closed
+            } else {
+                TransportError::InvalidConfig(msg)
+            }
+        }
+        BigQueryError::RowErrors(rows) => TransportError::InvalidConfig(format!(
+            "BigQuery Storage Write rejected {} row(s)",
+            rows.len()
+        )),
+        BigQueryError::Auth(msg)
+        | BigQueryError::Http(msg)
+        | BigQueryError::Shm(msg)
+        | BigQueryError::AppendVerification(msg) => TransportError::Io(io::Error::other(msg)),
+    }
+}
+
+fn strip_trailing_eos(bytes: &[u8]) -> &[u8] {
+    if bytes.len() >= ARROW_IPC_EOS_MARKER.len()
+        && bytes[bytes.len() - ARROW_IPC_EOS_MARKER.len()..] == ARROW_IPC_EOS_MARKER
+    {
+        &bytes[..bytes.len() - ARROW_IPC_EOS_MARKER.len()]
+    } else {
+        bytes
+    }
+}
+
+fn pad_frame_to_8(bytes: &[u8]) -> Result<Vec<u8>, TransportError> {
+    let padded_len = bytes.len().checked_add(7).map(|n| n & !7).ok_or_else(|| {
+        TransportError::InvalidConfig("Arrow IPC frame size overflow".to_string())
+    })?;
+    let mut out = Vec::with_capacity(padded_len);
+    out.extend_from_slice(bytes);
+    out.resize(padded_len, 0);
+    Ok(out)
+}
+
+fn encode_schema_frame(schema: &Schema) -> Result<Vec<u8>, TransportError> {
+    let mut writer = StreamWriter::try_new(Vec::new(), schema).map_err(|err| {
+        TransportError::InvalidConfig(format!("failed to encode BigQuery Arrow schema: {err}"))
+    })?;
+    let frame = std::mem::take(writer.get_mut());
+    pad_frame_to_8(strip_trailing_eos(&frame))
+}
+
+fn decode_bigquery_schema_frame(
+    schema_bytes: Bytes,
+) -> Result<(SchemaRef, Vec<u8>), TransportError> {
+    let stripped = strip_vtbarrow_frame(schema_bytes).map_err(bigquery_error_to_transport)?;
+    let raw = strip_trailing_eos(&stripped);
+    if raw.is_empty() {
+        return Err(TransportError::InvalidConfig(
+            "BigQuery Arrow schema payload must not be empty".to_string(),
+        ));
+    }
+    let schema_frame = pad_frame_to_8(raw)?;
+    let mut probe = Vec::with_capacity(schema_frame.len() + ARROW_IPC_EOS_MARKER.len());
+    probe.extend_from_slice(&schema_frame);
+    probe.extend_from_slice(&ARROW_IPC_EOS_MARKER);
+    let (schema, _, _) =
+        decode_arrow_ipc_stream_guarded(&probe, None).map_err(TransportError::InvalidConfig)?;
+    Ok((schema, schema_frame))
+}
+
+fn schemas_compatible(expected: &Schema, actual: &Schema) -> bool {
+    if expected.fields().len() != actual.fields().len() {
+        return false;
+    }
+    expected
+        .fields()
+        .iter()
+        .zip(actual.fields().iter())
+        .all(|(lhs, rhs)| lhs.data_type() == rhs.data_type())
+}
+
+fn chunk_starts_with_schema(bytes: &[u8]) -> Result<bool, TransportError> {
+    let (meta_start, meta_len) =
+        read_ipc_meta_header(bytes, 0).map_err(TransportError::InvalidConfig)?;
+    if meta_len == 0 {
+        return Ok(false);
+    }
+    let msg = arrow_ipc::root_as_message(&bytes[meta_start..meta_start + meta_len])
+        .map_err(|e| TransportError::InvalidConfig(format!("invalid Arrow IPC header: {e:?}")))?;
+    Ok(msg.header_type() == arrow_ipc::MessageHeader::Schema)
+}
+
+enum BigQueryArrowStreamInner {
+    Channel(ChannelArrowStreamSource),
+    RawIpc {
+        schema_frame: Vec<u8>,
+        chunks: VecDeque<Bytes>,
+        pending: VecDeque<RecordBatch>,
+    },
+}
+
+/// Pure-Rust [`ArrowStreamSource`] for Google Cloud BigQuery Storage Read batches and Arrow IPC
+/// streams, paired with an optional out-of-band [`CancelHandle`].
+pub struct BigQueryArrowStream {
+    schema: SchemaRef,
+    inner: BigQueryArrowStreamInner,
+    cancel_signal: Arc<CancelSignal>,
+    cancel: Option<Arc<dyn CancelHandle>>,
+    exhausted: bool,
+}
+
+const _: fn() = || {
+    fn assert_stream<T: ArrowStreamSource + Send + Unpin>() {}
+    assert_stream::<BigQueryArrowStream>();
+};
+
+impl BigQueryArrowStream {
+    /// Wrap a bounded [`mpsc::Receiver`] carrying decoded [`RecordBatch`] values (the streaming
+    /// seam populated by BigQuery Storage Read workers).
+    #[must_use]
+    pub fn from_channel(
+        schema: SchemaRef,
+        rx: mpsc::Receiver<Result<RecordBatch, TransportError>>,
+        cancel: Option<Arc<dyn CancelHandle>>,
+    ) -> Self {
+        let cancel_signal = Arc::new(CancelSignal::new());
+        let wrapped = wrap_cancel_with_signal(&cancel_signal, cancel);
+        Self {
+            schema: Arc::clone(&schema),
+            inner: BigQueryArrowStreamInner::Channel(ChannelArrowStreamSource::new(
+                schema, rx, None,
+            )),
+            cancel_signal,
+            cancel: wrapped,
+            exhausted: false,
+        }
+    }
+
+    /// Construct a lazy streaming decoder from a Storage Read `serialized_schema` frame and raw
+    /// `serialized_record_batch` (or complete IPC / `VTBARROW`) chunks.
+    pub fn from_storage_read_chunks(
+        schema_bytes: Bytes,
+        chunks: impl IntoIterator<Item = Bytes>,
+        cancel: Option<Arc<dyn CancelHandle>>,
+    ) -> Result<Self, TransportError> {
+        let (schema, schema_frame) = decode_bigquery_schema_frame(schema_bytes)?;
+        let cancel_signal = Arc::new(CancelSignal::new());
+        let wrapped = wrap_cancel_with_signal(&cancel_signal, cancel);
+        Ok(Self {
+            schema,
+            inner: BigQueryArrowStreamInner::RawIpc {
+                schema_frame,
+                chunks: chunks.into_iter().collect(),
+                pending: VecDeque::new(),
+            },
+            cancel_signal,
+            cancel: wrapped,
+            exhausted: false,
+        })
+    }
+
+    /// Construct a lazy streaming decoder from one or more complete Arrow IPC (or `VTBARROW`)
+    /// chunks, preserving `fallback_schema` when all chunks are empty.
+    pub fn from_ipc_chunks(
+        chunks: impl IntoIterator<Item = Bytes>,
+        fallback_schema: Option<SchemaRef>,
+        cancel: Option<Arc<dyn CancelHandle>>,
+    ) -> Result<Self, TransportError> {
+        let queue: VecDeque<Bytes> = chunks.into_iter().collect();
+        let (schema, schema_frame) = if let Some(schema) = fallback_schema {
+            let frame = encode_schema_frame(schema.as_ref())?;
+            (schema, frame)
+        } else {
+            let first = queue
+                .iter()
+                .find(|c| !c.is_empty())
+                .cloned()
+                .ok_or_else(|| {
+                    TransportError::InvalidConfig(
+                        "BigQueryArrowStream requires a schema when no IPC chunks are provided"
+                            .to_string(),
+                    )
+                })?;
+            let stripped = strip_vtbarrow_frame(first).map_err(bigquery_error_to_transport)?;
+            let parsed =
+                parse_ipc_stream_frames(&stripped).map_err(TransportError::InvalidConfig)?;
+            decode_bigquery_schema_frame(stripped.slice(parsed.schema_range))?
+        };
+        let cancel_signal = Arc::new(CancelSignal::new());
+        let wrapped = wrap_cancel_with_signal(&cancel_signal, cancel);
+        Ok(Self {
+            schema,
+            inner: BigQueryArrowStreamInner::RawIpc {
+                schema_frame,
+                chunks: queue,
+                pending: VecDeque::new(),
+            },
+            cancel_signal,
+            cancel: wrapped,
+            exhausted: false,
+        })
+    }
+
+    /// Attach or replace the out-of-band [`CancelHandle`] paired with this stream.
+    #[must_use]
+    pub fn with_cancel(mut self, cancel: Arc<dyn CancelHandle>) -> Self {
+        self.cancel = wrap_cancel_with_signal(&self.cancel_signal, Some(cancel));
+        self
+    }
+
+    fn decode_raw_chunk(
+        schema: &Schema,
+        schema_frame: &[u8],
+        chunk: Bytes,
+    ) -> Result<Vec<RecordBatch>, TransportError> {
+        let stripped = strip_vtbarrow_frame(chunk).map_err(bigquery_error_to_transport)?;
+        let raw = strip_trailing_eos(&stripped);
+        if raw.is_empty() {
+            return Ok(Vec::new());
+        }
+        if chunk_starts_with_schema(raw)? {
+            let (chunk_schema, batches, _) = decode_arrow_ipc_stream_guarded(raw, None)
+                .map_err(TransportError::InvalidConfig)?;
+            if !schemas_compatible(schema, chunk_schema.as_ref()) {
+                return Err(TransportError::InvalidConfig(format!(
+                    "BigQuery Arrow IPC chunk schema mismatch: expected {} field(s), got {} field(s)",
+                    schema.fields().len(),
+                    chunk_schema.fields().len()
+                )));
+            }
+            return Ok(batches);
+        }
+
+        let padded_chunk = pad_frame_to_8(raw)?;
+        let mut combined = Vec::with_capacity(
+            schema_frame
+                .len()
+                .saturating_add(padded_chunk.len())
+                .saturating_add(ARROW_IPC_EOS_MARKER.len()),
+        );
+        combined.extend_from_slice(schema_frame);
+        combined.extend_from_slice(&padded_chunk);
+        combined.extend_from_slice(&ARROW_IPC_EOS_MARKER);
+        let (_, batches, _) = decode_arrow_ipc_stream_guarded(&combined, None)
+            .map_err(TransportError::InvalidConfig)?;
+        Ok(batches)
+    }
+}
+
+impl ArrowStreamSource for BigQueryArrowStream {
+    fn schema(&self) -> SchemaRef {
+        Arc::clone(&self.schema)
+    }
+
+    fn poll_next_batch(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<RecordBatch, TransportError>>> {
+        let this = self.get_mut();
+        if this.exhausted {
+            return Poll::Ready(None);
+        }
+        if this.cancel_signal.is_cancelled() {
+            this.exhausted = true;
+            return Poll::Ready(Some(Err(TransportError::Cancelled)));
+        }
+
+        match &mut this.inner {
+            BigQueryArrowStreamInner::Channel(channel) => {
+                poll_channel_with_cancel(channel, &this.cancel_signal, &mut this.exhausted, cx)
+            }
+            BigQueryArrowStreamInner::RawIpc {
+                schema_frame,
+                chunks,
+                pending,
+            } => loop {
+                if let Some(batch) = pending.pop_front() {
+                    return Poll::Ready(Some(Ok(batch)));
+                }
+                let Some(chunk) = chunks.pop_front() else {
+                    this.exhausted = true;
+                    return Poll::Ready(None);
+                };
+                match Self::decode_raw_chunk(this.schema.as_ref(), schema_frame, chunk) {
+                    Ok(batches) => pending.extend(batches),
+                    Err(err) => {
+                        this.exhausted = true;
+                        return Poll::Ready(Some(Err(err)));
+                    }
+                }
+            },
+        }
+    }
+
+    fn cancel_handle(&self) -> Option<Arc<dyn CancelHandle>> {
+        self.cancel.as_ref().map(Arc::clone)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::Cursor;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     use arrow_array::{Array, DictionaryArray, Int32Array, Int64Array, RecordBatch, StringArray};
     use arrow_ipc::reader::StreamReader;
     use arrow_schema::{DataType, Field, Schema};
+    use vertebra_db::BoxFuture;
     use vertebra_db::arrow_shm::ARROW_IPC_EOS_MARKER;
 
     use super::*;
@@ -459,5 +814,324 @@ mod tests {
         assert_eq!(mixed_plan.requests[1].row_count, 3);
         assert_eq!(mixed_plan.requests[1].offset, Some(2));
         assert_eq!(mixed_plan.total_rows(), 5);
+    }
+
+    struct FlagCancel {
+        fired: Arc<AtomicBool>,
+    }
+
+    impl CancelHandle for FlagCancel {
+        fn cancel(&self) -> BoxFuture<'_, Result<(), TransportError>> {
+            self.fired.store(true, Ordering::SeqCst);
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    fn sample_bq_schema() -> SchemaRef {
+        Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("name", DataType::Utf8, true),
+        ]))
+    }
+
+    fn sample_bq_batch(schema: &SchemaRef, ids: &[i64], names: &[Option<&str>]) -> RecordBatch {
+        RecordBatch::try_new(
+            Arc::clone(schema),
+            vec![
+                Arc::new(Int64Array::from(ids.to_vec())),
+                Arc::new(StringArray::from(names.to_vec())),
+            ],
+        )
+        .expect("batch")
+    }
+
+    fn encode_ipc_stream(schema: &Schema, batches: &[RecordBatch]) -> Bytes {
+        let mut writer = StreamWriter::try_new(Vec::new(), schema).expect("writer");
+        for batch in batches {
+            writer.write(batch).expect("write");
+        }
+        writer.finish().expect("finish");
+        Bytes::from(writer.into_inner().expect("inner"))
+    }
+
+    #[tokio::test]
+    async fn bigquery_arrow_stream_decodes_multi_batch_storage_read_and_ipc_chunks() {
+        use vertebra_db::ArrowStreamSourceExt as _;
+
+        let schema = sample_bq_schema();
+        let b1 = sample_bq_batch(&schema, &[1, 2], &[Some("a"), None]);
+        let b2 = sample_bq_batch(&schema, &[3, 4, 5], &[Some("c"), Some("d"), Some("e")]);
+
+        // Storage Read style: separate schema frame + bare RecordBatch frames.
+        let combined = encode_ipc_stream(schema.as_ref(), &[b1.clone(), b2.clone()]);
+        let plan = ArrowAppendPlan::build_bytes(combined.clone(), BigQueryWriteMode::Default)
+            .expect("plan");
+        assert_eq!(plan.requests.len(), 2);
+
+        let mut sr_stream = BigQueryArrowStream::from_storage_read_chunks(
+            plan.schema.clone(),
+            vec![
+                plan.requests[0].record_batch.clone(),
+                plan.requests[1].record_batch.clone(),
+            ],
+            None,
+        )
+        .expect("storage read stream");
+        assert_eq!(sr_stream.schema(), schema);
+        assert!(sr_stream.cancel_handle().is_none());
+
+        let first = sr_stream.next_batch().await.expect("b1").expect("ok");
+        let second = sr_stream.next_batch().await.expect("b2").expect("ok");
+        assert_eq!(first.num_rows(), 2);
+        assert_eq!(second.num_rows(), 3);
+        assert!(sr_stream.next_batch().await.is_none());
+        assert!(sr_stream.next_batch().await.is_none());
+
+        // Complete IPC stream chunks including a VTBARROW-framed chunk.
+        let ipc1 = encode_ipc_stream(schema.as_ref(), std::slice::from_ref(&b1));
+        let ipc2 = encode_ipc_stream(schema.as_ref(), std::slice::from_ref(&b2));
+        let mut vtbarrow = Vec::with_capacity(ShmArrowFrameHeader::SIZE + ipc2.len());
+        vtbarrow.extend_from_slice(
+            &ShmArrowFrameHeader {
+                magic: *SHM_ARROW_MAGIC,
+                byte_len: ipc2.len() as u64,
+            }
+            .to_bytes(),
+        );
+        vtbarrow.extend_from_slice(&ipc2);
+
+        let mut ipc_stream =
+            BigQueryArrowStream::from_ipc_chunks(vec![ipc1, Bytes::from(vtbarrow)], None, None)
+                .expect("ipc stream");
+        assert_eq!(ipc_stream.schema(), schema);
+        let mut total_rows = 0usize;
+        while let Some(batch) = ipc_stream.next_batch().await {
+            total_rows += batch.expect("batch").num_rows();
+        }
+        assert_eq!(total_rows, 5);
+
+        // Channel-backed stream seam.
+        let (tx, rx) = mpsc::channel(2);
+        tx.send(Ok(b1)).await.expect("send b1");
+        tx.send(Ok(b2)).await.expect("send b2");
+        drop(tx);
+        let mut chan_stream = BigQueryArrowStream::from_channel(Arc::clone(&schema), rx, None);
+        assert_eq!(chan_stream.schema(), schema);
+        assert_eq!(
+            chan_stream
+                .next_batch()
+                .await
+                .expect("b1")
+                .expect("ok")
+                .num_rows(),
+            2
+        );
+        assert_eq!(
+            chan_stream
+                .next_batch()
+                .await
+                .expect("b2")
+                .expect("ok")
+                .num_rows(),
+            3
+        );
+        assert!(chan_stream.next_batch().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn bigquery_arrow_stream_zero_row_preserves_schema() {
+        use vertebra_db::ArrowStreamSourceExt as _;
+
+        let schema = sample_bq_schema();
+        let schema_only_ipc = encode_ipc_stream(schema.as_ref(), &[]);
+        let parsed = parse_ipc_stream_frames(&schema_only_ipc).expect("parse");
+        let schema_frame = schema_only_ipc.slice(parsed.schema_range);
+
+        let mut empty_sr =
+            BigQueryArrowStream::from_storage_read_chunks(schema_frame, Vec::new(), None)
+                .expect("empty storage read stream");
+        assert_eq!(empty_sr.schema(), schema);
+        assert!(empty_sr.next_batch().await.is_none());
+
+        let mut empty_ipc = BigQueryArrowStream::from_ipc_chunks(vec![schema_only_ipc], None, None)
+            .expect("schema-only ipc");
+        assert_eq!(empty_ipc.schema(), schema);
+        assert!(empty_ipc.next_batch().await.is_none());
+
+        let mut empty_fallback =
+            BigQueryArrowStream::from_ipc_chunks(Vec::new(), Some(Arc::clone(&schema)), None)
+                .expect("fallback schema");
+        assert_eq!(empty_fallback.schema(), schema);
+        assert!(empty_fallback.next_batch().await.is_none());
+
+        let (tx, rx) = mpsc::channel(1);
+        drop(tx);
+        let mut empty_chan = BigQueryArrowStream::from_channel(Arc::clone(&schema), rx, None);
+        assert_eq!(empty_chan.schema(), schema);
+        assert!(empty_chan.next_batch().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn bigquery_arrow_stream_rejects_invalid_payloads_and_maps_errors() {
+        use vertebra_db::ArrowStreamSourceExt as _;
+
+        let schema = sample_bq_schema();
+        let schema_only = encode_ipc_stream(schema.as_ref(), &[]);
+
+        assert!(matches!(
+            BigQueryArrowStream::from_storage_read_chunks(Bytes::new(), Vec::new(), None),
+            Err(TransportError::InvalidConfig(_))
+        ));
+        assert!(matches!(
+            BigQueryArrowStream::from_storage_read_chunks(
+                Bytes::from_static(b"\xff\xff\xff"),
+                Vec::new(),
+                None,
+            ),
+            Err(TransportError::InvalidConfig(_))
+        ));
+        assert!(matches!(
+            BigQueryArrowStream::from_ipc_chunks(Vec::new(), None, None),
+            Err(TransportError::InvalidConfig(_))
+        ));
+
+        let mut corrupt_stream = BigQueryArrowStream::from_storage_read_chunks(
+            schema_only,
+            vec![Bytes::from_static(b"not-valid-arrow-ipc-frame")],
+            None,
+        )
+        .expect("valid schema");
+        let err = corrupt_stream
+            .next_batch()
+            .await
+            .expect("error item")
+            .expect_err("corrupt batch must fail");
+        assert!(matches!(err, TransportError::InvalidConfig(_)));
+        assert!(corrupt_stream.next_batch().await.is_none());
+
+        // Schema mismatch between chunks must fail cleanly.
+        let other_schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, false)]));
+        let other_batch = RecordBatch::try_new(
+            Arc::clone(&other_schema),
+            vec![Arc::new(Int64Array::from(vec![1]))],
+        )
+        .expect("other batch");
+        let mismatch_ipc = encode_ipc_stream(other_schema.as_ref(), &[other_batch]);
+        let mut mismatch_stream = BigQueryArrowStream::from_ipc_chunks(
+            vec![mismatch_ipc],
+            Some(Arc::clone(&schema)),
+            None,
+        )
+        .expect("init");
+        assert!(matches!(
+            mismatch_stream.next_batch().await.expect("item"),
+            Err(TransportError::InvalidConfig(_))
+        ));
+
+        assert!(matches!(
+            bigquery_error_to_transport(BigQueryError::Api {
+                status: 499,
+                message: "cancelled".into(),
+                reason: None,
+                canonical_status: Some("CANCELLED".into()),
+            }),
+            TransportError::Cancelled
+        ));
+        assert!(matches!(
+            bigquery_error_to_transport(BigQueryError::InvalidArgument(
+                "BigQuery client is closed".into(),
+            )),
+            TransportError::Closed
+        ));
+        assert!(matches!(
+            bigquery_error_to_transport(BigQueryError::InvalidArgument("bad sql".into())),
+            TransportError::InvalidConfig(_)
+        ));
+        assert!(matches!(
+            bigquery_error_to_transport(BigQueryError::Http("connection reset".into())),
+            TransportError::Io(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn bigquery_arrow_stream_cancel_handle_signals_and_aborts() {
+        use vertebra_db::ArrowStreamSourceExt as _;
+
+        let schema = sample_bq_schema();
+        let b1 = sample_bq_batch(&schema, &[1], &[Some("a")]);
+        let b2 = sample_bq_batch(&schema, &[2], &[Some("b")]);
+        let ipc1 = encode_ipc_stream(schema.as_ref(), std::slice::from_ref(&b1));
+        let ipc2 = encode_ipc_stream(schema.as_ref(), std::slice::from_ref(&b2));
+
+        let fired = Arc::new(AtomicBool::new(false));
+        let cancel: Arc<dyn CancelHandle> = Arc::new(FlagCancel {
+            fired: Arc::clone(&fired),
+        });
+        let mut stream = BigQueryArrowStream::from_ipc_chunks(vec![ipc1, ipc2], None, Some(cancel))
+            .expect("stream");
+        assert_eq!(
+            stream
+                .next_batch()
+                .await
+                .expect("b1")
+                .expect("ok")
+                .num_rows(),
+            1
+        );
+
+        let handle = stream.cancel_handle().expect("cancel handle");
+        handle.cancel().await.expect("cancel ok");
+        assert!(fired.load(Ordering::SeqCst));
+
+        let err = stream
+            .next_batch()
+            .await
+            .expect("cancel err")
+            .expect_err("must yield Cancelled");
+        assert!(matches!(err, TransportError::Cancelled));
+        assert_eq!(err.sqlstate(), Some("57014"));
+        assert!(stream.next_batch().await.is_none());
+
+        let fired_chan = Arc::new(AtomicBool::new(false));
+        let cancel_chan: Arc<dyn CancelHandle> = Arc::new(FlagCancel {
+            fired: Arc::clone(&fired_chan),
+        });
+        let (tx, rx) = mpsc::channel(2);
+        tx.send(Ok(b1)).await.expect("send");
+        let mut chan_stream =
+            BigQueryArrowStream::from_channel(Arc::clone(&schema), rx, Some(cancel_chan));
+        chan_stream
+            .cancel_handle()
+            .expect("handle")
+            .cancel()
+            .await
+            .expect("cancel");
+        assert!(fired_chan.load(Ordering::SeqCst));
+        assert!(matches!(
+            chan_stream.next_batch().await.expect("err"),
+            Err(TransportError::Cancelled)
+        ));
+        assert!(chan_stream.next_batch().await.is_none());
+
+        // Cancelling while a consumer is parked on an idle open channel must wake promptly.
+        let fired_parked = Arc::new(AtomicBool::new(false));
+        let cancel_parked: Arc<dyn CancelHandle> = Arc::new(FlagCancel {
+            fired: Arc::clone(&fired_parked),
+        });
+        let (_idle_tx, idle_rx) = mpsc::channel::<Result<RecordBatch, TransportError>>(1);
+        let mut parked_stream =
+            BigQueryArrowStream::from_channel(Arc::clone(&schema), idle_rx, Some(cancel_parked));
+        let parked_handle = parked_stream.cancel_handle().expect("handle");
+        let consumer = tokio::spawn(async move { parked_stream.next_batch().await });
+        tokio::task::yield_now().await;
+        parked_handle.cancel().await.expect("cancel");
+        assert!(fired_parked.load(Ordering::SeqCst));
+        let parked_err = tokio::time::timeout(std::time::Duration::from_secs(2), consumer)
+            .await
+            .expect("parked stream must wake on cancel")
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert!(matches!(parked_err, TransportError::Cancelled));
     }
 }

@@ -5,7 +5,7 @@ chapter_id: ch02-arrow-stream-and-c-abi
 title: "Implement pure-Rust ArrowStreamSource across all 12 Arrow-capable drivers"
 description: "Implement pure-Rust ArrowStreamSource adapters paired with CancelHandle across postgres, oracle, mssql, mysql, duckdb, sqlite, db2, sybase, bigquery, databricks, spanner, and mongodb."
 status: stable
-state: pending
+state: completed
 priority: P2
 verification_strategy: behavior_tdd
 worksheet_format: compact
@@ -71,7 +71,10 @@ plan_revision: 2
 plan_commit: "9e85026a8"
 claimed_by: null
 claimed_at: null
-commit: null
+commit: "bf14b94e5"
+last_verified_at: "2027-01-02T01:45:00Z"
+last_verified_commit: "bf14b94e5"
+verification_evidence: "All 12 Arrow driver crates passed cargo check (--no-default-features + default), cargo clippy -D warnings, and 41/41 pure-Rust arrow_stream unit tests"
 sources:
   - id: pg-arrow-stream
     resource: repo:crates/vertebra-postgres/src/portal/arrow_stream.rs::ArrowPortalStream
@@ -108,7 +111,7 @@ sources:
     title: "Spanner Arrow IPC exporter"
   - id: mongo-cargo
     resource: repo:crates/vertebra-mongodb/Cargo.toml
-    title: "MongoDB crate manifest needing vertebra-db/arrow-ffi"
+    title: "MongoDB crate manifest enabling vertebra-db/arrow-ffi"
 tags:
   - arrow
   - streaming
@@ -185,4 +188,4 @@ for c in postgres oracle mssql mysql duckdb sqlite db2 sybase bigquery databrick
 [^bq-arrow]: `crates/vertebra-bigquery/src/arrow_ipc.rs` — BigQuery Arrow IPC stream planner.
 [^dbx-arrow]: `crates/vertebra-databricks/src/arrow_ipc.rs` — Databricks `LZ4_FRAME` and Arrow IPC stream bridge.
 [^spanner-arrow]: `crates/vertebra-spanner/src/arrow_ipc.rs` — Spanner Arrow IPC exporter.
-[^mongo-cargo]: `crates/vertebra-mongodb/Cargo.toml` — MongoDB crate manifest needing `vertebra-db/arrow-ffi`.
+[^mongo-cargo]: `crates/vertebra-mongodb/Cargo.toml` — MongoDB crate manifest enabling `vertebra-db/arrow-ffi`.

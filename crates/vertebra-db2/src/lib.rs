@@ -54,6 +54,8 @@ use crate::sync_pool::SyncDB2Pool;
 /// Indicates that `vertebra.db.adapters.db2._native` declares `gil_used = false` for free-threaded CPython.
 pub const GIL_USED: bool = false;
 
+pub use crate::arrow_export::Db2ArrowStream;
+
 /// Export the `vertebra.BrokerEngineCapsule` PyCapsule for IBM Db2 (`DIALECT_TAG_DB2 = 15`).
 #[cfg(feature = "pyo3")]
 #[pyfunction]

@@ -1,23 +1,30 @@
 //! Zero-copy `VTBARROW` POSIX shared-memory Arrow IPC materialization and `ShmCapsule` handoff
 //! for `vertebra-mssql`.
 
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 
 use arrow_array::{
     ArrayRef, BinaryArray, BooleanArray, Date32Array, Float64Array, Int64Array, RecordBatch,
     StringArray, TimestampMicrosecondArray,
 };
-use arrow_schema::{DataType, Field, Schema, TimeUnit};
+use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use chrono::Datelike;
 use tiberius::ColumnType;
+use tokio::sync::mpsc;
 use vertebra_core::shm::ShmRegion;
 use vertebra_db::arrow_shm::next_shm_name;
 use vertebra_db::arrow_shm::{
     ArrowIpcDelivery, ThresholdArrowBatchWriter, write_batches_to_shm_unregistered,
 };
+use vertebra_db::{
+    ArrowStreamSource, CancelHandle, ChannelArrowStreamSource, TransportError, VecArrowStreamSource,
+};
 
 use crate::codecs::{MssqlCellValue, MssqlColumnMeta, MssqlQueryResult, format_numeric};
-use crate::errors::MssqlError;
+use crate::errors::{MssqlError, MssqlErrorKind};
+use crate::transport::{MssqlCancelHandle, MssqlCancelState};
 
 /// Tuple `(shm_name, payload_len, row_count, Arc<ShmRegion>)` returned by `VTBARROW` materializers.
 pub type ShmArrowBatchPart = (String, usize, usize, Arc<ShmRegion>);
@@ -281,6 +288,197 @@ pub fn query_result_to_shm_arrow_batches(
     Ok(out)
 }
 
+/// Map an [`MssqlError`] onto a canonical [`TransportError`] without panicking.
+#[must_use]
+pub fn mssql_error_to_transport(err: MssqlError) -> TransportError {
+    match err.kind {
+        MssqlErrorKind::QueryCancelled => TransportError::Cancelled,
+        MssqlErrorKind::Interface | MssqlErrorKind::Data | MssqlErrorKind::NotSupported => {
+            TransportError::InvalidConfig(err.message)
+        }
+        MssqlErrorKind::ConnectionFailure => {
+            let lower = err.message.to_ascii_lowercase();
+            if lower.contains("closed") || lower.contains("eof") {
+                TransportError::Closed
+            } else {
+                TransportError::Io(std::io::Error::other(err.message))
+            }
+        }
+        _ => TransportError::Io(std::io::Error::other(err.message)),
+    }
+}
+
+enum MssqlArrowStreamInner {
+    Channel(ChannelArrowStreamSource),
+    ChunkedRows {
+        rows: Vec<Vec<MssqlCellValue>>,
+        offset: usize,
+        batch_size: usize,
+        cancel_state: Option<Arc<MssqlCancelState>>,
+        exhausted: bool,
+    },
+    Batches(VecArrowStreamSource),
+}
+
+/// Pure-Rust [`ArrowStreamSource`] streaming chunked Arrow [`RecordBatch`]es for SQL Server.
+pub struct MssqlArrowStream {
+    schema: SchemaRef,
+    cancel: Option<Arc<dyn CancelHandle>>,
+    inner: MssqlArrowStreamInner,
+}
+
+impl std::fmt::Debug for MssqlArrowStream {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let kind = match &self.inner {
+            MssqlArrowStreamInner::Channel(_) => "channel",
+            MssqlArrowStreamInner::ChunkedRows { .. } => "chunked_rows",
+            MssqlArrowStreamInner::Batches(_) => "batches",
+        };
+        f.debug_struct("MssqlArrowStream")
+            .field("kind", &kind)
+            .field("columns", &self.schema.fields().len())
+            .field("has_cancel", &self.cancel.is_some())
+            .finish()
+    }
+}
+
+impl MssqlArrowStream {
+    /// Create a bounded-channel [`MssqlArrowStream`] paired with an optional [`CancelHandle`].
+    #[must_use]
+    pub fn from_channel(
+        schema: SchemaRef,
+        rx: mpsc::Receiver<Result<RecordBatch, TransportError>>,
+        cancel: Option<Arc<dyn CancelHandle>>,
+    ) -> Self {
+        let source = ChannelArrowStreamSource::new(Arc::clone(&schema), rx, None);
+        Self {
+            schema,
+            cancel,
+            inner: MssqlArrowStreamInner::Channel(source),
+        }
+    }
+
+    /// Create an [`MssqlArrowStream`] over pre-built [`RecordBatch`]es, preserving `schema()` even
+    /// when `batches` is empty.
+    #[must_use]
+    pub fn from_batches(
+        schema: SchemaRef,
+        batches: Vec<RecordBatch>,
+        cancel: Option<Arc<dyn CancelHandle>>,
+    ) -> Self {
+        let source = VecArrowStreamSource::new(Arc::clone(&schema), batches);
+        Self {
+            schema,
+            cancel,
+            inner: MssqlArrowStreamInner::Batches(source),
+        }
+    }
+
+    /// Create an incrementally chunked [`MssqlArrowStream`] from decoded TDS `columns` and `rows`
+    /// encoded via [`rows_to_record_batch`], preserving `schema()` on zero rows.
+    #[must_use]
+    pub fn from_rows(
+        columns: &[MssqlColumnMeta],
+        rows: Vec<Vec<MssqlCellValue>>,
+        batch_size: usize,
+        cancel: Option<Arc<dyn CancelHandle>>,
+    ) -> Self {
+        let schema = build_arrow_schema(columns, &rows);
+        Self {
+            schema,
+            cancel,
+            inner: MssqlArrowStreamInner::ChunkedRows {
+                rows,
+                offset: 0,
+                batch_size: batch_size.max(1),
+                cancel_state: None,
+                exhausted: false,
+            },
+        }
+    }
+
+    /// Create an incrementally chunked [`MssqlArrowStream`] from an [`MssqlQueryResult`].
+    #[must_use]
+    pub fn from_query_result(
+        result: MssqlQueryResult,
+        batch_size: usize,
+        cancel: Option<Arc<dyn CancelHandle>>,
+    ) -> Self {
+        Self::from_rows(&result.columns, result.rows, batch_size, cancel)
+    }
+
+    /// Pair this stream with a shared [`MssqlCancelState`] so out-of-band `cancel()` signals
+    /// abort subsequent chunk pulls with [`TransportError::Cancelled`].
+    #[must_use]
+    pub fn with_cancel_state(mut self, state: Arc<MssqlCancelState>) -> Self {
+        self.cancel = Some(Arc::new(MssqlCancelHandle::new(Arc::clone(&state))));
+        if let MssqlArrowStreamInner::ChunkedRows { cancel_state, .. } = &mut self.inner {
+            *cancel_state = Some(state);
+        }
+        self
+    }
+
+    /// Attach or replace the stream's out-of-band [`CancelHandle`].
+    #[must_use]
+    pub fn with_cancel(mut self, cancel: Arc<dyn CancelHandle>) -> Self {
+        self.cancel = Some(cancel);
+        self
+    }
+}
+
+impl ArrowStreamSource for MssqlArrowStream {
+    fn schema(&self) -> SchemaRef {
+        Arc::clone(&self.schema)
+    }
+
+    fn poll_next_batch(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<RecordBatch, TransportError>>> {
+        let schema = Arc::clone(&self.schema);
+        match &mut self.inner {
+            MssqlArrowStreamInner::Channel(source) => Pin::new(source).poll_next_batch(cx),
+            MssqlArrowStreamInner::Batches(source) => Pin::new(source).poll_next_batch(cx),
+            MssqlArrowStreamInner::ChunkedRows {
+                rows,
+                offset,
+                batch_size,
+                cancel_state,
+                exhausted,
+            } => {
+                if *exhausted {
+                    return Poll::Ready(None);
+                }
+                if cancel_state.as_ref().is_some_and(|st| st.take_armed()) {
+                    *exhausted = true;
+                    return Poll::Ready(Some(Err(TransportError::Cancelled)));
+                }
+                if *offset >= rows.len() {
+                    *exhausted = true;
+                    return Poll::Ready(None);
+                }
+                let end = (*offset).saturating_add(*batch_size).min(rows.len());
+                let chunk = &rows[*offset..end];
+                *offset = end;
+                if *offset >= rows.len() {
+                    *exhausted = true;
+                }
+                match rows_to_record_batch(schema, chunk) {
+                    Ok(batch) => Poll::Ready(Some(Ok(batch))),
+                    Err(err) => {
+                        *exhausted = true;
+                        Poll::Ready(Some(Err(mssql_error_to_transport(err))))
+                    }
+                }
+            }
+        }
+    }
+
+    fn cancel_handle(&self) -> Option<Arc<dyn CancelHandle>> {
+        self.cancel.as_ref().map(Arc::clone)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::Cursor;
@@ -374,5 +572,145 @@ mod tests {
         let batch = reader.next().unwrap().expect("read first batch");
         assert_eq!(batch.num_rows(), 2);
         assert_eq!(batch.num_columns(), 3);
+    }
+
+    fn assert_mssql_stream_send_unpin<T: ArrowStreamSource + Send + Unpin>() {}
+
+    #[tokio::test]
+    async fn mssql_arrow_stream_multi_batch_zero_row_and_cancel() {
+        use vertebra_db::ArrowStreamSourceExt;
+
+        assert_mssql_stream_send_unpin::<MssqlArrowStream>();
+
+        let mut res = two_row_result();
+        res.rows.push(vec![
+            MssqlCellValue::Int64(3),
+            MssqlCellValue::Decimal(Numeric::new_with_scale(450, 2)),
+            MssqlCellValue::Bool(true),
+        ]);
+
+        let mut stream = MssqlArrowStream::from_query_result(res.clone(), 2, None);
+        let schema = stream.schema();
+        assert_eq!(schema.fields().len(), 3);
+        assert_eq!(schema.field(0).name(), "id");
+        assert_eq!(schema.field(0).data_type(), &DataType::Int64);
+        assert_eq!(schema.field(1).name(), "amount");
+        assert_eq!(schema.field(1).data_type(), &DataType::Utf8);
+        assert_eq!(schema.field(2).name(), "active");
+        assert_eq!(schema.field(2).data_type(), &DataType::Boolean);
+
+        let b1 = stream.next_batch().await.expect("batch 1").expect("ok");
+        assert_eq!(b1.num_rows(), 2);
+        let b2 = stream.next_batch().await.expect("batch 2").expect("ok");
+        assert_eq!(b2.num_rows(), 1);
+        assert!(stream.next_batch().await.is_none());
+        assert!(stream.next_batch().await.is_none());
+
+        // Zero-row query preserves schema.
+        let mut empty = MssqlArrowStream::from_rows(&res.columns, Vec::new(), 4, None);
+        assert_eq!(empty.schema(), schema);
+        assert!(empty.next_batch().await.is_none());
+        assert_eq!(empty.schema(), schema);
+
+        // Native MssqlCancelState / MssqlCancelHandle interrupts streaming cleanly.
+        let state = Arc::new(MssqlCancelState::new());
+        let mut cancel_stream =
+            MssqlArrowStream::from_query_result(res, 1, None).with_cancel_state(state);
+        assert_eq!(
+            cancel_stream
+                .next_batch()
+                .await
+                .unwrap()
+                .unwrap()
+                .num_rows(),
+            1
+        );
+        cancel_stream
+            .cancel_handle()
+            .expect("cancel handle")
+            .cancel()
+            .await
+            .expect("cancel ok");
+        let err = cancel_stream.next_batch().await.unwrap().unwrap_err();
+        assert!(matches!(err, TransportError::Cancelled));
+        assert_eq!(err.sqlstate(), Some("57014"));
+        assert!(cancel_stream.next_batch().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn mssql_arrow_stream_channel_and_error_mapping() {
+        use vertebra_db::ArrowStreamSourceExt;
+
+        let res = two_row_result();
+        let schema = build_arrow_schema(&res.columns, &res.rows);
+        let batch = rows_to_record_batch(Arc::clone(&schema), &res.rows).unwrap();
+        let state = Arc::new(MssqlCancelState::new());
+        let cancel: Arc<dyn CancelHandle> = Arc::new(MssqlCancelHandle::new(Arc::clone(&state)));
+
+        let (tx, rx) = mpsc::channel(2);
+        tx.send(Ok(batch)).await.unwrap();
+        tx.send(Err(mssql_error_to_transport(MssqlError::from_tds_code(
+            3617,
+            16,
+            1,
+            "query cancelled",
+        ))))
+        .await
+        .unwrap();
+        drop(tx);
+
+        let mut stream: Box<dyn ArrowStreamSource> = Box::new(MssqlArrowStream::from_channel(
+            Arc::clone(&schema),
+            rx,
+            Some(cancel),
+        ));
+        assert_eq!(stream.schema(), schema);
+        stream
+            .cancel_handle()
+            .expect("cancel handle")
+            .cancel()
+            .await
+            .unwrap();
+        assert!(state.take_armed());
+
+        assert_eq!(stream.next_batch().await.unwrap().unwrap().num_rows(), 2);
+        assert!(matches!(
+            stream.next_batch().await.unwrap().unwrap_err(),
+            TransportError::Cancelled
+        ));
+        assert!(stream.next_batch().await.is_none());
+
+        assert!(matches!(
+            mssql_error_to_transport(MssqlError::cancelled("user cancel")),
+            TransportError::Cancelled
+        ));
+        assert!(matches!(
+            mssql_error_to_transport(MssqlError::new(
+                MssqlErrorKind::ConnectionFailure,
+                "connection closed by peer",
+                Some("08006"),
+                None,
+                true,
+            )),
+            TransportError::Closed
+        ));
+        assert!(matches!(
+            mssql_error_to_transport(MssqlError::new(
+                MssqlErrorKind::ConnectionFailure,
+                "tcp reset",
+                Some("08006"),
+                None,
+                true,
+            )),
+            TransportError::Io(_)
+        ));
+        assert!(matches!(
+            mssql_error_to_transport(MssqlError::data("schema conversion failed")),
+            TransportError::InvalidConfig(_)
+        ));
+        assert!(matches!(
+            mssql_error_to_transport(MssqlError::config("bad host")),
+            TransportError::InvalidConfig(_)
+        ));
     }
 }

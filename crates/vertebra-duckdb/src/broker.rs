@@ -15,16 +15,16 @@ use pyo3::prelude::*;
 use pyo3::types::PyCapsule;
 use vertebra_core::broker::DIALECT_TAG_DUCKDB;
 use vertebra_core::shm::ShmRegion;
-use vertebra_db::arrow_shm::next_shm_name;
-use vertebra_db::arrow_shm::{ShmArrowBatchWriter, require_named_arrow_region};
+use vertebra_db::arrow_shm::{ShmArrowBatchWriter, ShmArrowFrameHeader, next_shm_name};
 use vertebra_db::broker_state::{
-    BrokerDialect, BrokerExecOutcome, BrokerPinnedOp, BrokerRequestContext, BrokerUnpinnedOp,
-    GenericBrokerEngine,
+    BrokerArrowResult, BrokerDialect, BrokerExecOutcome, BrokerPinnedOp, BrokerRequestContext,
+    BrokerUnpinnedOp, GenericBrokerEngine, split_ipc_into_pages,
 };
 #[cfg(feature = "pyo3")]
 use vertebra_db::new_broker_engine_pycapsule;
 use vertebra_db::{
-    BrokerEngineBackend, BrokerPoolBackend, DbRpcScalar, PlaceholderStyle, normalize_placeholders,
+    BrokerEngineBackend, BrokerPoolBackend, DbRpcDecodedRequest, DbRpcScalar, PlaceholderStyle,
+    normalize_placeholders,
 };
 
 use crate::errors::DuckDBClientError;
@@ -160,19 +160,6 @@ impl DuckExecTarget<'_> {
         }
     }
 
-    fn query_named_arrow_shm(
-        &mut self,
-        sql: String,
-        params: BoundParams,
-        batch_size: usize,
-        cancel_flag: &Arc<CancelFlag>,
-    ) -> Result<ArrowResultPayload, DuckDBClientError> {
-        match self {
-            Self::Inner(inner) => inner.query_named_arrow_shm(sql, params, batch_size, cancel_flag),
-            Self::Pinned(tx) => tx.query_named_arrow_shm(sql, params, batch_size, cancel_flag),
-        }
-    }
-
     fn execute_sql(
         &mut self,
         sql: String,
@@ -186,36 +173,42 @@ impl DuckExecTarget<'_> {
     }
 }
 
+fn arrow_payload_to_pages(
+    payload: ArrowResultPayload,
+    chunk_rows: usize,
+) -> Result<BrokerArrowResult, DuckDBClientError> {
+    let ipc_slice = match &payload {
+        ArrowResultPayload::Inline { ipc_bytes, .. } => ipc_bytes.as_slice(),
+        ArrowResultPayload::Shm {
+            byte_len, region, ..
+        } => {
+            let start = ShmArrowFrameHeader::SIZE;
+            let end = start.checked_add(*byte_len).ok_or_else(|| {
+                DuckDBClientError::ShmArrow("SHM Arrow frame overflow".to_string())
+            })?;
+            // SAFETY: `region` was finalized exclusively by `query_arrow_payload` and has no
+            // concurrent writers while we borrow its immutable byte slice.
+            let raw = unsafe { region.as_slice() };
+            raw.get(start..end).ok_or_else(|| {
+                DuckDBClientError::ShmArrow(format!(
+                    "SHM Arrow frame exceeds mapped region ({end} > {})",
+                    region.len()
+                ))
+            })?
+        }
+    };
+    let (columns, pages) =
+        split_ipc_into_pages(ipc_slice, chunk_rows).map_err(DuckDBClientError::ShmArrow)?;
+    Ok(BrokerArrowResult { columns, pages })
+}
+
 fn execute_on_target(
     mut target: DuckExecTarget<'_>,
     norm_sql: String,
     bound: BoundParams,
-    chunk_rows: u64,
     cancel_flag: &Arc<CancelFlag>,
 ) -> Result<BrokerExecOutcome, DuckDBClientError> {
     if sql_returns_rows(&norm_sql) {
-        if chunk_rows > 0 {
-            let batch_size = usize::try_from(chunk_rows.max(1024)).unwrap_or(65536);
-            return match target.query_named_arrow_shm(norm_sql, bound, batch_size, cancel_flag)? {
-                ArrowResultPayload::Shm {
-                    shm_name,
-                    row_count,
-                    region,
-                    ..
-                } => {
-                    require_named_arrow_region(&region).map_err(DuckDBClientError::ShmArrow)?;
-                    Ok(BrokerExecOutcome::ArrowShm {
-                        rowcount: i64::try_from(row_count).unwrap_or(i64::MAX),
-                        columns: Vec::new(),
-                        shm_name,
-                        region,
-                    })
-                }
-                ArrowResultPayload::Inline { .. } => Err(DuckDBClientError::ShmArrow(
-                    "named Arrow SHM query returned inline payload".to_string(),
-                )),
-            };
-        }
         let res = target.query_sql(norm_sql, bound, cancel_flag)?;
         if res.rows.len() > DUCKDB_BROKER_ARROW_SPILL_ROWS {
             let row_count = res.rows.len();
@@ -627,7 +620,6 @@ impl BrokerDialect for DuckDBBrokerDialect {
                     DuckExecTarget::Pinned(tx),
                     norm_sql,
                     bound,
-                    ctx.chunk_rows,
                     &cancel_guard.flag,
                 )
             }
@@ -701,7 +693,6 @@ impl BrokerDialect for DuckDBBrokerDialect {
                     DuckExecTarget::Inner(&pool.inner),
                     norm_sql,
                     bound,
-                    ctx.chunk_rows,
                     &cancel_guard.flag,
                 )
             }
@@ -744,6 +735,54 @@ impl BrokerDialect for DuckDBBrokerDialect {
             duckdb_error_class(err),
             err.sqlstate().map(ToOwned::to_owned),
         )
+    }
+
+    fn select_arrow_ipc(
+        &self,
+        pool: &Arc<Self::Pool>,
+        conn: Option<&mut Self::Conn>,
+        req: &DbRpcDecodedRequest,
+    ) -> Result<Option<BrokerArrowResult>, Self::Error> {
+        if req.chunk_rows == 0 {
+            return Ok(None);
+        }
+        let Some(raw_sql) = req.sql.as_deref() else {
+            return Ok(None);
+        };
+        let (norm_sql, _) = normalize_placeholders(raw_sql, PlaceholderStyle::QuestionMark);
+        if !sql_returns_rows(&norm_sql) {
+            return Ok(None);
+        }
+        let bound = if req.params.is_empty() {
+            BoundParams::Empty
+        } else {
+            BoundParams::Positional(req.params.iter().map(scalar_to_duck_value).collect())
+        };
+        let page_rows = usize::try_from(req.chunk_rows).unwrap_or(usize::MAX).max(1);
+        let ctx = BrokerRequestContext {
+            pool_id: 0,
+            lease_slot: req.lease_slot,
+            lease_generation: req.lease_generation,
+            request_id: req.request_id,
+            chunk_rows: req.chunk_rows,
+        };
+        let payload = if let Some(pinned) = conn {
+            let cancel_guard = pool.arm_pinned_cancel(ctx);
+            let tx = pinned.tx.as_mut().ok_or_else(|| {
+                DuckDBClientError::Operational("pinned transaction already released".into())
+            })?;
+            tx.query_arrow_payload(norm_sql, bound, page_rows, usize::MAX, &cancel_guard.flag)?
+        } else {
+            let cancel_guard = pool.arm_unpinned_cancel(ctx);
+            pool.inner.query_arrow_payload(
+                norm_sql,
+                bound,
+                page_rows,
+                usize::MAX,
+                &cancel_guard.flag,
+            )?
+        };
+        arrow_payload_to_pages(payload, page_rows).map(Some)
     }
 }
 
@@ -897,6 +936,119 @@ mod tests {
 
         drop((unleased, leased_unpinned, pinned));
         assert!(entry.active_cancels.lock().unwrap().is_empty());
+        DuckDBBrokerDialect.close_pool(entry);
+    }
+
+    #[test]
+    fn select_arrow_ipc_pages_results_and_preserves_columns_unpinned_and_pinned() {
+        let entry = DuckDBBrokerDialect.open_pool(":memory:", 2).unwrap();
+        let make_req = |sql: &str, chunk_rows: u64| DbRpcDecodedRequest {
+            version: 2,
+            op: DbRpcOp::Execute,
+            request_id: 1,
+            lease_slot: 0,
+            lease_generation: 0,
+            sql: Some(sql.to_string()),
+            params: Vec::new(),
+            named_params: None,
+            chunk_rows,
+            savepoint: None,
+        };
+
+        // Unpinned 5-row query paged by chunk_rows = 2 -> [2, 2, 1] with exact column names.
+        let unpinned = DuckDBBrokerDialect
+            .select_arrow_ipc(
+                &entry,
+                None,
+                &make_req(
+                    "SELECT i AS id, 'row-' || i AS label FROM range(5) AS t(i)",
+                    2,
+                ),
+            )
+            .unwrap()
+            .expect("chunk_rows > 0 SELECT returns BrokerArrowResult");
+        assert_eq!(
+            unpinned.columns,
+            vec!["id".to_string(), "label".to_string()]
+        );
+        let counts: Vec<usize> = unpinned.pages.iter().map(|p| p.row_count).collect();
+        assert_eq!(counts, vec![2, 2, 1]);
+
+        // Zero-row query preserves schema/column names in one empty Arrow IPC page.
+        let empty = DuckDBBrokerDialect
+            .select_arrow_ipc(
+                &entry,
+                None,
+                &make_req(
+                    "SELECT i AS id, 'x' AS label FROM range(5) AS t(i) WHERE i > 99",
+                    2,
+                ),
+            )
+            .unwrap()
+            .expect("zero-row SELECT returns BrokerArrowResult");
+        assert_eq!(empty.columns, vec!["id".to_string(), "label".to_string()]);
+        assert_eq!(empty.pages.len(), 1);
+        assert_eq!(empty.pages[0].row_count, 0);
+
+        // chunk_rows == 0 or non-SELECT returns Ok(None).
+        assert!(
+            DuckDBBrokerDialect
+                .select_arrow_ipc(&entry, None, &make_req("SELECT 1", 0))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            DuckDBBrokerDialect
+                .select_arrow_ipc(&entry, None, &make_req("CREATE TABLE t_ddl (x INT)", 2))
+                .unwrap()
+                .is_none()
+        );
+
+        // Pinned connection path also pages accurately and sees transaction-local rows.
+        let ctx = BrokerRequestContext {
+            pool_id: 1,
+            lease_slot: 1,
+            lease_generation: 1,
+            request_id: 10,
+            chunk_rows: 2,
+        };
+        let mut pinned = DuckDBBrokerDialect.acquire_native(&entry, ctx).unwrap();
+        DuckDBBrokerDialect
+            .execute_pinned(
+                &entry,
+                &mut pinned,
+                BrokerPinnedOp::Execute {
+                    sql: "CREATE TABLE tx_items (n BIGINT)",
+                    params: &[],
+                    named_params: None,
+                },
+                ctx,
+            )
+            .unwrap();
+        DuckDBBrokerDialect
+            .execute_pinned(
+                &entry,
+                &mut pinned,
+                BrokerPinnedOp::Execute {
+                    sql: "INSERT INTO tx_items SELECT i FROM range(5) AS t(i)",
+                    params: &[],
+                    named_params: None,
+                },
+                ctx,
+            )
+            .unwrap();
+        let pinned_res = DuckDBBrokerDialect
+            .select_arrow_ipc(
+                &entry,
+                Some(&mut pinned),
+                &make_req("SELECT n FROM tx_items ORDER BY n", 2),
+            )
+            .unwrap()
+            .expect("pinned SELECT returns paged BrokerArrowResult");
+        assert_eq!(pinned_res.columns, vec!["n".to_string()]);
+        let pinned_counts: Vec<usize> = pinned_res.pages.iter().map(|p| p.row_count).collect();
+        assert_eq!(pinned_counts, vec![2, 2, 1]);
+        DuckDBBrokerDialect.reset_connection(&entry, pinned);
         DuckDBBrokerDialect.close_pool(entry);
     }
 }

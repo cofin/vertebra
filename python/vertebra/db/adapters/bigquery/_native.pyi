@@ -81,7 +81,10 @@ __all__ = [
     "SyncBigQueryClient",
     "SyncBigQueryCursor",
     "__version__",
+    "broker_engine_capsule",
 ]
+
+def broker_engine_capsule() -> object: ...
 
 @final
 class SyncBigQueryClient:

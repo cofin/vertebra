@@ -2486,4 +2486,31 @@ impl SessionHandle {
             guard.state = SessionState::Closed { generation };
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn pin_portal_for_test(&self, owner: TransactionOwner, portal_name: &str) {
+        let mut guard = self.lock_inner();
+        guard.active_portal = Some((owner, portal_name.to_string()));
+        guard.pinned_owner = Some(owner);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn portal_pin_state_for_test(&self) -> (bool, bool) {
+        let guard = self.lock_inner();
+        (guard.active_portal.is_some(), guard.portal_cleanup_inflight)
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn wait_portal_cleanup_for_test(&self) {
+        loop {
+            let notified = self.shared.inflight_done_notify.notified();
+            {
+                let guard = self.lock_inner();
+                if guard.active_portal.is_none() && !guard.portal_cleanup_inflight {
+                    return;
+                }
+            }
+            notified.await;
+        }
+    }
 }

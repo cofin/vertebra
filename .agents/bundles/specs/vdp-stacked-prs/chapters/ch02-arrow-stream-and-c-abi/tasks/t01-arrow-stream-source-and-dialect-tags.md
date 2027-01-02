@@ -5,7 +5,7 @@ chapter_id: ch02-arrow-stream-and-c-abi
 title: "Define pure-Rust ArrowStreamSource, ArrowStreamBlockingReader, and dialect tags"
 description: "Lift BoxFuture, CancelHandle, and TransportError out of the transport feature, define ArrowStreamSource and ArrowStreamBlockingReader in vertebra-db/src/arrow_stream.rs, and add DIALECT_TAG_DATABRICKS (13) and DIALECT_TAG_MONGODB (14) to vertebra-core."
 status: stable
-state: pending
+state: completed
 priority: P2
 verification_strategy: behavior_tdd
 worksheet_format: full
@@ -34,7 +34,10 @@ plan_revision: 2
 plan_commit: "9e85026a8"
 claimed_by: null
 claimed_at: null
-commit: null
+commit: "ae0108a88"
+last_verified_at: "2027-01-02T01:45:00Z"
+last_verified_commit: "ae0108a88"
+verification_evidence: "cargo check --no-default-features, cargo check --no-default-features --features arrow-ffi --lib, cargo test arrow_stream (3/3), cargo clippy -D warnings, cargo test vertebra-core broker (14/14)"
 sources:
   - id: db-cargo
     resource: repo:crates/vertebra-db/Cargo.toml
@@ -44,7 +47,7 @@ sources:
     title: "vertebra-db root module exports"
   - id: db-connection
     resource: repo:crates/vertebra-db/src/connection.rs::CancelHandle
-    title: "Current BoxFuture, CancelHandle, and TransportError definitions"
+    title: "Re-exported BoxFuture, CancelHandle, and TransportError definitions"
   - id: core-broker
     resource: repo:crates/vertebra-core/src/broker/mod.rs::DIALECT_TAG_BIGQUERY
     title: "Broker dialect tag constants"
@@ -124,9 +127,10 @@ cargo check -p vertebra-db --no-default-features && cargo check -p vertebra-db -
 ## Notes & Discoveries
 
 - Moving `BoxFuture`/`CancelHandle`/`TransportError` out of `#[cfg(feature = "transport")]` avoids forcing TLS (`rustls`, `rcgen`, `tokio-rustls`) onto embedded and cloud-HTTP drivers (`sqlite`, `duckdb`, `oracle`, `bigquery`, `databricks`, `spanner`, `mongodb`).
+- `ArrowStreamSource` bounds `Send + Unpin` so `&mut dyn ArrowStreamSource` and `Box<dyn ArrowStreamSource>` support `ArrowStreamSourceExt::next_batch` and `collect_stream_to_ipc_bytes` without `unsafe` pinning. `rustc-hash` in `crates/vertebra-db/Cargo.toml` is gated on `broker` and `pyo3` so `--no-default-features` and `--features arrow-ffi` emit zero unused-dependency warnings.
 
 [^db-cargo]: `crates/vertebra-db/Cargo.toml` — `vertebra-db` feature definitions.
 [^db-lib]: `crates/vertebra-db/src/lib.rs` — `vertebra-db` root module exports.
-[^db-connection]: `crates/vertebra-db/src/connection.rs::CancelHandle` — Current `BoxFuture`, `CancelHandle`, and `TransportError` definitions.
+[^db-connection]: `crates/vertebra-db/src/connection.rs::CancelHandle` — Re-exported `BoxFuture`, `CancelHandle`, and `TransportError` definitions.
 [^core-broker]: `crates/vertebra-core/src/broker/mod.rs::DIALECT_TAG_BIGQUERY` — Broker dialect tag constants.
 [^core-broker-it]: `crates/vertebra-core/tests/it/broker.rs` — Broker dialect tag integration assertions.

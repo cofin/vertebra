@@ -99,7 +99,9 @@ pub use pipeline::{
     SubmittedPipeline,
 };
 pub use pool::{PoolStats, PooledConnection, PostgresPool, PostgresPoolOptions};
-pub use portal::{ArrowPortalStream, Portal, PortalEvent};
+pub use portal::{
+    ArrowPortalStream, Portal, PortalEvent, PostgresArrowStream, postgres_error_to_transport,
+};
 #[cfg(feature = "pyo3")]
 pub use python_pool::{AsyncPostgresPool, SyncPostgresPool};
 #[cfg(feature = "pyo3")]

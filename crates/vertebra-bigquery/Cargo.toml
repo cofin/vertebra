@@ -34,7 +34,7 @@ thiserror = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "net", "time", "sync", "io-util"] }
 url = { workspace = true }
 vertebra-core = { path = "../vertebra-core", default-features = false, features = ["gcp-auth", "rustls-provider"] }
-vertebra-db = { path = "../vertebra-db", default-features = false, features = ["arrow-ffi", "arrow-shm", "gcp"] }
+vertebra-db = { path = "../vertebra-db", default-features = false, features = ["arrow-ffi", "arrow-shm", "broker", "gcp", "runtime"] }
 
 [build-dependencies]
 pyo3-build-config = { workspace = true }
@@ -50,6 +50,7 @@ pyo3 = { workspace = true, features = ["auto-initialize"] }
 rcgen = { workspace = true }
 tokio = { workspace = true, features = ["macros"] }
 tokio-rustls = { workspace = true }
+vertebra-test-support = { path = "../vertebra-test-support", features = ["broker"] }
 
 [lints]
 workspace = true

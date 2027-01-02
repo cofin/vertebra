@@ -328,12 +328,40 @@ pub fn decode_mp_bool(src: &[u8], pos: &mut usize) -> bool {
     }
 }
 
+/// Decode an optional array of MessagePack strings at `*pos`, advancing `*pos`.
+pub fn decode_mp_opt_str_vec(src: &[u8], pos: &mut usize) -> Option<Vec<String>> {
+    let tag = src[*pos];
+    *pos += 1;
+    let len = match tag {
+        0xc0 => return None,
+        0x90..=0x9f => usize::from(tag & 0x0f),
+        0xdc => {
+            let n = usize::from(u16::from_be_bytes([src[*pos], src[*pos + 1]]));
+            *pos += 2;
+            n
+        }
+        0xdd => {
+            let n = u32::from_be_bytes([src[*pos], src[*pos + 1], src[*pos + 2], src[*pos + 3]])
+                as usize;
+            *pos += 4;
+            n
+        }
+        other => panic!("unexpected array msgpack tag 0x{other:02x}"),
+    };
+    let mut out = Vec::with_capacity(len);
+    for _ in 0..len {
+        out.push(decode_mp_opt_str(src, pos).expect("column name string"));
+    }
+    Some(out)
+}
+
 /// Decoded summary of a 12-element DBRPC v2 MessagePack response frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DecodedResponse {
     pub request_id: u64,
     pub status: u64,
     pub rowcount: i64,
+    pub columns: Option<Vec<String>>,
     pub arrow_shm: Option<String>,
     pub err_class: Option<String>,
     pub err_msg: Option<String>,
@@ -353,7 +381,7 @@ pub fn decode_response(frame: &[u8]) -> DecodedResponse {
     let request_id = decode_mp_u64(frame, &mut pos);
     let status = decode_mp_u64(frame, &mut pos);
     let rowcount = decode_mp_i64(frame, &mut pos);
-    skip_mp_val(frame, &mut pos);
+    let columns = decode_mp_opt_str_vec(frame, &mut pos);
     skip_mp_val(frame, &mut pos);
     let arrow_shm = decode_mp_opt_str(frame, &mut pos);
     skip_mp_val(frame, &mut pos);
@@ -367,6 +395,7 @@ pub fn decode_response(frame: &[u8]) -> DecodedResponse {
         request_id,
         status,
         rowcount,
+        columns,
         arrow_shm,
         err_class,
         err_msg,

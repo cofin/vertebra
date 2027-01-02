@@ -40,6 +40,8 @@ pub mod transport;
 /// `AsyncCompletionQueue` drainer without colliding with sibling extensions.
 pub const SYBASE_COMPLETION_DRAINER_ATTR: &str = "_vertebra_sybase_completion_drainer";
 
+pub use arrow_export::{SybaseArrowBatchBuilder, SybaseArrowBatchSender, SybaseArrowStream};
+
 #[cfg(feature = "pyo3")]
 pub use py_async::AsyncSybaseClient;
 #[cfg(feature = "pyo3")]

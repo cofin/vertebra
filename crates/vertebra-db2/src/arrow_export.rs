@@ -6,7 +6,10 @@
 //! one-region-at-a-time stream.
 
 use std::future::Future;
+use std::io;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 
 use arrow_array::builder::{
     BinaryBuilder, BooleanBuilder, Date32Builder, Decimal128Builder, Float32Builder,
@@ -14,16 +17,27 @@ use arrow_array::builder::{
     TimestampMicrosecondBuilder,
 };
 use arrow_array::{ArrayRef, RecordBatch};
-use arrow_schema::{DataType, Field, Schema, TimeUnit};
+use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use chrono::Datelike;
+use tokio::sync::{mpsc, oneshot};
 use vertebra_core::shm::ShmRegion;
 use vertebra_db::arrow_shm::next_shm_name;
 use vertebra_db::arrow_shm::{
     ArrowIpcDelivery, ThresholdArrowBatchWriter, write_batches_to_shm_unregistered,
 };
+use vertebra_db::runtime::db_runtime_handle;
+use vertebra_db::{
+    ArrowStreamSource, BoxFuture, CancelHandle, ChannelArrowStreamSource, TransportError,
+};
 
-use crate::codecs::{Db2ColumnMeta, Db2SqlType, parse_db2_date, parse_db2_timestamp};
-use crate::errors::Db2Error;
+use crate::codecs::{
+    Db2ColumnMeta, Db2Param, Db2SqlType, param_to_upstream, parse_db2_date, parse_db2_timestamp,
+};
+use crate::connection::marks_broken;
+use crate::errors::{Db2Error, Db2ErrorKind};
+use crate::runner::validate_and_plan;
+use crate::streaming::{Db2OwnedConn, UpstreamRowStream};
+use crate::transport::Db2CancelHandle;
 
 /// POSIX shared-memory segment prefix for `vertebra-db2` Arrow IPC regions.
 pub const DB2_SHM_PREFIX: &str = "/vtb-db2";
@@ -566,6 +580,295 @@ pub async fn next_shm_batch<S: Db2RowStream>(
     write_batches_to_shm_unregistered(&shm_name, schema, batches)
         .map(Some)
         .map_err(Db2Error::internal)
+}
+
+const DEFAULT_DB2_ARROW_CHANNEL_CAPACITY: usize = 2;
+
+/// Map a [`Db2Error`] into an engine-neutral [`TransportError`].
+#[must_use]
+pub fn db2_error_to_transport(err: Db2Error) -> TransportError {
+    match err.kind {
+        Db2ErrorKind::QueryCancelled => TransportError::Cancelled,
+        Db2ErrorKind::ConnectionFailure => {
+            if err.message.to_ascii_lowercase().contains("closed") {
+                TransportError::Closed
+            } else {
+                TransportError::Io(io::Error::new(io::ErrorKind::ConnectionReset, err.message))
+            }
+        }
+        Db2ErrorKind::Interface => TransportError::InvalidConfig(err.message),
+        _ => TransportError::Io(io::Error::other(err.message)),
+    }
+}
+
+impl CancelHandle for Db2CancelHandle {
+    fn cancel(&self) -> BoxFuture<'_, Result<(), TransportError>> {
+        Box::pin(async move { self.interrupt().await.map_err(db2_error_to_transport) })
+    }
+}
+
+/// Pull at most `chunk_rows` rows from `stream` into reusable `builders` and construct one Arrow
+/// [`RecordBatch`], returning `Ok(None)` at EOF without emitting empty batches.
+pub async fn next_record_batch<S: Db2RowStream>(
+    stream: &mut S,
+    schema: &SchemaRef,
+    builders: &mut [Db2ColumnBuilder],
+    chunk_rows: usize,
+) -> Result<Option<RecordBatch>, Db2Error> {
+    if builders.len() != stream.columns().len() || builders.len() != schema.fields().len() {
+        return Err(Db2Error::data(format!(
+            "Arrow builder count {} does not match stream width {} / schema width {}",
+            builders.len(),
+            stream.columns().len(),
+            schema.fields().len()
+        )));
+    }
+    let eff_chunk = chunk_rows.max(1);
+    let mut rows_in_chunk = 0usize;
+
+    while rows_in_chunk < eff_chunk {
+        match stream.next_into_builders(builders).await {
+            Ok(true) => rows_in_chunk += 1,
+            Ok(false) => break,
+            Err(err) => {
+                reset_builders(builders);
+                return Err(err);
+            }
+        }
+    }
+
+    if rows_in_chunk == 0 {
+        return Ok(None);
+    }
+    finish_record_batch(schema, builders).map(Some)
+}
+
+fn spawn_db2_task<F>(fut: F)
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) => {
+            handle.spawn(fut);
+        }
+        Err(_) => {
+            db_runtime_handle().spawn(fut);
+        }
+    }
+}
+
+/// Pure-Rust [`ArrowStreamSource`] streaming bounded Arrow [`RecordBatch`] chunks from an IBM Db2
+/// row stream or live DRDA query, paired with an optional [`CancelHandle`].
+pub struct Db2ArrowStream {
+    inner: ChannelArrowStreamSource,
+}
+
+impl Db2ArrowStream {
+    /// Wrap a bounded `RecordBatch` channel paired with an optional [`CancelHandle`].
+    #[must_use]
+    pub fn from_channel(
+        schema: SchemaRef,
+        rx: mpsc::Receiver<Result<RecordBatch, TransportError>>,
+        cancel: Option<Arc<dyn CancelHandle>>,
+    ) -> Self {
+        Self {
+            inner: ChannelArrowStreamSource::new(schema, rx, cancel),
+        }
+    }
+
+    /// Stream bounded `chunk_rows` [`RecordBatch`]es from any [`Db2RowStream`] over a bounded
+    /// channel paired with an optional [`CancelHandle`].
+    #[must_use]
+    pub fn from_row_stream<S: Db2RowStream + 'static>(
+        stream: S,
+        chunk_rows: usize,
+        cancel: Option<Arc<dyn CancelHandle>>,
+    ) -> Self {
+        Self::from_row_stream_with_capacity(
+            stream,
+            chunk_rows,
+            DEFAULT_DB2_ARROW_CHANNEL_CAPACITY,
+            cancel,
+        )
+    }
+
+    /// Stream bounded `chunk_rows` [`RecordBatch`]es from any [`Db2RowStream`] using an explicit
+    /// channel buffer capacity (`>= 1`).
+    #[must_use]
+    pub fn from_row_stream_with_capacity<S: Db2RowStream + 'static>(
+        mut stream: S,
+        chunk_rows: usize,
+        channel_capacity: usize,
+        cancel: Option<Arc<dyn CancelHandle>>,
+    ) -> Self {
+        let schema = build_arrow_schema(stream.columns());
+        let eff_chunk = chunk_rows.max(1);
+        let (tx, rx) = mpsc::channel(channel_capacity.max(1));
+        let producer_schema = Arc::clone(&schema);
+
+        spawn_db2_task(async move {
+            let mut builders = new_column_builders(stream.columns(), eff_chunk);
+            loop {
+                match next_record_batch(&mut stream, &producer_schema, &mut builders, eff_chunk)
+                    .await
+                {
+                    Ok(Some(batch)) => {
+                        if tx.send(Ok(batch)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(err) => {
+                        let _ = tx.send(Err(db2_error_to_transport(err))).await;
+                        break;
+                    }
+                }
+            }
+        });
+
+        Self::from_channel(schema, rx, cancel)
+    }
+
+    /// Execute a live DRDA query on `conn` and stream bounded `chunk_rows` [`RecordBatch`]es
+    /// paired with the connection's [`Db2CancelHandle`].
+    pub async fn open(
+        mut conn: Db2OwnedConn,
+        sql: String,
+        params: Vec<Db2Param>,
+        chunk_rows: usize,
+    ) -> Result<Self, TransportError> {
+        validate_and_plan(&mut conn, &sql, &params).map_err(db2_error_to_transport)?;
+
+        let cancel: Arc<dyn CancelHandle> = Arc::new(conn.cancel.clone());
+        let (schema_tx, schema_rx) = oneshot::channel::<Result<SchemaRef, TransportError>>();
+        let (tx, rx) = mpsc::channel(DEFAULT_DB2_ARROW_CHANNEL_CAPACITY);
+        let values: Vec<justybase_db2::Db2Value> = params.iter().map(param_to_upstream).collect();
+        let lowercase_columns = conn.config.enable_lowercase_column_names;
+        let eff_chunk = chunk_rows.max(1);
+
+        spawn_db2_task(async move {
+            let mut schema_tx = Some(schema_tx);
+            let mut dropped_early = false;
+            let mut stream_err: Option<Db2Error> = None;
+            let mut close_err: Option<justybase_db2::Db2Error> = None;
+            let mut open_err: Option<justybase_db2::Db2Error> = None;
+
+            {
+                let open_res = if values.is_empty() {
+                    conn.upstream_mut().query_stream(&sql).await
+                } else {
+                    conn.upstream_mut()
+                        .query_stream_with_params(&sql, &values)
+                        .await
+                };
+                match open_res {
+                    Err(err) => {
+                        open_err = Some(err);
+                    }
+                    Ok(mut reader) => {
+                        match UpstreamRowStream::open_with_casing(&mut reader, lowercase_columns)
+                            .await
+                        {
+                            Err(err) => {
+                                stream_err = Some(err);
+                            }
+                            Ok(mut stream) => {
+                                let schema = build_arrow_schema(stream.columns());
+                                let sent = schema_tx
+                                    .take()
+                                    .is_some_and(|stx| stx.send(Ok(Arc::clone(&schema))).is_ok());
+                                if !sent {
+                                    dropped_early = true;
+                                } else {
+                                    let mut builders =
+                                        new_column_builders(stream.columns(), eff_chunk);
+                                    loop {
+                                        match next_record_batch(
+                                            &mut stream,
+                                            &schema,
+                                            &mut builders,
+                                            eff_chunk,
+                                        )
+                                        .await
+                                        {
+                                            Ok(Some(batch)) => {
+                                                if tx.send(Ok(batch)).await.is_err() {
+                                                    dropped_early = true;
+                                                    break;
+                                                }
+                                            }
+                                            Ok(None) => break,
+                                            Err(err) => {
+                                                stream_err = Some(err);
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if let Err(err) = reader.close().await {
+                            close_err = Some(err);
+                        }
+                    }
+                }
+            }
+
+            conn.sync_broken_from_upstream();
+            if dropped_early {
+                conn.mark_broken();
+                drop(conn);
+                return;
+            }
+            if let Some(err) = open_err {
+                let mapped = db2_error_to_transport(conn.record_upstream_error(err));
+                if let Some(stx) = schema_tx.take() {
+                    let _ = stx.send(Err(mapped));
+                } else {
+                    let _ = tx.send(Err(mapped)).await;
+                }
+            } else if let Some(err) = stream_err {
+                if marks_broken(&err) || close_err.is_some() {
+                    conn.mark_broken();
+                }
+                let mapped = db2_error_to_transport(err);
+                if let Some(stx) = schema_tx.take() {
+                    let _ = stx.send(Err(mapped));
+                } else {
+                    let _ = tx.send(Err(mapped)).await;
+                }
+            } else if let Some(err) = close_err {
+                let mapped = db2_error_to_transport(conn.record_upstream_error(err));
+                let _ = tx.send(Err(mapped)).await;
+            }
+
+            if conn.broken {
+                drop(conn);
+            } else {
+                conn.release_or_close().await;
+            }
+        });
+
+        let schema = schema_rx.await.map_err(|_| TransportError::Closed)??;
+        Ok(Self::from_channel(schema, rx, Some(cancel)))
+    }
+}
+
+impl ArrowStreamSource for Db2ArrowStream {
+    fn schema(&self) -> SchemaRef {
+        self.inner.schema()
+    }
+
+    fn poll_next_batch(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<RecordBatch, TransportError>>> {
+        Pin::new(&mut self.inner).poll_next_batch(cx)
+    }
+
+    fn cancel_handle(&self) -> Option<Arc<dyn CancelHandle>> {
+        self.inner.cancel_handle()
+    }
 }
 
 #[cfg(test)]
@@ -1121,5 +1424,165 @@ mod tests {
             .expect("StringArray");
         assert!(flt2.is_null(0));
         assert_eq!(flt2.value(1), "Infinity");
+    }
+
+    #[tokio::test]
+    async fn db2_arrow_stream_multi_batch_and_empty_schema() {
+        use arrow_array::{Array, Int64Array, StringArray};
+        use vertebra_db::ArrowStreamSourceExt;
+
+        let cols = vec![
+            make_col("id", Db2SqlType::BigInt),
+            make_col("name", Db2SqlType::VarChar),
+        ];
+        let rows: Vec<Vec<justybase_db2::Db2Value>> = (1..=7_i64)
+            .map(|i| {
+                vec![
+                    justybase_db2::Db2Value::Integer(i),
+                    if i % 2 == 0 {
+                        justybase_db2::Db2Value::Null
+                    } else {
+                        justybase_db2::Db2Value::Text(format!("row_{i}"))
+                    },
+                ]
+            })
+            .collect();
+        let row_stream = InMemoryRowStream {
+            columns: cols.clone(),
+            rows,
+            index: 0,
+            fail_at: None,
+        };
+
+        let mut stream = Db2ArrowStream::from_row_stream(row_stream, 3, None);
+        let schema = stream.schema();
+        assert_eq!(schema.fields().len(), 2);
+        assert_eq!(schema.field(0).name(), "id");
+        assert_eq!(schema.field(0).data_type(), &DataType::Int64);
+        assert_eq!(schema.field(1).name(), "name");
+        assert_eq!(schema.field(1).data_type(), &DataType::Utf8);
+
+        let mut batches = Vec::new();
+        while let Some(res) = stream.next_batch().await {
+            let batch = res.expect("valid batch");
+            assert_eq!(batch.schema(), schema);
+            batches.push(batch);
+        }
+        assert!(stream.next_batch().await.is_none());
+
+        let counts: Vec<usize> = batches.iter().map(RecordBatch::num_rows).collect();
+        assert_eq!(counts, vec![3, 3, 1]);
+        let first_ids = batches[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("Int64Array");
+        assert_eq!(first_ids.value(0), 1);
+        assert_eq!(first_ids.value(2), 3);
+        let first_names = batches[0]
+            .column(1)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("StringArray");
+        assert_eq!(first_names.value(0), "row_1");
+        assert!(first_names.is_null(1));
+
+        let empty_rows = InMemoryRowStream {
+            columns: cols,
+            rows: Vec::new(),
+            index: 0,
+            fail_at: None,
+        };
+        let mut empty_stream = Db2ArrowStream::from_row_stream(empty_rows, 4, None);
+        assert_eq!(empty_stream.schema(), schema);
+        assert!(empty_stream.next_batch().await.is_none());
+        assert!(empty_stream.next_batch().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn db2_arrow_stream_error_mapping_and_cancel_handle() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+        use vertebra_db::ArrowStreamSourceExt;
+
+        use crate::config::parse_db2_dsn;
+        use crate::secrets::Db2StagedSecrets;
+
+        struct FlagCancel(Arc<AtomicBool>);
+        impl CancelHandle for FlagCancel {
+            fn cancel(&self) -> BoxFuture<'_, Result<(), TransportError>> {
+                self.0.store(true, Ordering::SeqCst);
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        assert!(matches!(
+            db2_error_to_transport(Db2Error::cancelled("interrupted")),
+            TransportError::Cancelled
+        ));
+        assert!(matches!(
+            db2_error_to_transport(Db2Error::config("bad dsn")),
+            TransportError::InvalidConfig(_)
+        ));
+        assert!(matches!(
+            db2_error_to_transport(Db2Error::connection_failure("socket closed")),
+            TransportError::Closed
+        ));
+        assert!(matches!(
+            db2_error_to_transport(Db2Error::connection_failure("reset by peer")),
+            TransportError::Io(_)
+        ));
+        assert!(matches!(
+            db2_error_to_transport(Db2Error::data("decimal overflow")),
+            TransportError::Io(_)
+        ));
+
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancel_handle: Arc<dyn CancelHandle> = Arc::new(FlagCancel(Arc::clone(&cancelled)));
+        let failing_rows = InMemoryRowStream {
+            columns: vec![make_col("n", Db2SqlType::Integer)],
+            rows: vec![
+                vec![justybase_db2::Db2Value::Integer(1)],
+                vec![justybase_db2::Db2Value::Integer(2)],
+                vec![justybase_db2::Db2Value::Integer(3)],
+            ],
+            index: 0,
+            fail_at: Some(2),
+        };
+        let mut stream = Db2ArrowStream::from_row_stream(failing_rows, 2, Some(cancel_handle));
+        stream
+            .cancel_handle()
+            .expect("cancel handle")
+            .cancel()
+            .await
+            .expect("cancel ok");
+        assert!(cancelled.load(Ordering::SeqCst));
+
+        let first = stream
+            .next_batch()
+            .await
+            .expect("batch 1")
+            .expect("ok batch 1");
+        assert_eq!(first.num_rows(), 2);
+        let err = stream
+            .next_batch()
+            .await
+            .expect("error at row 2")
+            .expect_err("mid-stream failure");
+        assert!(matches!(err, TransportError::Io(_)));
+        assert!(stream.next_batch().await.is_none());
+
+        // Exercise the native Db2CancelHandle CancelHandle impl directly.
+        let cfg = parse_db2_dsn("db2://u:p@h/DB").expect("parse");
+        let secrets = Db2StagedSecrets::stage(&cfg).expect("stage");
+        let native_cancel = Db2CancelHandle::unsupported(Duration::from_secs(5), secrets);
+        let err = CancelHandle::cancel(&native_cancel)
+            .await
+            .expect_err("unsupported interrupt handle must error");
+        assert!(matches!(err, TransportError::Io(_)));
+        native_cancel.mark_closed();
+        CancelHandle::cancel(&native_cancel)
+            .await
+            .expect("closed cancel handle is no-op");
     }
 }

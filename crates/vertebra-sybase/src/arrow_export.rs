@@ -1,6 +1,9 @@
 //! Streaming `VTBARROW` POSIX shared-memory Arrow IPC exporter for `vertebra-sybase`.
 
+use std::io;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 
 use arrow_array::{
     ArrayRef, BinaryArray, BooleanArray, Date32Array, Decimal128Array, Float32Array, Float64Array,
@@ -8,13 +11,20 @@ use arrow_array::{
     Time64MicrosecondArray, TimestampMicrosecondArray, UInt8Array, UInt16Array, UInt32Array,
     UInt64Array,
 };
-use arrow_schema::{DataType, Field, Schema, TimeUnit};
+use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use chrono::{Datelike, Timelike};
+use tokio::sync::mpsc;
+use vertebra_db::arrow_ffi::decode_arrow_ipc_or_vtbarrow;
 use vertebra_db::arrow_shm::next_shm_name;
-use vertebra_db::arrow_shm::{ArrowIpcDelivery, ThresholdArrowBatchWriter};
+use vertebra_db::arrow_shm::{ArrowIpcDelivery, ShmArrowFrameHeader, ThresholdArrowBatchWriter};
+use vertebra_db::{
+    ArrowStreamSource, BoxFuture, CancelHandle, ChannelArrowStreamSource, TransportError,
+    VecArrowStreamSource,
+};
 
 use crate::codecs::{SybaseCellValue, SybaseColumnMeta, SybaseDecimal, SybaseTypeId};
-use crate::errors::SybaseError;
+use crate::errors::{SybaseError, SybaseErrorKind};
+use crate::transport::SybaseCancelHandle;
 
 /// Default initial byte capacity (`64 KiB`) for Sybase `VTBARROW` Arrow shared-memory segments.
 pub const DEFAULT_SYBASE_ARROW_SHM_CAPACITY: usize = 64 * 1024;
@@ -469,11 +479,342 @@ impl SybaseArrowStreamExporter {
         Ok(())
     }
 
+    /// Return the Arrow [`SchemaRef`] declared for this exporter.
+    #[must_use]
+    pub fn schema(&self) -> SchemaRef {
+        Arc::clone(&self.schema)
+    }
+
     /// Flush any remaining rows, append the Arrow IPC EOS marker, and return the inline bytes or
     /// the shared-memory segment.
     pub fn finish(mut self) -> Result<ArrowIpcDelivery, SybaseError> {
         self.flush_buffered_rows()?;
         self.writer.finish().map_err(SybaseError::protocol)
+    }
+
+    /// Flush this exporter and wrap its emitted batches in a pure-Rust [`SybaseArrowStream`].
+    pub fn into_arrow_stream(
+        self,
+        cancel: Option<Arc<dyn CancelHandle>>,
+    ) -> Result<SybaseArrowStream, TransportError> {
+        let delivery = self.finish().map_err(sybase_error_to_transport)?;
+        SybaseArrowStream::from_delivery(delivery, cancel)
+    }
+}
+
+fn map_sybase_error_ref(err: &SybaseError) -> TransportError {
+    match err.kind {
+        SybaseErrorKind::QueryCancelled => TransportError::Cancelled,
+        SybaseErrorKind::ConnectionFailure => {
+            if err.message.to_ascii_lowercase().contains("closed") {
+                TransportError::Closed
+            } else {
+                TransportError::Io(io::Error::new(
+                    io::ErrorKind::ConnectionReset,
+                    err.message.clone(),
+                ))
+            }
+        }
+        SybaseErrorKind::Interface => TransportError::InvalidConfig(err.message.clone()),
+        _ => TransportError::Io(io::Error::other(err.message.clone())),
+    }
+}
+
+/// Map a [`SybaseError`] into an engine-neutral [`TransportError`].
+#[must_use]
+pub fn sybase_error_to_transport(err: SybaseError) -> TransportError {
+    map_sybase_error_ref(&err)
+}
+
+impl CancelHandle for SybaseCancelHandle {
+    fn cancel(&self) -> BoxFuture<'_, Result<(), TransportError>> {
+        self.cancel();
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// Bounded chunked [`RecordBatch`] builder over [`rows_to_record_batch`].
+pub struct SybaseArrowBatchBuilder {
+    schema: SchemaRef,
+    columns: Vec<SybaseColumnMeta>,
+    row_buffer: Vec<Vec<SybaseCellValue>>,
+    batch_size: usize,
+}
+
+impl SybaseArrowBatchBuilder {
+    /// Create a bounded batch builder for `columns` with `batch_size >= 1`.
+    pub fn new(columns: &[SybaseColumnMeta], batch_size: usize) -> Result<Self, SybaseError> {
+        if batch_size == 0 {
+            return Err(SybaseError::config(
+                "Sybase Arrow stream batch_size must be >= 1",
+            ));
+        }
+        Ok(Self {
+            schema: build_arrow_schema(columns),
+            columns: columns.to_vec(),
+            row_buffer: Vec::with_capacity(batch_size.min(4_096)),
+            batch_size,
+        })
+    }
+
+    /// Return the Arrow [`SchemaRef`] shared by all batches produced by this builder.
+    #[must_use]
+    pub fn schema(&self) -> SchemaRef {
+        Arc::clone(&self.schema)
+    }
+
+    /// Push one decoded row and return a flushed [`RecordBatch`] whenever `batch_size` is reached.
+    pub fn push_row(
+        &mut self,
+        row: Vec<SybaseCellValue>,
+    ) -> Result<Option<RecordBatch>, SybaseError> {
+        self.row_buffer.push(row);
+        if self.row_buffer.len() >= self.batch_size {
+            return self.flush_buffered_rows();
+        }
+        Ok(None)
+    }
+
+    /// Flush any remaining buffered rows into a final [`RecordBatch`], or `Ok(None)` when empty.
+    pub fn finish(mut self) -> Result<Option<RecordBatch>, SybaseError> {
+        self.flush_buffered_rows()
+    }
+
+    fn flush_buffered_rows(&mut self) -> Result<Option<RecordBatch>, SybaseError> {
+        if self.row_buffer.is_empty() {
+            return Ok(None);
+        }
+        let batch =
+            rows_to_record_batch(Arc::clone(&self.schema), &self.columns, &self.row_buffer)?;
+        self.row_buffer.clear();
+        Ok(Some(batch))
+    }
+}
+
+/// Async bounded producer feeding decoded Sybase rows into a [`SybaseArrowStream`].
+pub struct SybaseArrowBatchSender {
+    builder: SybaseArrowBatchBuilder,
+    tx: mpsc::Sender<Result<RecordBatch, TransportError>>,
+}
+
+impl SybaseArrowBatchSender {
+    /// Push one decoded row, sending a [`RecordBatch`] on the bounded channel whenever
+    /// `batch_size` rows accumulate. Returns `Ok(false)` when the consumer has dropped.
+    pub async fn push_row(&mut self, row: Vec<SybaseCellValue>) -> Result<bool, TransportError> {
+        match self.builder.push_row(row) {
+            Ok(Some(batch)) => Ok(self.tx.send(Ok(batch)).await.is_ok()),
+            Ok(None) => Ok(true),
+            Err(err) => {
+                let for_stream = map_sybase_error_ref(&err);
+                let for_caller = sybase_error_to_transport(err);
+                let _ = self.tx.send(Err(for_stream)).await;
+                Err(for_caller)
+            }
+        }
+    }
+
+    /// Flush any remaining buffered rows and close the stream cleanly.
+    pub async fn finish(self) -> Result<(), TransportError> {
+        let Self { builder, tx } = self;
+        match builder.finish() {
+            Ok(Some(batch)) => {
+                let _ = tx.send(Ok(batch)).await;
+                Ok(())
+            }
+            Ok(None) => Ok(()),
+            Err(err) => {
+                let for_stream = map_sybase_error_ref(&err);
+                let for_caller = sybase_error_to_transport(err);
+                let _ = tx.send(Err(for_stream)).await;
+                Err(for_caller)
+            }
+        }
+    }
+
+    /// Forward a terminal [`SybaseError`] mapped to [`TransportError`] into the stream.
+    pub async fn send_error(self, err: SybaseError) {
+        let _ = self.tx.send(Err(sybase_error_to_transport(err))).await;
+    }
+}
+
+enum SybaseStreamInner {
+    Channel(ChannelArrowStreamSource),
+    ChunkedRows {
+        schema: SchemaRef,
+        columns: Vec<SybaseColumnMeta>,
+        rows: Vec<Vec<SybaseCellValue>>,
+        offset: usize,
+        batch_size: usize,
+        cancel: Option<Arc<dyn CancelHandle>>,
+        exhausted: bool,
+    },
+    Vec(VecArrowStreamSource),
+}
+
+/// Pure-Rust [`ArrowStreamSource`] streaming bounded Arrow [`RecordBatch`] chunks from Sybase
+/// results paired with an optional [`CancelHandle`] (such as [`SybaseCancelHandle`]).
+pub struct SybaseArrowStream {
+    inner: SybaseStreamInner,
+}
+
+impl SybaseArrowStream {
+    /// Wrap a bounded `RecordBatch` channel paired with an optional [`CancelHandle`].
+    #[must_use]
+    pub fn from_channel(
+        schema: SchemaRef,
+        rx: mpsc::Receiver<Result<RecordBatch, TransportError>>,
+        cancel: Option<Arc<dyn CancelHandle>>,
+    ) -> Self {
+        Self {
+            inner: SybaseStreamInner::Channel(ChannelArrowStreamSource::new(schema, rx, cancel)),
+        }
+    }
+
+    /// Create a paired `(SybaseArrowBatchSender, SybaseArrowStream)` backed by a bounded channel
+    /// and [`rows_to_record_batch`] chunking.
+    pub fn channel(
+        columns: &[SybaseColumnMeta],
+        batch_size: usize,
+        channel_capacity: usize,
+        cancel: Option<Arc<dyn CancelHandle>>,
+    ) -> Result<(SybaseArrowBatchSender, Self), TransportError> {
+        let builder =
+            SybaseArrowBatchBuilder::new(columns, batch_size).map_err(sybase_error_to_transport)?;
+        let schema = builder.schema();
+        let (tx, rx) = mpsc::channel(channel_capacity.max(1));
+        Ok((
+            SybaseArrowBatchSender { builder, tx },
+            Self::from_channel(schema, rx, cancel),
+        ))
+    }
+
+    /// Stream decoded Sybase rows lazily in bounded `batch_size` [`RecordBatch`] chunks paired
+    /// with an optional [`CancelHandle`].
+    pub fn from_rows(
+        columns: &[SybaseColumnMeta],
+        rows: Vec<Vec<SybaseCellValue>>,
+        batch_size: usize,
+        cancel: Option<Arc<dyn CancelHandle>>,
+    ) -> Result<Self, TransportError> {
+        if batch_size == 0 {
+            return Err(TransportError::InvalidConfig(
+                "Sybase Arrow stream batch_size must be >= 1".to_string(),
+            ));
+        }
+        let schema = build_arrow_schema(columns);
+        let exhausted = rows.is_empty();
+        Ok(Self {
+            inner: SybaseStreamInner::ChunkedRows {
+                schema,
+                columns: columns.to_vec(),
+                rows,
+                offset: 0,
+                batch_size,
+                cancel,
+                exhausted,
+            },
+        })
+    }
+
+    /// Decode a finalized [`ArrowIpcDelivery`] (from [`SybaseArrowStreamExporter::finish`]) into
+    /// a [`SybaseArrowStream`], preserving the declared schema on zero-row results.
+    pub fn from_delivery(
+        delivery: ArrowIpcDelivery,
+        cancel: Option<Arc<dyn CancelHandle>>,
+    ) -> Result<Self, TransportError> {
+        let decoded = match delivery {
+            ArrowIpcDelivery::Inline { ipc_bytes, .. } => decode_arrow_ipc_or_vtbarrow(&ipc_bytes)
+                .map_err(|msg| TransportError::Io(io::Error::other(msg)))?,
+            ArrowIpcDelivery::Shm {
+                byte_len, region, ..
+            } => {
+                let total_len =
+                    ShmArrowFrameHeader::SIZE
+                        .checked_add(byte_len)
+                        .ok_or_else(|| {
+                            TransportError::Io(io::Error::other("VTBARROW frame length overflow"))
+                        })?;
+                // SAFETY: `region` was finalized by `ThresholdArrowBatchWriter::finish` and stays
+                // mapped for the duration of decoding into owned Arrow buffers.
+                let slice = unsafe { region.as_slice() };
+                if slice.len() < total_len {
+                    return Err(TransportError::Io(io::Error::other(
+                        "VTBARROW region shorter than declared payload length",
+                    )));
+                }
+                decode_arrow_ipc_or_vtbarrow(&slice[..total_len])
+                    .map_err(|msg| TransportError::Io(io::Error::other(msg)))?
+            }
+        };
+        let schema = decoded.schema();
+        let mut batches = Vec::new();
+        for batch_res in decoded {
+            let batch = batch_res.map_err(|err| {
+                TransportError::Io(io::Error::other(format!(
+                    "failed to decode Sybase Arrow batch: {err}"
+                )))
+            })?;
+            if batch.num_rows() > 0 {
+                batches.push(batch);
+            }
+        }
+        let mut vec_src = VecArrowStreamSource::new(schema, batches);
+        if let Some(handle) = cancel {
+            vec_src = vec_src.with_cancel(handle);
+        }
+        Ok(Self {
+            inner: SybaseStreamInner::Vec(vec_src),
+        })
+    }
+}
+
+impl ArrowStreamSource for SybaseArrowStream {
+    fn schema(&self) -> SchemaRef {
+        match &self.inner {
+            SybaseStreamInner::Channel(src) => src.schema(),
+            SybaseStreamInner::ChunkedRows { schema, .. } => Arc::clone(schema),
+            SybaseStreamInner::Vec(src) => src.schema(),
+        }
+    }
+
+    fn poll_next_batch(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<RecordBatch, TransportError>>> {
+        match &mut self.inner {
+            SybaseStreamInner::Channel(src) => Pin::new(src).poll_next_batch(cx),
+            SybaseStreamInner::ChunkedRows {
+                schema,
+                columns,
+                rows,
+                offset,
+                batch_size,
+                exhausted,
+                ..
+            } => {
+                if *exhausted || *offset >= rows.len() {
+                    *exhausted = true;
+                    return Poll::Ready(None);
+                }
+                let end = (*offset + *batch_size).min(rows.len());
+                let res = rows_to_record_batch(Arc::clone(schema), columns, &rows[*offset..end])
+                    .map_err(sybase_error_to_transport);
+                *offset = end;
+                if *offset >= rows.len() || res.is_err() {
+                    *exhausted = true;
+                }
+                Poll::Ready(Some(res))
+            }
+            SybaseStreamInner::Vec(src) => Pin::new(src).poll_next_batch(cx),
+        }
+    }
+
+    fn cancel_handle(&self) -> Option<Arc<dyn CancelHandle>> {
+        match &self.inner {
+            SybaseStreamInner::Channel(src) => src.cancel_handle(),
+            SybaseStreamInner::ChunkedRows { cancel, .. } => cancel.as_ref().map(Arc::clone),
+            SybaseStreamInner::Vec(src) => src.cancel_handle(),
+        }
     }
 }
 
@@ -726,5 +1067,149 @@ mod tests {
         let mul_err = rescale_decimal(&mul_overflow, 1)
             .expect_err("mantissa multiplication overflow must fail");
         assert_eq!(mul_err.kind, SybaseErrorKind::Data);
+    }
+
+    #[tokio::test]
+    async fn sybase_arrow_stream_multi_batch_zero_row_and_exporter_parity() {
+        use vertebra_db::ArrowStreamSourceExt;
+
+        let cols = vec![
+            col("id", SybaseTypeId::Int4, false),
+            col("label", SybaseTypeId::VarChar, true),
+        ];
+        let rows: Vec<Vec<SybaseCellValue>> = (1..=5_i64)
+            .map(|i| {
+                vec![
+                    SybaseCellValue::Int64(i),
+                    if i == 2 {
+                        SybaseCellValue::Null
+                    } else {
+                        SybaseCellValue::String(format!("v{i}"))
+                    },
+                ]
+            })
+            .collect();
+
+        let mut stream =
+            SybaseArrowStream::from_rows(&cols, rows, 2, None).expect("from_rows stream");
+        let schema = stream.schema();
+        assert_eq!(schema.fields().len(), 2);
+        assert_eq!(schema.field(0).name(), "id");
+        assert_eq!(schema.field(0).data_type(), &DataType::Int32);
+        assert_eq!(schema.field(1).name(), "label");
+        assert_eq!(schema.field(1).data_type(), &DataType::Utf8);
+
+        let mut batches = Vec::new();
+        while let Some(res) = stream.next_batch().await {
+            let batch = res.expect("valid batch");
+            assert_eq!(batch.schema(), schema);
+            batches.push(batch);
+        }
+        assert!(stream.next_batch().await.is_none());
+        let counts: Vec<usize> = batches.iter().map(RecordBatch::num_rows).collect();
+        assert_eq!(counts, vec![2, 2, 1]);
+
+        let mut empty_stream =
+            SybaseArrowStream::from_rows(&cols, Vec::new(), 4, None).expect("empty stream");
+        assert_eq!(empty_stream.schema(), schema);
+        assert!(empty_stream.next_batch().await.is_none());
+        assert!(empty_stream.next_batch().await.is_none());
+
+        let mut exporter = SybaseArrowStreamExporter::new(&cols, 2, 0).expect("exporter");
+        assert_eq!(exporter.schema(), schema);
+        for i in 1..=3_i64 {
+            exporter
+                .push_row(vec![
+                    SybaseCellValue::Int64(i),
+                    SybaseCellValue::String(format!("e{i}")),
+                ])
+                .expect("push row");
+        }
+        let mut from_exp = exporter.into_arrow_stream(None).expect("into_arrow_stream");
+        assert_eq!(from_exp.schema(), schema);
+        let mut exp_counts = Vec::new();
+        while let Some(res) = from_exp.next_batch().await {
+            exp_counts.push(res.expect("batch").num_rows());
+        }
+        assert_eq!(exp_counts, vec![2, 1]);
+
+        let zero_exp = SybaseArrowStreamExporter::new(&cols, 2, 0).expect("zero exporter");
+        let mut zero_from_exp = zero_exp.into_arrow_stream(None).expect("zero stream");
+        assert_eq!(zero_from_exp.schema(), schema);
+        assert!(zero_from_exp.next_batch().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn sybase_arrow_stream_cancel_handle_and_error_mapping() {
+        use vertebra_db::ArrowStreamSourceExt;
+
+        use crate::transport::SybaseCancelState;
+
+        assert!(matches!(
+            sybase_error_to_transport(SybaseError::cancelled("query cancelled")),
+            TransportError::Cancelled
+        ));
+        assert!(matches!(
+            sybase_error_to_transport(SybaseError::config("bad batch_size")),
+            TransportError::InvalidConfig(_)
+        ));
+        assert!(matches!(
+            sybase_error_to_transport(SybaseError::connection_failure("session closed")),
+            TransportError::Closed
+        ));
+        assert!(matches!(
+            sybase_error_to_transport(SybaseError::connection_failure("tcp reset")),
+            TransportError::Io(_)
+        ));
+        assert!(matches!(
+            sybase_error_to_transport(SybaseError::data("overflow")),
+            TransportError::Io(_)
+        ));
+
+        let cols = vec![col("n", SybaseTypeId::Int4, false)];
+        let bad_batch = SybaseArrowStream::from_rows(&cols, Vec::new(), 0, None);
+        assert!(matches!(bad_batch, Err(TransportError::InvalidConfig(_))));
+
+        let cancel_state = Arc::new(SybaseCancelState::new());
+        let cancel_handle: Arc<dyn CancelHandle> =
+            Arc::new(SybaseCancelHandle::new(Arc::clone(&cancel_state)));
+        let (mut sender, mut stream) =
+            SybaseArrowStream::channel(&cols, 2, 2, Some(cancel_handle)).expect("channel");
+
+        let handle = stream.cancel_handle().expect("cancel handle");
+        assert!(!cancel_state.take_armed());
+        handle.cancel().await.expect("cancel signal");
+        assert!(cancel_state.take_armed());
+
+        assert!(
+            sender
+                .push_row(vec![SybaseCellValue::Int64(10)])
+                .await
+                .expect("push 1")
+        );
+        assert!(
+            sender
+                .push_row(vec![SybaseCellValue::Int64(20)])
+                .await
+                .expect("push 2")
+        );
+        sender
+            .send_error(SybaseError::cancelled("Sybase query cancelled"))
+            .await;
+
+        let batch = stream
+            .next_batch()
+            .await
+            .expect("first batch")
+            .expect("ok batch");
+        assert_eq!(batch.num_rows(), 2);
+        let err = stream
+            .next_batch()
+            .await
+            .expect("cancel error")
+            .expect_err("must yield Cancelled");
+        assert!(matches!(err, TransportError::Cancelled));
+        assert_eq!(err.sqlstate(), Some("57014"));
+        assert!(stream.next_batch().await.is_none());
     }
 }

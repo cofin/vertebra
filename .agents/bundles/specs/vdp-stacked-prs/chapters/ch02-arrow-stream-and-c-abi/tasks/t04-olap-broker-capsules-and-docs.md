@@ -5,7 +5,7 @@ chapter_id: ch02-arrow-stream-and-c-abi
 title: "Add BigQuery, Databricks, and DuckDB streaming broker parity and sync OKF docs"
 description: "Implement BrokerDialect, GenericBrokerEngine, and broker_engine_capsule() for vertebra-bigquery and vertebra-databricks, add select_arrow_ipc paging on DuckDBBrokerDialect, register bigquery and databricks in Python BrokerEngineDiscovery and BaseBrokerTransport, and update OKF docs."
 status: stable
-state: pending
+state: completed
 priority: P2
 verification_strategy: behavior_tdd
 worksheet_format: full
@@ -58,7 +58,10 @@ plan_revision: 2
 plan_commit: "9e85026a8"
 claimed_by: null
 claimed_at: null
-commit: null
+commit: "5ce076f30"
+last_verified_at: "2027-01-02T01:45:00Z"
+last_verified_commit: "5ce076f30"
+verification_evidence: "Rust broker tests (BigQuery 7/7, Databricks 7/7, DuckDB 12/12), Python broker pytest (163/163), mypy.stubtest (3/3), ruff, mypy --platform linux, flow okf validate (190 files, 0 errors), make review-check"
 sources:
   - id: db-broker-state
     resource: repo:crates/vertebra-db/src/broker_state.rs::BrokerDialect
@@ -68,7 +71,7 @@ sources:
     title: "Cross-cdylib BrokerEngineCapsule ABI constructor"
   - id: duckdb-broker
     resource: repo:crates/vertebra-duckdb/src/broker.rs
-    title: "DuckDB broker dialect missing select_arrow_ipc paging"
+    title: "DuckDB broker dialect with paged select_arrow_ipc"
   - id: bq-lib
     resource: repo:crates/vertebra-bigquery/src/lib.rs
     title: "BigQuery native extension exports"
@@ -168,11 +171,11 @@ cargo test -p vertebra-duckdb -p vertebra-bigquery -p vertebra-databricks broker
 
 ## Notes & Discoveries
 
-- `python/vertebra/extensions/broker/transport.py` enforces `BaseBrokerTransport._SUPPORTED_BROKER_DIALECT_TAGS` (`frozenset({1, 2, 3, 4, 5, 6, 15, 16})`) before dispatching DBRPC frames; adding `7` and `13` there alongside `engines.py` is mandatory for BigQuery and Databricks broker execution to work from Python.
+- `python/vertebra/extensions/broker/transport.py` enforces `BaseBrokerTransport._SUPPORTED_BROKER_DIALECT_TAGS` (`frozenset({1, 2, 3, 4, 5, 6, 7, 13, 15, 16})`) before dispatching DBRPC frames, pairing tags `7` (`bigquery`) and `13` (`databricks`) with `BrokerEngineDiscovery.ENGINE_MODULES`.
 
 [^db-broker-state]: `crates/vertebra-db/src/broker_state.rs::BrokerDialect` — `BrokerDialect` trait, `GenericBrokerEngine`, and `split_ipc_into_pages`.
 [^db-broker-capsule]: `crates/vertebra-db/src/broker_capsule.rs::new_broker_engine_pycapsule` — Cross-cdylib `BrokerEngineCapsule` ABI constructor.
-[^duckdb-broker]: `crates/vertebra-duckdb/src/broker.rs` — DuckDB broker dialect missing `select_arrow_ipc` paging.
+[^duckdb-broker]: `crates/vertebra-duckdb/src/broker.rs` — DuckDB broker dialect with paged `select_arrow_ipc`.
 [^bq-lib]: `crates/vertebra-bigquery/src/lib.rs` — BigQuery native extension exports.
 [^dbx-lib]: `crates/vertebra-databricks/src/lib.rs` — Databricks native extension exports.
 [^py-broker-engines]: `python/vertebra/extensions/broker/engines.py::BrokerEngineDiscovery` — `BrokerEngineDiscovery` `ENGINE_MODULES` tuple.

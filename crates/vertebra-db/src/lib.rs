@@ -18,13 +18,18 @@
 //! - Direct JSON and MessagePack result encoding (`wire_encode`).
 
 #[cfg(feature = "arrow-ffi")]
+pub mod arrow_c_abi;
+#[cfg(feature = "arrow-ffi")]
 pub mod arrow_ffi;
 #[cfg(feature = "arrow-shm")]
 pub mod arrow_shm;
+#[cfg(feature = "arrow-ffi")]
+pub mod arrow_stream;
 #[cfg(feature = "broker")]
 pub mod broker_capsule;
 #[cfg(feature = "broker")]
 pub mod broker_state;
+pub mod cancel;
 pub mod civil;
 #[cfg(feature = "transport")]
 pub mod connection;
@@ -67,6 +72,12 @@ pub fn install_rustls_provider() {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 }
 
+#[cfg(feature = "arrow-ffi")]
+pub use arrow_c_abi::{
+    FFI_ArrowArray, FFI_ArrowArrayStream, FFI_ArrowSchema, collect_stream_to_ipc_bytes,
+    decode_ipc_bytes_to_stream, encode_batches_to_ipc_bytes, export_record_batch_ffi,
+    export_stream_ffi, import_record_batch_ffi, import_stream_ffi,
+};
 #[cfg(all(feature = "arrow-ffi", feature = "arrow-shm"))]
 pub use arrow_ffi::decode_arrow_ipc_or_vtbarrow;
 #[cfg(feature = "arrow-ffi")]
@@ -91,6 +102,12 @@ pub use arrow_shm::{
     ShmArrowBatchWriter, ThresholdArrowBatchWriter, parse_ipc_stream_frames,
     write_batches_to_shm_ipc, write_batches_to_shm_unregistered,
 };
+#[cfg(feature = "arrow-ffi")]
+pub use arrow_stream::{
+    ArrowStreamBlockingReader, ArrowStreamSource, ArrowStreamSourceExt, BlockingBatchQueue,
+    BlockingProducerCloseGuard, ChannelArrowStreamSource, NextBatchFuture, VecArrowStreamSource,
+    poll_channel_with_cancel,
+};
 #[cfg(all(feature = "broker", feature = "pyo3"))]
 pub use broker_capsule::new_broker_engine_pycapsule;
 #[cfg(feature = "broker")]
@@ -110,10 +127,14 @@ pub use broker_state::{
     BrokerArrowPage, BrokerArrowResult, BrokerDialect, BrokerExecOutcome, BrokerPinnedOp,
     BrokerUnpinnedOp, GenericBrokerEngine,
 };
+pub use cancel::{
+    BoxFuture, CancelHandle, CancelSignal, FlaggedCancelHandle, TransportError,
+    wrap_cancel_with_signal,
+};
 #[cfg(feature = "transport")]
 pub use connection::{
-    BoxFuture, CancelHandle, ConnectOptions, Connection, EndpointTarget, TlsMode, TlsProfile,
-    TransportError, TransportStream, validate_tls_profile_mode,
+    ConnectOptions, Connection, EndpointTarget, TlsMode, TlsProfile, TransportStream,
+    validate_tls_profile_mode,
 };
 #[cfg(feature = "dialer")]
 pub use dialer::{
