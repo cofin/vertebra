@@ -5,7 +5,7 @@ chapter_id: ch01-optional-pyo3-and-upgrades
 title: "Verify zero-libpython pure-Rust linkage and update tech-stack.md"
 description: "Add a pure-Rust integration test linking vertebra-storage and all 14 driver crates with default-features = false, assert zero libpython symbols via otool -L / ldd, exercise set_embedded_runtime_handle without pyo3, and update OKF tech-stack.md."
 status: stable
-state: pending
+state: completed
 priority: P0
 verification_strategy: integration_acceptance
 worksheet_format: compact
@@ -17,7 +17,10 @@ read_set:
   - crates/vertebra-http/Cargo.toml
   - .agents/bundles/product/tech-stack.md
 files:
+  - Cargo.lock
   - crates/vertebra-test-support/Cargo.toml
+  - crates/vertebra-test-support/src/lib.rs
+  - crates/vertebra-test-support/src/pure_rust_verify.rs
   - .agents/bundles/product/tech-stack.md
 tests:
   - crates/vertebra-test-support/tests/pure_rust_link.rs
@@ -26,7 +29,10 @@ plan_revision: 2
 plan_commit: "9e85026a8"
 claimed_by: null
 claimed_at: null
-commit: null
+commit: "22cbf824e"
+last_verified_at: "2027-01-02T00:20:00Z"
+last_verified_commit: "22cbf824e"
+verification_evidence: "cargo tree confirms 0 pyo3 in pure-rust-verify; PYO3_PYTHON=/nonexistent/python pure_rust_link 3/3 passed (zero libpython/Python.framework via otool -L, set_embedded_runtime_handle + ObjectStoreEngine roundtrip, all 15 crates linked); clippy --all-features -D warnings and workspace check exit 0; tech-stack.md synced"
 sources:
   - id: test-support-cargo
     resource: repo:crates/vertebra-test-support/Cargo.toml

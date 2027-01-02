@@ -6,7 +6,7 @@ chapter_id: ch01-optional-pyo3-and-upgrades
 title: "Chapter 1: Dependency Upgrades & Optional PyO3 (#718)"
 description: "Upgrade Python, Rust, and TypeScript workspace dependencies first, extract pure-Rust vertebra_core::runtime, migrate next_shm_name, and make pyo3 optional across vertebra-storage and all 14 database driver crates."
 status: stable
-state: planned
+state: active
 planning_quality: standard
 planning_degraded_reason: null
 planning_status: complete
@@ -14,8 +14,8 @@ depends_on_chapters: []
 replan_trigger: null
 plan_revision: 2
 plan_commit: "9e85026a8"
-current_task: "ch01:t01"
-last_verified_checkpoint: null
+current_task: null
+last_verified_checkpoint: "22cbf824e"
 last_reviewed_commit: null
 generated:
   by: "flow/0.30.1"
@@ -41,8 +41,8 @@ sources:
     resource: repo:crates/vertebra-core/build.rs
     title: "Reference CARGO_FEATURE_PYO3 and CARGO_CFG_UNIX build script"
   - id: core-runtime
-    resource: repo:crates/vertebra-core/src/py_async/runtime.rs::RuntimeConfig
-    title: "Pure-Rust Tokio runtime holder nested under py_async"
+    resource: repo:crates/vertebra-core/src/runtime.rs::RuntimeConfig
+    title: "Pure-Rust Tokio runtime holder under feature = runtime"
   - id: db-cargo
     resource: repo:crates/vertebra-db/Cargo.toml
     title: "vertebra-db feature definitions and optional pyo3"
@@ -50,11 +50,11 @@ sources:
     resource: repo:crates/vertebra-db/src/arrow_shm.rs::next_shm_name
     title: "Pure-Rust POSIX SHM naming helper in vertebra-db"
   - id: db-py-cursor
-    resource: repo:crates/vertebra-db/src/py_cursor.rs::PlanLruCache
-    title: "PyO3 cursor utilities currently housing pure-Rust PlanLruCache and lock_state"
+    resource: repo:crates/vertebra-db/src/plan_cache.rs::PlanLruCache
+    title: "Pure-Rust PlanLruCache and ShardedPlanCache module in vertebra-db"
   - id: db-py-errors
-    resource: repo:crates/vertebra-db/src/py_errors.rs::DbErrorClass
-    title: "PyO3 error utilities currently housing pure-Rust DbErrorClass and classify_sqlstate"
+    resource: repo:crates/vertebra-db/src/errors.rs::DbErrorClass
+    title: "Pure-Rust DbErrorClass and classify_sqlstate module in vertebra-db"
   - id: http-main
     resource: repo:crates/vertebra-http/src/main.rs
     title: "Server runtime startup calling set_embedded_runtime_handle"
@@ -98,7 +98,7 @@ First, `ch01:t01` upgrades workspace Python, Rust, and TypeScript packages and c
 ### 1.2 Scoped Source Surface
 
 - **Workspace Manifests**: [`Cargo.toml`](../../../../../../Cargo.toml)[^root-cargo], [`pyproject.toml`](../../../../../../pyproject.toml)[^root-pyproject], [`js/vertebra-client/package.json`](../../../../../../js/vertebra-client/package.json)[^ts-package].
-- **Core Runtime & Shared DB**: [`crates/vertebra-core/Cargo.toml`](../../../../../../crates/vertebra-core/Cargo.toml)[^core-cargo], [`crates/vertebra-core/build.rs`](../../../../../../crates/vertebra-core/build.rs)[^core-build], [`crates/vertebra-core/src/py_async/runtime.rs`](../../../../../../crates/vertebra-core/src/py_async/runtime.rs)[^core-runtime], [`crates/vertebra-db/Cargo.toml`](../../../../../../crates/vertebra-db/Cargo.toml)[^db-cargo], [`crates/vertebra-db/src/arrow_shm.rs`](../../../../../../crates/vertebra-db/src/arrow_shm.rs)[^db-arrow-shm], [`crates/vertebra-db/src/py_cursor.rs`](../../../../../../crates/vertebra-db/src/py_cursor.rs)[^db-py-cursor], [`crates/vertebra-db/src/py_errors.rs`](../../../../../../crates/vertebra-db/src/py_errors.rs)[^db-py-errors], [`crates/vertebra-http/src/main.rs`](../../../../../../crates/vertebra-http/src/main.rs)[^http-main].
+- **Core Runtime & Shared DB**: [`crates/vertebra-core/Cargo.toml`](../../../../../../crates/vertebra-core/Cargo.toml)[^core-cargo], [`crates/vertebra-core/build.rs`](../../../../../../crates/vertebra-core/build.rs)[^core-build], [`crates/vertebra-core/src/runtime.rs`](../../../../../../crates/vertebra-core/src/runtime.rs)[^core-runtime], [`crates/vertebra-db/Cargo.toml`](../../../../../../crates/vertebra-db/Cargo.toml)[^db-cargo], [`crates/vertebra-db/src/arrow_shm.rs`](../../../../../../crates/vertebra-db/src/arrow_shm.rs)[^db-arrow-shm], [`crates/vertebra-db/src/plan_cache.rs`](../../../../../../crates/vertebra-db/src/plan_cache.rs)[^db-py-cursor], [`crates/vertebra-db/src/errors.rs`](../../../../../../crates/vertebra-db/src/errors.rs)[^db-py-errors], [`crates/vertebra-http/src/main.rs`](../../../../../../crates/vertebra-http/src/main.rs)[^http-main].
 - **Optional-PyO3 Crates (15)**: [`crates/vertebra-storage`](../../../../../../crates/vertebra-storage/Cargo.toml)[^storage-cargo] plus all 14 database driver crates (`bigquery`, `databricks`, `db2`, `duckdb`, `mongodb`, `mssql`, `mysql`, `oracle`, `postgres`, `redis`, `spanner`, `sqlite`, `sybase`, `valkey`).
 - **Verification & OKF Docs**: [`crates/vertebra-test-support/Cargo.toml`](../../../../../../crates/vertebra-test-support/Cargo.toml)[^test-support-cargo] and [`.agents/bundles/product/tech-stack.md`](../../../../product/tech-stack.md)[^tech-stack].
 
@@ -127,7 +127,7 @@ First, `ch01:t01` upgrades workspace Python, Rust, and TypeScript packages and c
   - `runtime = ["vertebra-core/runtime"]`
   - `pyo3 = ["dep:pyo3", "dep:tokio", "runtime", "vertebra-core/pyo3"]`
   - Re-exports `RuntimeConfig`, `configure_runtime`, `set_embedded_runtime_handle`, `runtime_handle`, `block_on_runtime`, plus aliases `db_runtime_handle` and `block_on_db` under `vertebra_db::runtime`.
-  - Unconditional `crates/vertebra-db/src/plan_cache.rs` (`PlanLruCache`, `DEFAULT_PLAN_CACHE_CAPACITY`), `crates/vertebra-db/src/sync_util.rs` (`lock_state`), and `crates/vertebra-db/src/errors.rs` (`DbErrorClass`, `SqlStateCategory`, `classify_sqlstate`), each re-exported from `#[cfg(feature = "pyo3")]` `py_cursor.rs` / `py_errors.rs` when `pyo3` is enabled; pure-Rust driver modules in `duckdb`, `sqlite`, `db2`, `oracle`, `sybase`, `postgres`, `mssql`, and `mysql` import directly from these unconditional modules.
+  - Unconditional `crates/vertebra-db/src/plan_cache.rs` (`PlanLruCache`, `ShardedPlanCache`, `DEFAULT_PLAN_CACHE_CAPACITY`), `crates/vertebra-db/src/sync_util.rs` (`lock_state`), and `crates/vertebra-db/src/errors.rs` (`DbErrorClass`, `SqlStateCategory`, `classify_sqlstate`), each re-exported from `#[cfg(feature = "pyo3")]` `py_cursor.rs` / `py_errors.rs` when `pyo3` is enabled; pure-Rust driver modules in `duckdb`, `sqlite`, `db2`, `oracle`, `sybase`, `postgres`, `mssql`, and `mysql` import directly from these unconditional modules.
 - `crates/vertebra-http/Cargo.toml` & `src/main.rs`:
   - `vertebra-core` dependency includes `"runtime"`; `main.rs` invokes `vertebra_core::runtime::set_embedded_runtime_handle(rt.handle().clone())` when `config.worker_threads > 1` regardless of `feature = "python"`.
 
@@ -154,7 +154,7 @@ First, `ch01:t01` upgrades workspace Python, Rust, and TypeScript packages and c
 
 ## 3. Documentation & OKF Knowledge Plan
 
-Status: [0/2 files documented]
+Status: [2/2 files documented]
 
 | Target File | Kind | Owning Task | Update Summary |
 | --- | --- | --- | --- |
@@ -172,10 +172,10 @@ Status: [0/2 files documented]
 
 ## 5. Implementation Plan
 
-- [ ] `ch01:t01` — Upgrade Python, Rust, and TypeScript dependencies and probe upstream driver capabilities (`tasks/t01-upgrade-workspace-dependencies.md`)
-- [ ] `ch01:t02` — Extract pure-Rust `vertebra_core::runtime`, `vertebra_db::{plan_cache,sync_util,errors}`, and migrate `next_shm_name` call sites (`tasks/t02-extract-pure-rust-runtime-and-shm-names.md`)
-- [ ] `ch01:t03` — Make `pyo3` optional across `vertebra-storage` and all 14 database driver crates (`tasks/t03-make-pyo3-optional-in-drivers-and-storage.md`)
-- [ ] `ch01:t04` — Add pure-Rust zero-`libpython` integration verification and update `tech-stack.md` (`tasks/t04-pure-rust-link-verification-and-docs.md`)
+- [x] [4157e3309] `ch01:t01` — Upgrade Python, Rust, and TypeScript dependencies and probe upstream driver capabilities (`tasks/t01-upgrade-workspace-dependencies.md`)
+- [x] [de7a848cb] `ch01:t02` — Extract pure-Rust `vertebra_core::runtime`, `vertebra_db::{plan_cache,sync_util,errors}`, and migrate `next_shm_name` call sites (`tasks/t02-extract-pure-rust-runtime-and-shm-names.md`)
+- [x] [8ef5d9b51] `ch01:t03` — Make `pyo3` optional across `vertebra-storage` and all 14 database driver crates (`tasks/t03-make-pyo3-optional-in-drivers-and-storage.md`)
+- [x] [22cbf824e] `ch01:t04` — Add pure-Rust zero-`libpython` integration verification and update `tech-stack.md` (`tasks/t04-pure-rust-link-verification-and-docs.md`)
 
 ### Fast Chapter Gate (`< 60s`)
 
@@ -189,20 +189,20 @@ Reserve slow PR-closeout verification (full workspace lint/tests, all companion 
 
 ## 6. Current State & Remaining Plan Snapshot
 
-- **State**: `planned` (`status: stable`, `plan_revision: 2`, `plan_commit: "9e85026a8"`).
-- **Progress**: `0/4` tasks completed (`ch01:t01` through `ch01:t04` pending).
-- **Next Action**: Execute `ch01:t01` to upgrade workspace dependencies and record upgraded `oracledb` and `google-cloud-bigquery` capability findings.
+- **State**: `active` (`status: stable`, `plan_revision: 2`, `plan_commit: "9e85026a8"`, `last_verified_checkpoint: "22cbf824e"`).
+- **Progress**: `4/4` tasks implemented and verified (`ch01:t01` through `ch01:t04`); `2/2` documentation targets updated (`tech-stack.md`, `planner-notes.md`).
+- **Next Action**: Run independent Chapter 1 code and quality review over `feat/vdp-plan..HEAD` and stamp `last_reviewed_commit`.
 
 [^root-cargo]: `Cargo.toml` — Workspace crate pins and Arrow 60.3.0 dependency declarations.
 [^root-pyproject]: `pyproject.toml` — Python package extras, dependency groups, and tool config.
 [^ts-package]: `js/vertebra-client/package.json` — TypeScript SDK dependencies and build scripts.
 [^core-cargo]: `crates/vertebra-core/Cargo.toml` — `vertebra-core` feature table and optional `pyo3` dependency.
 [^core-build]: `crates/vertebra-core/build.rs` — Reference `CARGO_FEATURE_PYO3` and `CARGO_CFG_UNIX` build script.
-[^core-runtime]: `crates/vertebra-core/src/py_async/runtime.rs::RuntimeConfig` — Pure-Rust Tokio runtime holder nested under `py_async`.
+[^core-runtime]: `crates/vertebra-core/src/runtime.rs::RuntimeConfig` — Pure-Rust Tokio runtime holder under `feature = "runtime"`.
 [^db-cargo]: `crates/vertebra-db/Cargo.toml` — `vertebra-db` feature definitions and optional `pyo3`.
 [^db-arrow-shm]: `crates/vertebra-db/src/arrow_shm.rs::next_shm_name` — Pure-Rust POSIX SHM naming helper in `vertebra-db`.
-[^db-py-cursor]: `crates/vertebra-db/src/py_cursor.rs::PlanLruCache` — PyO3 cursor utilities currently housing pure-Rust `PlanLruCache` and `lock_state`.
-[^db-py-errors]: `crates/vertebra-db/src/py_errors.rs::DbErrorClass` — PyO3 error utilities currently housing pure-Rust `DbErrorClass` and `classify_sqlstate`.
+[^db-py-cursor]: `crates/vertebra-db/src/plan_cache.rs::PlanLruCache` — Pure-Rust `PlanLruCache` and `ShardedPlanCache` module in `vertebra-db`.
+[^db-py-errors]: `crates/vertebra-db/src/errors.rs::DbErrorClass` — Pure-Rust `DbErrorClass` and `classify_sqlstate` module in `vertebra-db`.
 [^http-main]: `crates/vertebra-http/src/main.rs` — Server runtime startup calling `set_embedded_runtime_handle`.
 [^storage-cargo]: `crates/vertebra-storage/Cargo.toml` — `vertebra-storage` crate manifest with unconditional `pyo3`.
 [^test-support-cargo]: `crates/vertebra-test-support/Cargo.toml` — Dev-only test support crate excluded from production wheels.

@@ -1,5 +1,9 @@
 # Bundle Activity Log
 
+## 2027-01-02
+
+- 2027-01-02 `chapter-complete`: Implemented and verified all 4 tasks of `vdp-stacked-prs` `ch01-optional-pyo3-and-upgrades` (`#718`) on stacked branch `feat/vdp-ch01-optional-pyo3` (`4157e3309`, `de7a848cb`, `8ef5d9b51`, `22cbf824e`): upgraded Python/Rust/TypeScript lockfiles and probed `oracledb 26.0.0-beta.7` and `google-cloud-bigquery 0.21.0`, extracted pure-Rust `vertebra_core::runtime` and `vertebra_db::{runtime,plan_cache,sync_util,errors}`, made `pyo3` optional (`default = ["pyo3"]`) across `vertebra-storage` and all 14 driver crates, verified zero `libpython` links via `pure_rust_link`, and synchronized `product/tech-stack.md`.
+
 ## 2027-01-01
 
 - 2027-01-01 `plan`: Planned and approved `vdp-stacked-prs` (`Vertebra Data Platform Stacked PRs (#718-#737)`) at revision 2 (16 stacked-PR chapters, 52 tasks across 4 waves resolving all 20 open issues `#718`–`#737`, `planning_quality: standard`) atop `9e85026a8` on branch `feat/vdp-plan` after two independent strong-model review rounds (Round 1: 15 Critical, 23 Important, 6 Minor adopted; Round 2: 0 Critical, 5 Important adopted); stamped `status: stable` and `plan_commit: "9e85026a8"`.

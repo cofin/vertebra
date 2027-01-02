@@ -5,7 +5,7 @@ chapter_id: ch01-optional-pyo3-and-upgrades
 title: "Make pyo3 optional across vertebra-storage and all 14 driver crates"
 description: "Add default = [\"pyo3\"], pyo3, and extension-module features, gate build.rs on CARGO_FEATURE_PYO3 and CARGO_CFG_UNIX, and cfg-gate #[pymodule], FREE_THREADED, PyO3 wrappers, and PyO3 tests across all 15 crates."
 status: stable
-state: pending
+state: completed
 priority: P0
 verification_strategy: static_validation
 worksheet_format: full
@@ -187,7 +187,10 @@ plan_revision: 2
 plan_commit: "9e85026a8"
 claimed_by: null
 claimed_at: null
-commit: null
+commit: "8ef5d9b51"
+last_verified_at: "2027-01-02T00:20:00Z"
+last_verified_commit: "8ef5d9b51"
+verification_evidence: "15/15 crates pass --no-default-features --all-targets and clippy --no-default-features --lib -D warnings; workspace --all-targets with default pyo3 passes with 0 warnings"
 sources:
   - id: core-build
     resource: repo:crates/vertebra-core/build.rs

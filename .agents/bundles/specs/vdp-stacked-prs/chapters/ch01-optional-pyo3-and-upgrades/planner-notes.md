@@ -23,4 +23,18 @@
 
 ## Open Questions
 
-- Empirical upstream capability checks deferred until `ch01:t01` executes: record whether upgraded `oracledb` exposes `Connection::set_ecid`, in-memory wallet loading, and custom `rustls::ClientConfig` (`ch09`), and whether upgraded `google-cloud-bigquery` / `google-cloud-gax` supports custom `rustls::ClientConfig` (`ch10`).
+- None remaining for Chapter 1.
+
+## Upstream Capability Probe Results (`ch01:t01`)
+
+- **Upgraded Ecosystem Versions**:
+  - **Rust (`Cargo.lock`)**: `arrow-*` `=60.3.0`, `oracledb` `=26.0.0-beta.7`, `google-cloud-bigquery` `=0.21.0`, `google-cloud-gax` `1.16.0` (with `google-cloud-gax-internal` `0.7.23`), `google-cloud-spanner` `=0.36.0`, `google-cloud-auth` `1.20.0`, `duckdb` `=1.20001.0`, `tiberius` `=0.13.0`, `object_store` `0.14.3`, `mysql_async` `=0.37.1`, `mongodb` `=3.11.0`, `bson` `=3.1.0`, `rusqlite` `=0.44.0`, `justybase-db2` `=0.1.0-alpha.3`, `postgres-protocol` `=0.6.13`, `pyo3` `0.30.1`, `tonic` `0.14.11`, `reqwest` `0.13.6`, plus 28 compatible lockfile updates (`jiff` `1.1.1 -> 1.2.0`, `thiserror` `2.0.27 -> 2.0.31`, `uuid` `1.30.0 -> 1.30.1`, `lru` `0.19.3 -> 0.19.4`, `syn` `3.0.14 -> 3.0.15`, `smallvec` `1.16.7 -> 1.16.8`, `anyhow` `1.0.105 -> 1.0.106`, etc.).
+  - **Python (`uv.lock`)**: `datafusion` `56.0.0`, `pyarrow` `26.0.1`, `sqlspec` `0.78.0`, `advanced-alchemy` `1.13.0rc1`, `msgspec` `0.23.0`, `attrs` `26.2.0`, `fastapi` `0.170.9`, `mypy` `2.5.0`, `ruff` `0.17.8`, `maturin` `1.17.3`, `vacpack` `0.3.0`.
+  - **TypeScript (`js/vertebra-client/bun.lock`)**: `vue` `3.5.48 -> 3.5.49`; all 33 Vitest files (`590` tests) pass.
+- **Oracle (`oracledb 26.0.0-beta.7`, latest on crates.io — feeds `ch09`)**:
+  - Supported natively: `Config::set_proxy_user` / `PoolConfig::set_proxy_user`, `Connection::{set_action,set_client_identifier,set_module}`, `Statement` `parse_only: bool` (`Describe`), and `set_wallet_location` / `set_wallet_password`.
+  - **Upstream Blocker Review Note (`#719` ECID)**: `oracledb::Connection` still exposes no `set_ecid` / wire ECID API; `ch09` must stage `ecid` locally + clear on pool return and record the upstream blocker note rather than claiming wire propagation.
+  - **Upstream Blocker Review Note (`#732` In-Memory Wallet & `tls_profile="strict"`)**: `oracledb/src/transport.rs` reads `Path::new(wallet_location).join("ewallet.pem")` from disk (no in-memory PEM wallet bytes API) and constructs `rustls::ClientConfig` privately with no public custom TLS hook; `ch09` uses zeroized mode-`0600` ephemeral temp dir for in-memory wallets and keeps `tls_profile="strict"` fail-closed with an upstream blocker note.
+- **BigQuery (`google-cloud-bigquery 0.21.0`, `google-cloud-gax 1.16.0`, `google-cloud-gax-internal 0.7.23`, latest on crates.io — feeds `ch10`)**:
+  - Supported natively: `google_cloud_gax::client_builder::ClientBuilder::with_extension<T: Send + Sync + 'static>` is public (`client_builder.rs:504`) and `google-cloud-gax-internal/src/grpc.rs:623` forwards `tonic::transport::ClientTlsConfig` into `endpoint.tls_config(...)`, enabling `ca_pem` on BigQuery gRPC clients.
+  - **Upstream Blocker Review Note (`#721` gRPC `tls_profile="strict"`)**: `tonic::transport::ClientTlsConfig` (`tonic 0.14.11`) still accepts no custom `rustls::ClientConfig`; `ch10` keeps `tls_profile="strict"` fail-closed on BigQuery gRPC with an upstream blocker note.
