@@ -31,7 +31,7 @@ if TYPE_CHECKING:
         StorageConfig,
     )
     from vertebra.storage.files import AsyncReadableFile, AsyncWritableFile, SyncReadableFile, SyncWritableFile
-    from vertebra.storage.signing import SigningConfig
+    from vertebra.storage.signing import OciParResult, SigningConfig
     from vertebra.storage.streaming import (
         ByteRange,
         RangeNotSatisfiableError,
@@ -59,6 +59,7 @@ __all__ = (
     "MemoryConfig",
     "OCIConfig",
     "ObjectMeta",
+    "OciParResult",
     "PreconditionError",
     "PutResult",
     "R2Config",
@@ -110,6 +111,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "SyncGcsBearerSecretProvider": ("vertebra.storage._secrets", "SyncGcsBearerSecretProvider"),
     "AsyncObjectStore": ("vertebra.storage._async", "AsyncObjectStore"),
     "SyncObjectStore": ("vertebra.storage._sync", "SyncObjectStore"),
+    "OciParResult": ("vertebra.storage.signing", "OciParResult"),
     "SigningConfig": ("vertebra.storage.signing", "SigningConfig"),
     "IntegrityError": ("vertebra.typing", "IntegrityError"),
     "PreconditionError": ("vertebra.typing", "PreconditionError"),

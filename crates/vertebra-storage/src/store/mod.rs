@@ -9,7 +9,10 @@ mod multipart;
 use thiserror::Error;
 
 pub use config::{BackendConfig, HttpTimeoutConfig, PutConditionalOptions, StoredObjectMeta};
-pub(crate) use config::{redact_url_for_error, select_http_client, validate_tls_profile_endpoint};
+pub(crate) use config::{
+    is_http_endpoint, redact_url_for_error, select_http_client, validate_object_path,
+    validate_tls_profile_endpoint,
+};
 #[cfg(feature = "pyo3")]
 pub(crate) use digest::validate_expected_hex;
 pub use engine::{ObjectStoreEngine, block_on_storage, runtime_handle};

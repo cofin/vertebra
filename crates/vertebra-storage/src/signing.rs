@@ -24,9 +24,14 @@ use vertebra_core::gcp_auth::{
 };
 use vertebra_core::outbound::sign_headers;
 use vertebra_core::sigv4::{self, SigV4Credentials};
-use vertebra_core::util::{constant_time_eq, hmac_sha256, percent_decode_strict, sha256_hex};
+use vertebra_core::util::{
+    constant_time_eq, hmac_sha256, percent_decode_strict, sha256_hex, url_is_local_endpoint,
+};
 
-use crate::store::{HttpTimeoutConfig, StorageError, redact_url_for_error, select_http_client};
+use crate::store::{
+    HttpTimeoutConfig, StorageError, is_http_endpoint, redact_url_for_error, select_http_client,
+    validate_tls_profile_endpoint,
+};
 
 pub const MIN_PRESIGN_EXPIRES_SECS: u64 = 1;
 pub const MAX_PRESIGN_EXPIRES_SECS: u64 = 604_800;
@@ -105,6 +110,57 @@ pub(crate) fn rfc3986_encode(input: &str, encode_slash: bool) -> String {
 const RSA_KEY_CACHE_CAPACITY: usize = 64;
 const RSA_KEY_CACHE_TTL: Duration = Duration::from_secs(15 * 60);
 const IAM_SIGN_BLOB_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const MAX_CONTROL_PLANE_RESPONSE_BYTES: usize = 64 * 1024;
+
+pub(crate) async fn read_bounded_response_bytes(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+    label: &str,
+) -> Result<Vec<u8>, String> {
+    if let Some(content_len) = resp.content_length()
+        && content_len > max_bytes as u64
+    {
+        return Err(format!(
+            "{label} response body exceeds {max_bytes}-byte limit"
+        ));
+    }
+    let initial_cap = resp
+        .content_length()
+        .and_then(|n| usize::try_from(n).ok())
+        .map_or(1024, |n| n.min(max_bytes));
+    let mut buf = Vec::with_capacity(initial_cap);
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("failed reading {label} response: {}", e.without_url()))?
+    {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(format!(
+                "{label} response body exceeds {max_bytes}-byte limit"
+            ));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
+fn constant_time_eq_hashed(a: &[u8], b: &[u8]) -> bool {
+    let ha = Sha256::digest(a);
+    let hb = Sha256::digest(b);
+    constant_time_eq(&ha, &hb)
+}
+
+fn reject_control_chars(label: &str, value: &str) -> Result<(), SigningError> {
+    if value
+        .chars()
+        .any(|c| matches!(c, '\r' | '\n') || c.is_ascii_control() || c.is_control())
+    {
+        return Err(SigningError::InvalidInput(format!(
+            "{label} must not contain CR, LF, or control characters"
+        )));
+    }
+    Ok(())
+}
 
 struct CachedKey<T> {
     value: Arc<T>,
@@ -576,6 +632,7 @@ pub struct S3SignConfig {
     pub region: String,
     pub access_key_id: String,
     pub secret_access_key: String,
+    pub session_token: Option<String>,
     pub endpoint: Option<String>,
     pub virtual_hosted_style: bool,
 }
@@ -588,6 +645,10 @@ impl fmt::Debug for S3SignConfig {
             .field("access_key_id", &self.access_key_id)
             .field("secret_access_key", &"<redacted>")
             .field(
+                "session_token",
+                &self.session_token.as_ref().map(|_| "<redacted>"),
+            )
+            .field(
                 "endpoint",
                 &self.endpoint.as_deref().map(redact_url_for_error),
             )
@@ -597,6 +658,13 @@ impl fmt::Debug for S3SignConfig {
 }
 
 impl S3SignConfig {
+    fn normalized_session_token(&self) -> Option<&str> {
+        self.session_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
     fn path_prefix(&self, endpoint_prefix: &str, encoded_bucket: &str) -> String {
         if self.virtual_hosted_style {
             if endpoint_prefix.is_empty() {
@@ -684,13 +752,15 @@ impl S3SignConfig {
         let credential_scope = format!("{datestamp}/{region}/s3/aws4_request");
         let credential = format!("{}/{credential_scope}", self.access_key_id.trim());
 
-        let mut query_params = [
-            ("X-Amz-Algorithm", "AWS4-HMAC-SHA256".to_string()),
-            ("X-Amz-Credential", credential),
-            ("X-Amz-Date", amz_date.clone()),
-            ("X-Amz-Expires", expires_in_secs.to_string()),
-            ("X-Amz-SignedHeaders", "host".to_string()),
-        ];
+        let mut query_params = Vec::with_capacity(6);
+        query_params.push(("X-Amz-Algorithm", "AWS4-HMAC-SHA256".to_string()));
+        query_params.push(("X-Amz-Credential", credential));
+        query_params.push(("X-Amz-Date", amz_date.clone()));
+        query_params.push(("X-Amz-Expires", expires_in_secs.to_string()));
+        if let Some(token) = self.normalized_session_token() {
+            query_params.push(("X-Amz-Security-Token", token.to_string()));
+        }
+        query_params.push(("X-Amz-SignedHeaders", "host".to_string()));
         let canonical_querystring = encode_sorted_query(&mut query_params);
 
         let canonical_request = format!(
@@ -723,10 +793,41 @@ impl S3SignConfig {
                 redact_url_for_error(signed_url)
             ))
         })?;
-        let params: HashMap<String, String> = parsed
-            .query_pairs()
-            .map(|(k, v)| (k.into_owned(), v.into_owned()))
-            .collect();
+        if parsed.fragment().is_some() {
+            return Ok(false);
+        }
+        let expected_token = self.normalized_session_token();
+        let mut params: HashMap<String, String> = HashMap::new();
+        for (k, v) in parsed.query_pairs() {
+            let key = k.into_owned();
+            let allowed = match key.as_str() {
+                "X-Amz-Algorithm"
+                | "X-Amz-Credential"
+                | "X-Amz-Date"
+                | "X-Amz-Expires"
+                | "X-Amz-SignedHeaders"
+                | "X-Amz-Signature" => true,
+                "X-Amz-Security-Token" => expected_token.is_some(),
+                _ => false,
+            };
+            if !allowed {
+                return Ok(false);
+            }
+            if params.insert(key, v.into_owned()).is_some() {
+                return Ok(false);
+            }
+        }
+
+        let url_token = params.get("X-Amz-Security-Token").map(String::as_str);
+        match (expected_token, url_token) {
+            (Some(expected), Some(actual)) => {
+                if !constant_time_eq_hashed(expected.as_bytes(), actual.as_bytes()) {
+                    return Ok(false);
+                }
+            }
+            (None, None) => {}
+            _ => return Ok(false),
+        }
 
         let (Some(amz_date), Some(expires_str), Some(signature)) = (
             params.get("X-Amz-Date"),
@@ -782,13 +883,25 @@ impl S3SignConfig {
         if !url_origin_matches(&parsed, &regen_parsed) || parsed.path() != regen_parsed.path() {
             return Ok(false);
         }
-        let expected_sig = regen_parsed
-            .query_pairs()
-            .find(|(k, _)| k == "X-Amz-Signature")
-            .map(|(_, v)| v.into_owned())
-            .unwrap_or_default();
+        let mut regen_params: HashMap<String, String> = HashMap::new();
+        for (k, v) in regen_parsed.query_pairs() {
+            regen_params.insert(k.into_owned(), v.into_owned());
+        }
+        for required_key in ["X-Amz-Algorithm", "X-Amz-Credential", "X-Amz-SignedHeaders"] {
+            let (Some(actual), Some(expected)) =
+                (params.get(required_key), regen_params.get(required_key))
+            else {
+                return Ok(false);
+            };
+            if actual != expected {
+                return Ok(false);
+            }
+        }
+        let Some(expected_sig) = regen_params.get("X-Amz-Signature") else {
+            return Ok(false);
+        };
 
-        Ok(constant_time_eq(
+        Ok(constant_time_eq_hashed(
             signature.as_bytes(),
             expected_sig.as_bytes(),
         ))
@@ -1899,6 +2012,1362 @@ pub fn verify_azure_sas_url(
     Ok(constant_time_eq(&decoded_sig, &expected_sig))
 }
 
+pub const AZURE_USER_DELEGATION_VERSION: &str = "2022-11-02";
+pub const AZURE_UDK_MAX_LIFETIME_SECS: u64 = 604_800;
+const AZURE_UDK_REFRESH_SKEW_SECS: i64 = 300;
+const AZURE_STORAGE_OAUTH_SCOPE: &str = "https://storage.azure.com/.default";
+
+/// Azure Blob Storage User Delegation Key returned by `POST /?restype=service&comp=userdelegationkey`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct AzureUserDelegationKey {
+    pub signed_oid: String,
+    pub signed_tid: String,
+    pub signed_start: String,
+    pub signed_expiry: String,
+    pub signed_service: String,
+    pub signed_version: String,
+    pub value_b64: String,
+}
+
+impl fmt::Debug for AzureUserDelegationKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AzureUserDelegationKey")
+            .field("signed_oid", &self.signed_oid)
+            .field("signed_tid", &self.signed_tid)
+            .field("signed_start", &self.signed_start)
+            .field("signed_expiry", &self.signed_expiry)
+            .field("signed_service", &self.signed_service)
+            .field("signed_version", &self.signed_version)
+            .field("value_b64", &"<redacted>")
+            .finish()
+    }
+}
+
+/// Configuration for Entra ID OAuth2 acquisition and Azure User Delegation Key caching.
+#[derive(Clone)]
+pub struct AzureEntraUdkConfig {
+    pub account: String,
+    pub container: String,
+    pub tenant_id: Option<String>,
+    pub client_id: Option<String>,
+    pub client_secret: Option<String>,
+    pub access_token: Option<String>,
+    pub endpoint: Option<String>,
+    pub token_endpoint: Option<String>,
+    pub allow_http: bool,
+    pub tls_profile: TlsProfile,
+    pub timeouts: HttpTimeoutConfig,
+}
+
+impl fmt::Debug for AzureEntraUdkConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AzureEntraUdkConfig")
+            .field("account", &self.account)
+            .field("container", &self.container)
+            .field("tenant_id", &self.tenant_id)
+            .field("client_id", &self.client_id)
+            .field(
+                "client_secret",
+                &self.client_secret.as_ref().map(|_| "<redacted>"),
+            )
+            .field(
+                "access_token",
+                &self.access_token.as_ref().map(|_| "<redacted>"),
+            )
+            .field(
+                "endpoint",
+                &self.endpoint.as_deref().map(redact_url_for_error),
+            )
+            .field(
+                "token_endpoint",
+                &self.token_endpoint.as_deref().map(redact_url_for_error),
+            )
+            .field("allow_http", &self.allow_http)
+            .field("tls_profile", &self.tls_profile)
+            .field("timeouts", &self.timeouts)
+            .finish()
+    }
+}
+
+fn resolve_azure_blob_endpoint(
+    account: &str,
+    endpoint: Option<&str>,
+) -> Result<String, SigningError> {
+    let resolved = endpoint
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.trim_end_matches('/').to_string())
+        .unwrap_or_else(|| format!("https://{account}.blob.core.windows.net"));
+    let parsed = Url::parse(&resolved).map_err(|e| {
+        SigningError::InvalidInput(format!(
+            "invalid Azure endpoint `{}`: {e}",
+            redact_url_for_error(&resolved)
+        ))
+    })?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+        return Err(SigningError::InvalidInput(format!(
+            "Azure endpoint `{}` must use http:// or https:// with a valid host",
+            redact_url_for_error(&resolved)
+        )));
+    }
+    Ok(resolved)
+}
+
+fn validate_azure_http_url(
+    label: &str,
+    raw_url: &str,
+    allow_http: bool,
+    tls_profile: TlsProfile,
+) -> Result<String, SigningError> {
+    let trimmed = raw_url.trim().trim_end_matches('/');
+    let parsed = Url::parse(trimmed).map_err(|e| {
+        SigningError::InvalidInput(format!(
+            "invalid Azure {label} `{}`: {e}",
+            redact_url_for_error(trimmed)
+        ))
+    })?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none_or(str::is_empty) {
+        return Err(SigningError::InvalidInput(format!(
+            "Azure {label} `{}` must use http:// or https:// with a valid host",
+            redact_url_for_error(trimmed)
+        )));
+    }
+    validate_tls_profile_endpoint(tls_profile, allow_http, Some(trimmed))
+        .map_err(|e| SigningError::InvalidInput(e.to_string()))?;
+    if is_http_endpoint(trimmed) && !allow_http && !url_is_local_endpoint(trimmed) {
+        return Err(SigningError::InvalidInput(format!(
+            "cleartext http:// Azure {label} `{}` requires allow_http='true'",
+            redact_url_for_error(trimmed)
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn is_xml_ws(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\r' | b'\n')
+}
+
+fn is_xml_name_start(b: u8) -> bool {
+    b.is_ascii_alphabetic() || b == b'_'
+}
+
+fn is_xml_name_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':')
+}
+
+fn xml_local_name(full: &str) -> Result<&str, SigningError> {
+    if let Some((prefix, local)) = full.split_once(':') {
+        if prefix.is_empty() || local.is_empty() || local.contains(':') {
+            return Err(SigningError::InvalidInput(format!(
+                "malformed Azure UserDelegationKey XML: invalid qualified name `{full}`"
+            )));
+        }
+        Ok(local)
+    } else {
+        Ok(full)
+    }
+}
+
+fn skip_xml_ws(mut s: &str) -> &str {
+    while let Some(&b) = s.as_bytes().first() {
+        if is_xml_ws(b) {
+            s = &s[1..];
+        } else {
+            break;
+        }
+    }
+    s
+}
+
+fn skip_xml_comment(s: &str) -> Result<&str, SigningError> {
+    let Some(rest) = s.strip_prefix("<!--") else {
+        return Err(SigningError::InvalidInput(
+            "malformed Azure UserDelegationKey XML: expected XML comment".to_string(),
+        ));
+    };
+    let Some((body, after)) = rest.split_once("-->") else {
+        return Err(SigningError::InvalidInput(
+            "malformed Azure UserDelegationKey XML: unterminated XML comment".to_string(),
+        ));
+    };
+    if body.contains("--") || body.ends_with('-') {
+        return Err(SigningError::InvalidInput(
+            "malformed Azure UserDelegationKey XML: invalid `--` inside XML comment".to_string(),
+        ));
+    }
+    Ok(after)
+}
+
+fn skip_xml_ws_and_comments(mut s: &str) -> Result<&str, SigningError> {
+    loop {
+        s = skip_xml_ws(s);
+        if s.starts_with("<!--") {
+            s = skip_xml_comment(s)?;
+        } else {
+            return Ok(s);
+        }
+    }
+}
+
+fn parse_xml_name(s: &str) -> Result<(&str, &str), SigningError> {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() || !is_xml_name_start(bytes[0]) {
+        return Err(SigningError::InvalidInput(
+            "malformed Azure UserDelegationKey XML: invalid tag or attribute name".to_string(),
+        ));
+    }
+    let mut idx = 1;
+    while idx < bytes.len() && is_xml_name_char(bytes[idx]) {
+        idx += 1;
+    }
+    Ok((&s[..idx], &s[idx..]))
+}
+
+fn parse_xml_open_tag(s: &str) -> Result<(&str, &str, bool, &str), SigningError> {
+    let Some(rest) = s.strip_prefix('<') else {
+        return Err(SigningError::InvalidInput(
+            "malformed Azure UserDelegationKey XML: expected opening tag".to_string(),
+        ));
+    };
+    let (full_name, mut rest) = parse_xml_name(rest)?;
+    let local_name = xml_local_name(full_name)?;
+    let Some(&boundary) = rest.as_bytes().first() else {
+        return Err(SigningError::InvalidInput(
+            "malformed Azure UserDelegationKey XML: unclosed opening tag".to_string(),
+        ));
+    };
+    if boundary != b'>' && boundary != b'/' && !is_xml_ws(boundary) {
+        return Err(SigningError::InvalidInput(
+            "malformed Azure UserDelegationKey XML: invalid tag name boundary".to_string(),
+        ));
+    }
+    loop {
+        let before_ws = rest;
+        rest = skip_xml_ws(rest);
+        if let Some(after) = rest.strip_prefix("/>") {
+            return Ok((full_name, local_name, true, after));
+        }
+        if let Some(after) = rest.strip_prefix('>') {
+            return Ok((full_name, local_name, false, after));
+        }
+        if rest.len() == before_ws.len() {
+            return Err(SigningError::InvalidInput(
+                "malformed Azure UserDelegationKey XML: missing whitespace before attribute"
+                    .to_string(),
+            ));
+        }
+        let (_attr_name, after_name) = parse_xml_name(rest)?;
+        let after_ws = skip_xml_ws(after_name);
+        let Some(after_eq) = after_ws.strip_prefix('=') else {
+            return Err(SigningError::InvalidInput(
+                "malformed Azure UserDelegationKey XML: expected `=` in attribute".to_string(),
+            ));
+        };
+        let after_eq = skip_xml_ws(after_eq);
+        let Some(&quote) = after_eq.as_bytes().first() else {
+            return Err(SigningError::InvalidInput(
+                "malformed Azure UserDelegationKey XML: missing attribute value".to_string(),
+            ));
+        };
+        if quote != b'"' && quote != b'\'' {
+            return Err(SigningError::InvalidInput(
+                "malformed Azure UserDelegationKey XML: unquoted attribute value".to_string(),
+            ));
+        }
+        let val_start = &after_eq[1..];
+        let Some(end_idx) = val_start.as_bytes().iter().position(|&b| b == quote) else {
+            return Err(SigningError::InvalidInput(
+                "malformed Azure UserDelegationKey XML: unterminated attribute value".to_string(),
+            ));
+        };
+        let attr_val = &val_start[..end_idx];
+        if attr_val.contains('<') {
+            return Err(SigningError::InvalidInput(
+                "malformed Azure UserDelegationKey XML: `<` not allowed in attribute value"
+                    .to_string(),
+            ));
+        }
+        rest = &val_start[end_idx + 1..];
+    }
+}
+
+fn parse_xml_close_tag<'a>(s: &'a str, expected_full: &str) -> Result<&'a str, SigningError> {
+    let Some(rest) = s.strip_prefix("</") else {
+        return Err(SigningError::InvalidInput(
+            "malformed Azure UserDelegationKey XML: expected closing tag".to_string(),
+        ));
+    };
+    let (name, rest) = parse_xml_name(rest)?;
+    if name != expected_full {
+        return Err(SigningError::InvalidInput(format!(
+            "malformed Azure UserDelegationKey XML: mismatched closing tag </{name}> for <{expected_full}>"
+        )));
+    }
+    let rest = skip_xml_ws(rest);
+    rest.strip_prefix('>').ok_or_else(|| {
+        SigningError::InvalidInput(
+            "malformed Azure UserDelegationKey XML: unclosed closing tag".to_string(),
+        )
+    })
+}
+
+fn decode_xml_entities_single_pass(raw: &str) -> Result<String, SigningError> {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(amp_idx) = rest.find('&') {
+        out.push_str(&rest[..amp_idx]);
+        let after_amp = &rest[amp_idx + 1..];
+        let Some(semi_idx) = after_amp.find(';') else {
+            return Err(SigningError::InvalidInput(
+                "malformed Azure UserDelegationKey XML: unterminated entity reference".to_string(),
+            ));
+        };
+        let entity = &after_amp[..semi_idx];
+        if entity.contains('&') {
+            return Err(SigningError::InvalidInput(
+                "malformed Azure UserDelegationKey XML: invalid entity reference".to_string(),
+            ));
+        }
+        let decoded = match entity {
+            "amp" => '&',
+            "lt" => '<',
+            "gt" => '>',
+            "quot" => '"',
+            "apos" => '\'',
+            _ => {
+                return Err(SigningError::InvalidInput(format!(
+                    "malformed Azure UserDelegationKey XML: unsupported entity `&{entity};`"
+                )));
+            }
+        };
+        out.push(decoded);
+        rest = &after_amp[semi_idx + 1..];
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+
+fn parse_azure_user_delegation_key_xml(xml: &str) -> Result<AzureUserDelegationKey, SigningError> {
+    if xml.len() > MAX_CONTROL_PLANE_RESPONSE_BYTES {
+        return Err(SigningError::InvalidInput(
+            "Azure UserDelegationKey XML exceeds size limit".to_string(),
+        ));
+    }
+    let mut rest = skip_xml_ws(xml.trim_start_matches('\u{feff}'));
+    if rest.starts_with("<?") {
+        let Some(after_decl_start) = rest.strip_prefix("<?xml") else {
+            return Err(SigningError::InvalidInput(
+                "malformed Azure UserDelegationKey XML: unexpected processing instruction"
+                    .to_string(),
+            ));
+        };
+        if !after_decl_start
+            .as_bytes()
+            .first()
+            .is_some_and(|&b| is_xml_ws(b) || b == b'?')
+        {
+            return Err(SigningError::InvalidInput(
+                "malformed Azure UserDelegationKey XML: invalid XML declaration".to_string(),
+            ));
+        }
+        let Some((decl_body, after_decl)) = after_decl_start.split_once("?>") else {
+            return Err(SigningError::InvalidInput(
+                "malformed Azure UserDelegationKey XML: unterminated XML declaration".to_string(),
+            ));
+        };
+        if decl_body.contains("<?") || decl_body.contains('<') {
+            return Err(SigningError::InvalidInput(
+                "malformed Azure UserDelegationKey XML: invalid XML declaration".to_string(),
+            ));
+        }
+        rest = after_decl;
+    }
+
+    rest = skip_xml_ws_and_comments(rest)?;
+    if rest.starts_with("<!") {
+        return Err(SigningError::InvalidInput(
+            "malformed Azure UserDelegationKey XML: DOCTYPE and ENTITY declarations are forbidden"
+                .to_string(),
+        ));
+    }
+    if rest.starts_with("<?") {
+        return Err(SigningError::InvalidInput(
+            "malformed Azure UserDelegationKey XML: unexpected processing instruction".to_string(),
+        ));
+    }
+
+    let (root_full, root_local, root_self_closing, after_root) = parse_xml_open_tag(rest)?;
+    if root_local != "UserDelegationKey" || root_self_closing {
+        return Err(SigningError::InvalidInput(
+            "malformed Azure UserDelegationKey XML: expected <UserDelegationKey> root element"
+                .to_string(),
+        ));
+    }
+
+    let mut signed_oid: Option<String> = None;
+    let mut signed_tid: Option<String> = None;
+    let mut signed_start: Option<String> = None;
+    let mut signed_expiry: Option<String> = None;
+    let mut signed_service: Option<String> = None;
+    let mut signed_version: Option<String> = None;
+    let mut value_b64: Option<String> = None;
+
+    rest = after_root;
+    loop {
+        rest = skip_xml_ws_and_comments(rest)?;
+        if rest.starts_with("<!") {
+            return Err(SigningError::InvalidInput(
+                "malformed Azure UserDelegationKey XML: DOCTYPE and ENTITY declarations are forbidden"
+                    .to_string(),
+            ));
+        }
+        if rest.starts_with("<?") {
+            return Err(SigningError::InvalidInput(
+                "malformed Azure UserDelegationKey XML: unexpected processing instruction"
+                    .to_string(),
+            ));
+        }
+        if rest.starts_with("</") {
+            rest = parse_xml_close_tag(rest, root_full)?;
+            break;
+        }
+        let (child_full, child_local, child_self_closing, mut child_rest) =
+            parse_xml_open_tag(rest)?;
+        if child_self_closing {
+            return Err(SigningError::InvalidInput(format!(
+                "malformed Azure UserDelegationKey XML: empty <{child_local}/> element"
+            )));
+        }
+        let mut raw_text = String::new();
+        loop {
+            let Some(lt_idx) = child_rest.find('<') else {
+                return Err(SigningError::InvalidInput(format!(
+                    "malformed Azure UserDelegationKey XML: missing </{child_full}>"
+                )));
+            };
+            let chunk = &child_rest[..lt_idx];
+            if chunk.contains('>') {
+                return Err(SigningError::InvalidInput(format!(
+                    "malformed Azure UserDelegationKey XML: stray `>` in <{child_local}>"
+                )));
+            }
+            raw_text.push_str(chunk);
+            child_rest = &child_rest[lt_idx..];
+            if child_rest.starts_with("<!--") {
+                child_rest = skip_xml_comment(child_rest)?;
+            } else if child_rest.starts_with("</") {
+                rest = parse_xml_close_tag(child_rest, child_full)?;
+                break;
+            } else {
+                return Err(SigningError::InvalidInput(format!(
+                    "malformed Azure UserDelegationKey XML: unexpected nested markup in <{child_local}>"
+                )));
+            }
+        }
+        let decoded = decode_xml_entities_single_pass(raw_text.trim())?;
+        if decoded.is_empty() {
+            return Err(SigningError::InvalidInput(format!(
+                "malformed Azure UserDelegationKey XML: empty <{child_local}> value"
+            )));
+        }
+        let slot = match child_local {
+            "SignedOid" => &mut signed_oid,
+            "SignedTid" => &mut signed_tid,
+            "SignedStart" => &mut signed_start,
+            "SignedExpiry" => &mut signed_expiry,
+            "SignedService" => &mut signed_service,
+            "SignedVersion" => &mut signed_version,
+            "Value" => &mut value_b64,
+            other => {
+                return Err(SigningError::InvalidInput(format!(
+                    "malformed Azure UserDelegationKey XML: unexpected element <{other}>"
+                )));
+            }
+        };
+        if slot.is_some() {
+            return Err(SigningError::InvalidInput(format!(
+                "malformed Azure UserDelegationKey XML: duplicate <{child_local}>"
+            )));
+        }
+        *slot = Some(decoded);
+    }
+
+    rest = skip_xml_ws_and_comments(rest)?;
+    if !rest.is_empty() {
+        return Err(SigningError::InvalidInput(
+            "malformed Azure UserDelegationKey XML: unexpected trailing content after </UserDelegationKey>"
+                .to_string(),
+        ));
+    }
+
+    let missing = |tag: &str| {
+        SigningError::InvalidInput(format!(
+            "malformed Azure UserDelegationKey XML: missing <{tag}>"
+        ))
+    };
+    let signed_oid = signed_oid.ok_or_else(|| missing("SignedOid"))?;
+    let signed_tid = signed_tid.ok_or_else(|| missing("SignedTid"))?;
+    let signed_start = signed_start.ok_or_else(|| missing("SignedStart"))?;
+    let signed_expiry = signed_expiry.ok_or_else(|| missing("SignedExpiry"))?;
+    let signed_service = signed_service.ok_or_else(|| missing("SignedService"))?;
+    let signed_version = signed_version.ok_or_else(|| missing("SignedVersion"))?;
+    let value_b64 = value_b64.ok_or_else(|| missing("Value"))?;
+
+    for (label, value) in [
+        ("SignedOid", signed_oid.as_str()),
+        ("SignedTid", signed_tid.as_str()),
+        ("SignedStart", signed_start.as_str()),
+        ("SignedExpiry", signed_expiry.as_str()),
+        ("SignedService", signed_service.as_str()),
+        ("SignedVersion", signed_version.as_str()),
+        ("Value", value_b64.as_str()),
+    ] {
+        reject_control_chars(label, value)?;
+    }
+    if signed_service != "b" {
+        return Err(SigningError::InvalidInput(format!(
+            "invalid Azure UserDelegationKey <SignedService> `{signed_service}`; expected `b`"
+        )));
+    }
+
+    let start_dt = DateTime::parse_from_rfc3339(&signed_start).map_err(|e| {
+        SigningError::InvalidInput(format!(
+            "invalid Azure UserDelegationKey <SignedStart>: {e}"
+        ))
+    })?;
+    let expiry_dt = DateTime::parse_from_rfc3339(&signed_expiry).map_err(|e| {
+        SigningError::InvalidInput(format!(
+            "invalid Azure UserDelegationKey <SignedExpiry>: {e}"
+        ))
+    })?;
+    if expiry_dt < start_dt {
+        return Err(SigningError::InvalidInput(
+            "invalid Azure UserDelegationKey: <SignedExpiry> precedes <SignedStart>".to_string(),
+        ));
+    }
+
+    let decoded = BASE64_STANDARD.decode(value_b64.as_bytes()).map_err(|e| {
+        SigningError::InvalidKey(format!(
+            "invalid Azure UserDelegationKey <Value> base64: {e}"
+        ))
+    })?;
+    if decoded.is_empty() {
+        return Err(SigningError::InvalidKey(
+            "decoded Azure UserDelegationKey <Value> must not be empty".to_string(),
+        ));
+    }
+
+    Ok(AzureUserDelegationKey {
+        signed_oid,
+        signed_tid,
+        signed_start,
+        signed_expiry,
+        signed_service,
+        signed_version,
+        value_b64,
+    })
+}
+
+/// Fetch an Azure Blob Storage User Delegation Key via `POST {endpoint}/?restype=service&comp=userdelegationkey`.
+pub async fn fetch_azure_user_delegation_key(
+    client: &reqwest::Client,
+    endpoint: &str,
+    bearer_token: &str,
+    start_unix: i64,
+    expiry_unix: i64,
+) -> Result<AzureUserDelegationKey, SigningError> {
+    let token = require_non_empty(bearer_token, || {
+        SigningError::InvalidKey("Azure Entra ID bearer token must not be empty".to_string())
+    })?;
+    let start_dt = parse_unix_timestamp(start_unix)?;
+    let expiry_dt = parse_unix_timestamp(expiry_unix)?;
+    if expiry_unix <= start_unix {
+        return Err(SigningError::InvalidExpiry(
+            "Azure User Delegation Key expiry must be after start".to_string(),
+        ));
+    }
+    let start_iso = start_dt.format("%Y-%m-%dT%H:%M:%SZ").to_string();
+    let expiry_iso = expiry_dt.format("%Y-%m-%dT%H:%M:%SZ").to_string();
+    let body = format!(
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?><KeyInfo><Start>{start_iso}</Start><Expiry>{expiry_iso}</Expiry></KeyInfo>"
+    );
+    let url = format!(
+        "{}/?restype=service&comp=userdelegationkey",
+        endpoint.trim_end_matches('/')
+    );
+    let x_ms_date = Utc::now().format("%a, %d %b %Y %H:%M:%S GMT").to_string();
+
+    let resp = client
+        .post(&url)
+        .bearer_auth(token)
+        .header("x-ms-version", AZURE_USER_DELEGATION_VERSION)
+        .header("x-ms-date", x_ms_date)
+        .header("content-type", "application/xml")
+        .body(body)
+        .send()
+        .await
+        .map_err(|e| {
+            SigningError::RemoteSigning(format!(
+                "Azure User Delegation Key request failed: {}",
+                e.without_url()
+            ))
+        })?;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(SigningError::RemoteSigning(format!(
+            "Azure User Delegation Key endpoint returned HTTP {status}"
+        )));
+    }
+    let body_bytes = read_bounded_response_bytes(
+        resp,
+        MAX_CONTROL_PLANE_RESPONSE_BYTES,
+        "Azure User Delegation Key",
+    )
+    .await
+    .map_err(SigningError::RemoteSigning)?;
+    let xml = String::from_utf8(body_bytes).map_err(|e| {
+        SigningError::RemoteSigning(format!(
+            "Azure User Delegation Key response is not valid UTF-8: {e}"
+        ))
+    })?;
+    parse_azure_user_delegation_key_xml(&xml)
+}
+
+impl AzureUserDelegationKey {
+    fn decode_key_bytes(&self) -> Result<Vec<u8>, SigningError> {
+        let trimmed = self.value_b64.trim();
+        if trimmed.is_empty() {
+            return Err(SigningError::InvalidKey(
+                "Azure User Delegation Key value_b64 must not be empty".to_string(),
+            ));
+        }
+        let raw = BASE64_STANDARD.decode(trimmed.as_bytes()).map_err(|e| {
+            SigningError::InvalidKey(format!("invalid Azure User Delegation Key base64: {e}"))
+        })?;
+        if raw.is_empty() {
+            return Err(SigningError::InvalidKey(
+                "decoded Azure User Delegation Key must not be empty".to_string(),
+            ));
+        }
+        Ok(raw)
+    }
+
+    /// Generate an Azure Blob User Delegation SAS URL (`sv=2022-11-02`) signed with this delegation key.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "User Delegation SAS signing requires explicit account, container, optional endpoint, method, blob path, expiry, and timestamp"
+    )]
+    pub fn sign_sas_url(
+        &self,
+        account: &str,
+        container: &str,
+        endpoint: Option<&str>,
+        method: &str,
+        blob_path: &str,
+        expires_in_secs: u64,
+        now_unix: i64,
+    ) -> Result<String, SigningError> {
+        validate_expires_in_secs(expires_in_secs)?;
+        let account = require_non_empty(account, || {
+            SigningError::InvalidInput("empty Azure Storage account".to_string())
+        })?;
+        let container = require_non_empty(container, || {
+            SigningError::InvalidInput("empty Azure Blob container".to_string())
+        })?;
+        let trimmed_blob = require_object_path(blob_path, "empty Azure blob_path")?;
+        let raw_key = self.decode_key_bytes()?;
+        let base_endpoint = resolve_azure_blob_endpoint(account, endpoint)?;
+
+        let start_dt = parse_unix_timestamp(now_unix)?;
+        let expiry_unix = now_unix
+            .checked_add(expires_in_secs as i64)
+            .ok_or_else(|| SigningError::InvalidExpiry("expiry timestamp overflow".to_string()))?;
+        let expiry_dt = parse_unix_timestamp(expiry_unix)
+            .map_err(|_| SigningError::InvalidExpiry("invalid expiry timestamp".to_string()))?;
+
+        let skoid = require_non_empty(&self.signed_oid, || {
+            SigningError::InvalidKey("empty delegation key signed_oid".to_string())
+        })?;
+        let sktid = require_non_empty(&self.signed_tid, || {
+            SigningError::InvalidKey("empty delegation key signed_tid".to_string())
+        })?;
+        let skt = require_non_empty(&self.signed_start, || {
+            SigningError::InvalidKey("empty delegation key signed_start".to_string())
+        })?;
+        let ske = require_non_empty(&self.signed_expiry, || {
+            SigningError::InvalidKey("empty delegation key signed_expiry".to_string())
+        })?;
+        let sks = require_non_empty(&self.signed_service, || {
+            SigningError::InvalidKey("empty delegation key signed_service".to_string())
+        })?;
+        let skv = require_non_empty(&self.signed_version, || {
+            SigningError::InvalidKey("empty delegation key signed_version".to_string())
+        })?;
+        for (label, value) in [
+            ("Azure account", account),
+            ("Azure container", container),
+            ("Azure blob_path", trimmed_blob),
+            ("delegation key signed_oid", skoid),
+            ("delegation key signed_tid", sktid),
+            ("delegation key signed_start", skt),
+            ("delegation key signed_expiry", ske),
+            ("delegation key signed_service", sks),
+            ("delegation key signed_version", skv),
+            ("delegation key value_b64", self.value_b64.trim()),
+        ] {
+            reject_control_chars(label, value)?;
+        }
+
+        let skt_dt = DateTime::parse_from_rfc3339(skt).map_err(|e| {
+            SigningError::InvalidKey(format!("invalid delegation key signed_start: {e}"))
+        })?;
+        let ske_dt = DateTime::parse_from_rfc3339(ske).map_err(|e| {
+            SigningError::InvalidKey(format!("invalid delegation key signed_expiry: {e}"))
+        })?;
+        if skt_dt.timestamp() > ske_dt.timestamp() {
+            return Err(SigningError::InvalidKey(
+                "invalid delegation key: signed_start exceeds signed_expiry".to_string(),
+            ));
+        }
+        if now_unix < skt_dt.timestamp() {
+            return Err(SigningError::InvalidExpiry(
+                "requested SAS start precedes Azure User Delegation Key signed_start".to_string(),
+            ));
+        }
+        if expiry_unix > ske_dt.timestamp() {
+            return Err(SigningError::InvalidExpiry(
+                "requested SAS expiry exceeds Azure User Delegation Key signed_expiry".to_string(),
+            ));
+        }
+
+        let st = start_dt.format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        let se = expiry_dt.format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        let sp = match method.trim().to_ascii_uppercase().as_str() {
+            "GET" | "HEAD" => "r",
+            "PUT" | "POST" => "cw",
+            "DELETE" => "d",
+            other => {
+                return Err(SigningError::InvalidInput(format!(
+                    "unsupported HTTP method `{other}` for Azure User Delegation SAS"
+                )));
+            }
+        };
+        let sv = AZURE_USER_DELEGATION_VERSION;
+        let sr = "b";
+        let spr = "https";
+
+        let canonicalized_resource = format!("/blob/{account}/{container}/{trimmed_blob}");
+        let string_to_sign = format!(
+            "{sp}\n{st}\n{se}\n{canonicalized_resource}\n{skoid}\n{sktid}\n{skt}\n{ske}\n{sks}\n{skv}\n\n\n\n\n{spr}\n{sv}\n{sr}\n\n\n\n\n\n\n"
+        );
+        let sig_bytes = hmac_sha256(&raw_key, string_to_sign.as_bytes());
+        let sig_b64 = BASE64_STANDARD.encode(sig_bytes);
+
+        let encoded_container = rfc3986_encode(container, true);
+        let encoded_blob = rfc3986_encode(trimmed_blob, false);
+        let query = format!(
+            "sv={}&st={}&se={}&sr={sr}&sp={sp}&spr={spr}&skoid={}&sktid={}&skt={}&ske={}&sks={}&skv={}&sig={}",
+            rfc3986_encode(sv, true),
+            rfc3986_encode(&st, true),
+            rfc3986_encode(&se, true),
+            rfc3986_encode(skoid, true),
+            rfc3986_encode(sktid, true),
+            rfc3986_encode(skt, true),
+            rfc3986_encode(ske, true),
+            rfc3986_encode(sks, true),
+            rfc3986_encode(skv, true),
+            rfc3986_encode(&sig_b64, true),
+        );
+        Ok(format!(
+            "{}/{encoded_container}/{encoded_blob}?{query}",
+            base_endpoint.trim_end_matches('/')
+        ))
+    }
+}
+
+/// Verify an Azure Blob User Delegation SAS URL (`sv=2022-11-02`) offline in constant time.
+pub fn verify_azure_user_delegation_sas_url(
+    account: &str,
+    container: &str,
+    delegation_key: &AzureUserDelegationKey,
+    method: &str,
+    signed_url: &str,
+    now_unix: i64,
+    endpoint: Option<&str>,
+) -> Result<bool, SigningError> {
+    let account = require_non_empty(account, || {
+        SigningError::InvalidInput("empty Azure Storage account".to_string())
+    })?;
+    let container = require_non_empty(container, || {
+        SigningError::InvalidInput("empty Azure Blob container".to_string())
+    })?;
+    let raw_key = delegation_key.decode_key_bytes()?;
+    let base_endpoint = resolve_azure_blob_endpoint(account, endpoint)?;
+    let expected_origin = Url::parse(&base_endpoint).map_err(|e| {
+        SigningError::InvalidInput(format!(
+            "invalid Azure endpoint `{}`: {e}",
+            redact_url_for_error(&base_endpoint)
+        ))
+    })?;
+
+    let upper_method = method.trim().to_ascii_uppercase();
+    if upper_method.is_empty() {
+        return Ok(false);
+    }
+
+    let Ok(parsed) = Url::parse(signed_url) else {
+        return Ok(false);
+    };
+    if parsed.fragment().is_some() || !url_origin_matches(&parsed, &expected_origin) {
+        return Ok(false);
+    }
+
+    let encoded_container = rfc3986_encode(container, true);
+    let endpoint_prefix = expected_origin.path().trim_matches('/');
+    let path_prefix = if endpoint_prefix.is_empty() {
+        format!("/{encoded_container}/")
+    } else {
+        format!(
+            "/{}/{encoded_container}/",
+            rfc3986_encode(endpoint_prefix, false)
+        )
+    };
+    let Some(raw_blob) = parsed.path().strip_prefix(&path_prefix) else {
+        return Ok(false);
+    };
+    if raw_blob.is_empty() {
+        return Ok(false);
+    }
+    let Ok(decoded_blob) = percent_decode_strict(raw_blob) else {
+        return Ok(false);
+    };
+    let trimmed_blob = decoded_blob.trim_start_matches('/');
+    if trimmed_blob.is_empty() {
+        return Ok(false);
+    }
+
+    let mut params: HashMap<String, String> = HashMap::new();
+    for (k, v) in parsed.query_pairs() {
+        let key = k.into_owned();
+        if !matches!(
+            key.as_str(),
+            "sv" | "st"
+                | "se"
+                | "sr"
+                | "sp"
+                | "spr"
+                | "sig"
+                | "skoid"
+                | "sktid"
+                | "skt"
+                | "ske"
+                | "sks"
+                | "skv"
+                | "saoid"
+                | "suoid"
+                | "scid"
+                | "sip"
+                | "ses"
+                | "rscc"
+                | "rscd"
+                | "rsce"
+                | "rscl"
+                | "rsct"
+        ) {
+            return Ok(false);
+        }
+        if params.insert(key, v.into_owned()).is_some() {
+            return Ok(false);
+        }
+    }
+
+    let (
+        Some(sv),
+        Some(se),
+        Some(sr),
+        Some(sp),
+        Some(sig),
+        Some(skoid),
+        Some(sktid),
+        Some(skt),
+        Some(ske),
+        Some(sks),
+        Some(skv),
+    ) = (
+        params.get("sv"),
+        params.get("se"),
+        params.get("sr"),
+        params.get("sp"),
+        params.get("sig"),
+        params.get("skoid"),
+        params.get("sktid"),
+        params.get("skt"),
+        params.get("ske"),
+        params.get("sks"),
+        params.get("skv"),
+    )
+    else {
+        return Ok(false);
+    };
+    if sv != AZURE_USER_DELEGATION_VERSION || sr != "b" {
+        return Ok(false);
+    }
+    if skoid != &delegation_key.signed_oid
+        || sktid != &delegation_key.signed_tid
+        || skt != &delegation_key.signed_start
+        || ske != &delegation_key.signed_expiry
+        || sks != &delegation_key.signed_service
+        || skv != &delegation_key.signed_version
+    {
+        return Ok(false);
+    }
+
+    let method_allowed = match upper_method.as_str() {
+        "GET" | "HEAD" => sp.contains('r'),
+        "PUT" | "POST" => sp.contains('w') || sp.contains('c'),
+        "DELETE" => sp.contains('d'),
+        _ => false,
+    };
+    if !method_allowed {
+        return Ok(false);
+    }
+
+    let (Ok(skt_dt), Ok(ske_dt), Ok(se_dt)) = (
+        DateTime::parse_from_rfc3339(skt),
+        DateTime::parse_from_rfc3339(ske),
+        DateTime::parse_from_rfc3339(se),
+    ) else {
+        return Ok(false);
+    };
+    let skt_unix = skt_dt.timestamp();
+    let ske_unix = ske_dt.timestamp();
+    let se_unix = se_dt.timestamp();
+    if skt_unix > ske_unix || now_unix < skt_unix || now_unix > ske_unix {
+        return Ok(false);
+    }
+    if now_unix > se_unix || se_unix > ske_unix {
+        return Ok(false);
+    }
+    let st = params.get("st").map(String::as_str).unwrap_or("");
+    if !st.is_empty() {
+        let Ok(st_dt) = DateTime::parse_from_rfc3339(st) else {
+            return Ok(false);
+        };
+        let st_unix = st_dt.timestamp();
+        if now_unix < st_unix || st_unix > se_unix {
+            return Ok(false);
+        }
+    }
+
+    let saoid = params.get("saoid").map(String::as_str).unwrap_or("");
+    let suoid = params.get("suoid").map(String::as_str).unwrap_or("");
+    let scid = params.get("scid").map(String::as_str).unwrap_or("");
+    let sip = params.get("sip").map(String::as_str).unwrap_or("");
+    let spr = params.get("spr").map(String::as_str).unwrap_or("");
+    let ses = params.get("ses").map(String::as_str).unwrap_or("");
+    let rscc = params.get("rscc").map(String::as_str).unwrap_or("");
+    let rscd = params.get("rscd").map(String::as_str).unwrap_or("");
+    let rsce = params.get("rsce").map(String::as_str).unwrap_or("");
+    let rscl = params.get("rscl").map(String::as_str).unwrap_or("");
+    let rsct = params.get("rsct").map(String::as_str).unwrap_or("");
+
+    let canonicalized_resource = format!("/blob/{account}/{container}/{trimmed_blob}");
+    let string_to_sign = format!(
+        "{sp}\n{st}\n{se}\n{canonicalized_resource}\n{skoid}\n{sktid}\n{skt}\n{ske}\n{sks}\n{skv}\n{saoid}\n{suoid}\n{scid}\n{sip}\n{spr}\n{sv}\n{sr}\n\n{ses}\n{rscc}\n{rscd}\n{rsce}\n{rscl}\n{rsct}"
+    );
+    let Ok(decoded_sig) = BASE64_STANDARD.decode(sig.as_bytes()) else {
+        return Ok(false);
+    };
+    let expected_sig = hmac_sha256(&raw_key, string_to_sign.as_bytes());
+    Ok(constant_time_eq(&decoded_sig, &expected_sig))
+}
+
+struct CachedBearerToken {
+    token: String,
+    expires_at: Instant,
+    refresh_skew: Duration,
+}
+
+fn compute_cached_bearer_expiry(
+    request_started: Instant,
+    raw_expires_in: Option<&serde_json::Value>,
+) -> Result<(Instant, Duration), SigningError> {
+    let parsed_secs = raw_expires_in
+        .and_then(|v| {
+            v.as_u64()
+                .or_else(|| v.as_i64().and_then(|n| u64::try_from(n).ok()))
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+        })
+        .filter(|&secs| secs > 0)
+        .unwrap_or(3600);
+    let bounded_expires_in = parsed_secs.min(AZURE_UDK_MAX_LIFETIME_SECS);
+    let expires_at = request_started
+        .checked_add(Duration::from_secs(bounded_expires_in))
+        .ok_or_else(|| {
+            SigningError::RemoteSigning("Azure Entra ID token expires_in overflow".to_string())
+        })?;
+    let refresh_skew =
+        Duration::from_secs((AZURE_UDK_REFRESH_SKEW_SECS as u64).min(bounded_expires_in / 2));
+    Ok((expires_at, refresh_skew))
+}
+
+struct CachedUdk {
+    key: AzureUserDelegationKey,
+    start_unix: i64,
+    expiry_unix: i64,
+}
+
+#[derive(Deserialize)]
+struct EntraTokenResponse {
+    access_token: String,
+    #[serde(default)]
+    expires_in: Option<serde_json::Value>,
+}
+
+/// Expiry-aware cache for Azure Entra ID bearer tokens and Blob User Delegation Keys.
+pub struct AzureUserDelegationCache {
+    config: AzureEntraUdkConfig,
+    resolved_endpoint: String,
+    resolved_token_endpoint: Option<String>,
+    blob_client: reqwest::Client,
+    token_client: Option<reqwest::Client>,
+    bearer_cache: tokio::sync::Mutex<Option<CachedBearerToken>>,
+    udk_cache: tokio::sync::Mutex<Option<CachedUdk>>,
+}
+
+impl fmt::Debug for AzureUserDelegationCache {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AzureUserDelegationCache")
+            .field("config", &self.config)
+            .field(
+                "resolved_endpoint",
+                &redact_url_for_error(&self.resolved_endpoint),
+            )
+            .field(
+                "resolved_token_endpoint",
+                &self
+                    .resolved_token_endpoint
+                    .as_deref()
+                    .map(redact_url_for_error),
+            )
+            .finish()
+    }
+}
+
+impl AzureUserDelegationCache {
+    pub fn new(config: AzureEntraUdkConfig) -> Result<Self, SigningError> {
+        let account = require_non_empty(&config.account, || {
+            SigningError::InvalidInput("empty Azure Storage account".to_string())
+        })?
+        .to_string();
+        let _ = require_non_empty(&config.container, || {
+            SigningError::InvalidInput("empty Azure Blob container".to_string())
+        })?;
+
+        let has_access_token = config
+            .access_token
+            .as_deref()
+            .is_some_and(|t| !t.trim().is_empty());
+        let client_creds = match (
+            config.tenant_id.as_deref(),
+            config.client_id.as_deref(),
+            config.client_secret.as_deref(),
+        ) {
+            (Some(tid), Some(cid), Some(csec)) => {
+                if tid.trim().is_empty() || cid.trim().is_empty() || csec.trim().is_empty() {
+                    return Err(SigningError::InvalidInput(
+                        "Azure Entra ID credentials (tenant_id, client_id, client_secret) must not be empty"
+                            .to_string(),
+                    ));
+                }
+                Some(tid.trim().to_string())
+            }
+            (None, None, None) => None,
+            _ => {
+                return Err(SigningError::InvalidInput(
+                    "incomplete Azure Entra ID credentials: tenant_id, client_id, and client_secret must all be provided together"
+                        .to_string(),
+                ));
+            }
+        };
+        if !has_access_token && client_creds.is_none() {
+            return Err(SigningError::InvalidKey(
+                "Azure User Delegation SAS requires access_token or Entra ID (tenant_id, client_id, client_secret)"
+                    .to_string(),
+            ));
+        }
+
+        let raw_endpoint = resolve_azure_blob_endpoint(&account, config.endpoint.as_deref())?;
+        let resolved_endpoint = validate_azure_http_url(
+            "endpoint",
+            &raw_endpoint,
+            config.allow_http,
+            config.tls_profile,
+        )?;
+
+        let resolved_token_endpoint = if let Some(raw_te) = config.token_endpoint.as_deref() {
+            Some(validate_azure_http_url(
+                "token_endpoint",
+                raw_te,
+                config.allow_http,
+                config.tls_profile,
+            )?)
+        } else if let Some(tid) = client_creds {
+            let default_te = format!(
+                "https://login.microsoftonline.com/{}/oauth2/v2.0/token",
+                rfc3986_encode(&tid, true)
+            );
+            Some(validate_azure_http_url(
+                "token_endpoint",
+                &default_te,
+                config.allow_http,
+                config.tls_profile,
+            )?)
+        } else {
+            None
+        };
+
+        let blob_client =
+            select_http_client(&resolved_endpoint, config.tls_profile, config.timeouts)
+                .map_err(|e| SigningError::InvalidInput(e.to_string()))?;
+        let token_client = resolved_token_endpoint
+            .as_deref()
+            .map(|te| {
+                select_http_client(te, config.tls_profile, config.timeouts)
+                    .map_err(|e| SigningError::InvalidInput(e.to_string()))
+            })
+            .transpose()?;
+
+        Ok(Self {
+            config,
+            resolved_endpoint,
+            resolved_token_endpoint,
+            blob_client,
+            token_client,
+            bearer_cache: tokio::sync::Mutex::new(None),
+            udk_cache: tokio::sync::Mutex::new(None),
+        })
+    }
+
+    async fn acquire_bearer_token(
+        &self,
+        force_refresh: bool,
+    ) -> Result<(String, bool), SigningError> {
+        if let Some(tok) = self
+            .config
+            .access_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Ok((tok.to_string(), false));
+        }
+
+        let mut guard = self.bearer_cache.lock().await;
+        let now = Instant::now();
+        if !force_refresh
+            && let Some(ref cached) = *guard
+            && cached.expires_at.saturating_duration_since(now) > cached.refresh_skew
+        {
+            return Ok((cached.token.clone(), true));
+        }
+
+        let token_endpoint = self.resolved_token_endpoint.as_deref().ok_or_else(|| {
+            SigningError::InvalidInput("missing Azure Entra ID token_endpoint".to_string())
+        })?;
+        let token_client = self.token_client.as_ref().ok_or_else(|| {
+            SigningError::InvalidInput("missing Azure Entra ID token client".to_string())
+        })?;
+        let client_id = self
+            .config
+            .client_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                SigningError::InvalidKey("missing Azure Entra ID client_id".to_string())
+            })?;
+        let client_secret = self
+            .config
+            .client_secret
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                SigningError::InvalidKey("missing Azure Entra ID client_secret".to_string())
+            })?;
+
+        let form_body = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("grant_type", "client_credentials")
+            .append_pair("client_id", client_id)
+            .append_pair("client_secret", client_secret)
+            .append_pair("scope", AZURE_STORAGE_OAUTH_SCOPE)
+            .finish();
+        let request_started = Instant::now();
+        let resp = token_client
+            .post(token_endpoint)
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(form_body)
+            .send()
+            .await
+            .map_err(|e| {
+                SigningError::RemoteSigning(format!(
+                    "Azure Entra ID token request failed: {}",
+                    e.without_url()
+                ))
+            })?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(SigningError::RemoteSigning(format!(
+                "Azure Entra ID token endpoint returned HTTP {status}"
+            )));
+        }
+        let body_bytes = read_bounded_response_bytes(
+            resp,
+            MAX_CONTROL_PLANE_RESPONSE_BYTES,
+            "Azure Entra ID token",
+        )
+        .await
+        .map_err(SigningError::RemoteSigning)?;
+        let parsed: EntraTokenResponse = serde_json::from_slice(&body_bytes).map_err(|e| {
+            SigningError::RemoteSigning(format!("invalid Azure Entra ID token JSON: {e}"))
+        })?;
+        let access_token = parsed.access_token.trim().to_string();
+        if access_token.is_empty() {
+            return Err(SigningError::RemoteSigning(
+                "Azure Entra ID token endpoint returned an empty access_token".to_string(),
+            ));
+        }
+        let (expires_at, refresh_skew) =
+            compute_cached_bearer_expiry(request_started, parsed.expires_in.as_ref())?;
+        *guard = Some(CachedBearerToken {
+            token: access_token.clone(),
+            expires_at,
+            refresh_skew,
+        });
+        Ok((access_token, true))
+    }
+
+    async fn invalidate_bearer_token(&self) {
+        let mut guard = self.bearer_cache.lock().await;
+        *guard = None;
+    }
+
+    async fn fetch_udk_with_retry(
+        &self,
+        start_unix: i64,
+        expiry_unix: i64,
+    ) -> Result<AzureUserDelegationKey, SigningError> {
+        let (bearer, can_retry) = self.acquire_bearer_token(false).await?;
+        match fetch_azure_user_delegation_key(
+            &self.blob_client,
+            &self.resolved_endpoint,
+            &bearer,
+            start_unix,
+            expiry_unix,
+        )
+        .await
+        {
+            Ok(key) => Ok(key),
+            Err(SigningError::RemoteSigning(msg)) if can_retry && msg.contains("HTTP 401") => {
+                self.invalidate_bearer_token().await;
+                let (refreshed, _) = self.acquire_bearer_token(true).await?;
+                fetch_azure_user_delegation_key(
+                    &self.blob_client,
+                    &self.resolved_endpoint,
+                    &refreshed,
+                    start_unix,
+                    expiry_unix,
+                )
+                .await
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Return a cached User Delegation Key covering `min_valid_until_unix`, refreshing on expiry or insufficient lifetime.
+    pub async fn get_or_refresh_key(
+        &self,
+        min_valid_until_unix: i64,
+        now_unix: i64,
+    ) -> Result<AzureUserDelegationKey, SigningError> {
+        if min_valid_until_unix <= now_unix {
+            return Err(SigningError::InvalidExpiry(
+                "min_valid_until_unix must be after now_unix".to_string(),
+            ));
+        }
+        let max_expiry = now_unix.saturating_add(AZURE_UDK_MAX_LIFETIME_SECS as i64);
+        if min_valid_until_unix > max_expiry {
+            return Err(SigningError::InvalidExpiry(format!(
+                "requested User Delegation Key lifetime exceeds maximum {AZURE_UDK_MAX_LIFETIME_SECS} seconds"
+            )));
+        }
+
+        let mut guard = self.udk_cache.lock().await;
+        if let Some(ref cached) = *guard {
+            let key_span = cached.expiry_unix.saturating_sub(cached.start_unix);
+            let effective_skew = AZURE_UDK_REFRESH_SKEW_SECS.min(key_span / 4);
+            if cached.start_unix <= now_unix
+                && min_valid_until_unix <= cached.expiry_unix
+                && now_unix < cached.expiry_unix.saturating_sub(effective_skew)
+            {
+                return Ok(cached.key.clone());
+            }
+        }
+
+        let desired_expiry = min_valid_until_unix
+            .saturating_add(AZURE_UDK_REFRESH_SKEW_SECS)
+            .min(max_expiry);
+        let key = self.fetch_udk_with_retry(now_unix, desired_expiry).await?;
+        let start_unix = DateTime::parse_from_rfc3339(&key.signed_start)
+            .map_err(|e| {
+                SigningError::InvalidInput(format!("invalid delegation key signed_start: {e}"))
+            })?
+            .timestamp();
+        let expiry_unix = DateTime::parse_from_rfc3339(&key.signed_expiry)
+            .map_err(|e| {
+                SigningError::InvalidInput(format!("invalid delegation key signed_expiry: {e}"))
+            })?
+            .timestamp();
+        if start_unix > now_unix || min_valid_until_unix > expiry_unix || start_unix > expiry_unix {
+            return Err(SigningError::RemoteSigning(
+                "Azure User Delegation Key validity window does not cover requested SAS lifetime"
+                    .to_string(),
+            ));
+        }
+        *guard = Some(CachedUdk {
+            key: key.clone(),
+            start_unix,
+            expiry_unix,
+        });
+        Ok(key)
+    }
+
+    /// Fetch or reuse a cached User Delegation Key and sign an `sv=2022-11-02` Blob User Delegation SAS URL.
+    pub async fn sign_sas_url(
+        &self,
+        method: &str,
+        blob_path: &str,
+        expires_in_secs: u64,
+        now_unix: i64,
+    ) -> Result<String, SigningError> {
+        validate_expires_in_secs(expires_in_secs)?;
+        let min_valid_until = now_unix
+            .checked_add(expires_in_secs as i64)
+            .ok_or_else(|| SigningError::InvalidExpiry("expiry timestamp overflow".to_string()))?;
+        let key = self.get_or_refresh_key(min_valid_until, now_unix).await?;
+        key.sign_sas_url(
+            &self.config.account,
+            &self.config.container,
+            Some(&self.resolved_endpoint),
+            method,
+            blob_path,
+            expires_in_secs,
+            now_unix,
+        )
+    }
+}
+
 #[derive(Clone)]
 pub struct AwsSigV4HeaderConfig {
     pub service: String,
@@ -2187,5 +3656,227 @@ mod tests {
             format_host_with_port(&custom_scheme, "svc.example.com"),
             "svc.example.com:9000"
         );
+    }
+
+    #[test]
+    fn test_s3_sts_unit_canonical_order_and_verify() {
+        let token = "tok+1/2=3";
+        let now = 1_700_000_000_i64;
+        let cfg = S3SignConfig {
+            bucket: "bkt".to_string(),
+            region: "us-east-1".to_string(),
+            access_key_id: "ASIAEXAMPLE".to_string(),
+            secret_access_key: "secret-key".to_string(),
+            session_token: Some(token.to_string()),
+            endpoint: None,
+            virtual_hosted_style: false,
+        };
+        assert!(!format!("{cfg:?}").contains(token));
+        let url = cfg.sign_v4_url("GET", "a/b.txt", 600, now).expect("sign");
+        let exp_idx = url.find("X-Amz-Expires=").expect("expires");
+        let tok_idx = url
+            .find("X-Amz-Security-Token=tok%2B1%2F2%3D3")
+            .expect("security token");
+        let sh_idx = url.find("X-Amz-SignedHeaders=").expect("signed headers");
+        assert!(exp_idx < tok_idx && tok_idx < sh_idx);
+        assert!(cfg.verify_v4_url("GET", &url, now + 10).expect("verify"));
+        assert!(
+            !cfg.verify_v4_url("GET", &format!("{url}&X-Amz-Security-Token=dup"), now + 10)
+                .expect("reject duplicate")
+        );
+        assert!(
+            !cfg.verify_v4_url("GET", &url.replace("ASIAEXAMPLE", "ASIAOTHER00"), now + 10,)
+                .expect("reject mutated X-Amz-Credential")
+        );
+        assert!(
+            !cfg.verify_v4_url("GET", &format!("{url}&evil=1"), now + 10)
+                .expect("reject extra unknown query param")
+        );
+        assert!(
+            !cfg.verify_v4_url("GET", &format!("{url}#fragment"), now + 10)
+                .expect("reject fragment")
+        );
+        assert!(
+            !cfg.verify_v4_url(
+                "GET",
+                &format!("{url}&X-Amz-Date=20231114T221320Z"),
+                now + 10
+            )
+            .expect("reject duplicate X-Amz-Date")
+        );
+        let no_tok = S3SignConfig {
+            session_token: None,
+            ..cfg
+        };
+        assert!(
+            !no_tok
+                .verify_v4_url("GET", &url, now + 10)
+                .expect("reject unexpected token")
+        );
+    }
+
+    #[test]
+    fn test_azure_udk_xml_parser_and_24_line_sas_sign_verify() {
+        let raw_key = b"0123456789abcdef0123456789abcdef";
+        let b64 = BASE64_STANDARD.encode(raw_key);
+        let xml = format!(
+            "\u{feff}<?xml version=\"1.0\" encoding=\"utf-8\"?><!-- leading --><ns:UserDelegationKey xmlns:ns=\"urn:az\"><!-- <SignedOid>fake</SignedOid> --><ns:SignedOid attr=\"1\">oid&amp;lt;1</ns:SignedOid><ns:SignedTid>tid-1</ns:SignedTid><ns:SignedStart>2023-11-14T22:13:20Z</ns:SignedStart><ns:SignedExpiry>2023-11-15T00:13:20Z</ns:SignedExpiry><ns:SignedService>b</ns:SignedService><ns:SignedVersion>2022-11-02</ns:SignedVersion><ns:Value>{b64}</ns:Value></ns:UserDelegationKey><!-- trailing -->"
+        );
+        let key = parse_azure_user_delegation_key_xml(&xml).expect("parse udk xml");
+        assert_eq!(
+            key.signed_oid, "oid&lt;1",
+            "single-pass entity decoding must not double-unescape &amp;lt;"
+        );
+        assert_eq!(key.signed_tid, "tid-1");
+        assert!(!format!("{key:?}").contains(&b64));
+
+        let now = 1_700_000_000_i64;
+        let sas = key
+            .sign_sas_url("acct1", "cnt1", None, "GET", "dir/file.csv", 3600, now)
+            .expect("sign udk sas");
+        assert!(sas.contains("sv=2022-11-02"));
+        assert!(sas.contains("skoid=oid%26lt%3B1"));
+        assert!(
+            verify_azure_user_delegation_sas_url(
+                "acct1",
+                "cnt1",
+                &key,
+                "GET",
+                &sas,
+                now + 30,
+                None
+            )
+            .expect("verify udk sas")
+        );
+        assert!(
+            !verify_azure_user_delegation_sas_url(
+                "acct1",
+                "cnt1",
+                &key,
+                "GET",
+                &sas.replace("sktid=tid-1", "sktid=tid-2"),
+                now + 30,
+                None
+            )
+            .expect("reject tampered sktid")
+        );
+
+        // Enforce skt <= ske, now_unix >= skt, and reject CR/LF in sign_sas_url inputs.
+        assert!(matches!(
+            key.sign_sas_url("acct1", "cnt1", None, "GET", "dir/file.csv", 3600, now - 1),
+            Err(SigningError::InvalidExpiry(_))
+        ));
+        let reversed_window = AzureUserDelegationKey {
+            signed_start: "2023-11-15T01:00:00Z".to_string(),
+            signed_expiry: "2023-11-15T00:00:00Z".to_string(),
+            ..key.clone()
+        };
+        assert!(matches!(
+            reversed_window.sign_sas_url("acct1", "cnt1", None, "GET", "dir/file.csv", 600, now),
+            Err(SigningError::InvalidKey(_))
+        ));
+        assert!(matches!(
+            key.sign_sas_url("acct1", "cnt1", None, "GET", "dir/evil\nblob", 600, now),
+            Err(SigningError::InvalidInput(_))
+        ));
+        let crlf_key = AzureUserDelegationKey {
+            signed_oid: "oid\r\ninjected".to_string(),
+            ..key
+        };
+        assert!(matches!(
+            crlf_key.sign_sas_url("acct1", "cnt1", None, "GET", "dir/file.csv", 600, now),
+            Err(SigningError::InvalidInput(_))
+        ));
+
+        let plain_xml = |oid: &str, svc: &str, extra: &str| {
+            format!(
+                "<?xml version=\"1.0\" encoding=\"utf-8\"?><UserDelegationKey><SignedOid>{oid}</SignedOid><SignedTid>tid-1</SignedTid><SignedStart>2023-11-14T22:13:20Z</SignedStart><SignedExpiry>2023-11-15T00:13:20Z</SignedExpiry><SignedService>{svc}</SignedService><SignedVersion>2022-11-02</SignedVersion><Value>{b64}</Value>{extra}</UserDelegationKey>"
+            )
+        };
+
+        for bad_xml in [
+            "<UserDelegationKey></UserDelegationKey>".to_string(),
+            format!("<!DOCTYPE foo>{}", plain_xml("oid-1", "b", "")),
+            format!(
+                "<?xml version=\"1.0\"?><!ENTITY x \"y\">{}",
+                plain_xml("oid-1", "b", "")
+            ),
+            format!("<Wrapper>{}</Wrapper>", plain_xml("oid-1", "b", "")),
+            plain_xml("oid-1", "b", "<SignedOid attr=\"dup\">oid-2</SignedOid>"),
+            plain_xml("oid-1\ninjected", "b", ""),
+            plain_xml("oid-1\rinjected", "b", ""),
+            plain_xml("oid-1", "q", ""),
+            plain_xml("oid-&unknown;", "b", ""),
+            format!("<!-- unclosed {}", plain_xml("oid-1", "b", "")),
+        ] {
+            assert!(
+                matches!(
+                    parse_azure_user_delegation_key_xml(&bad_xml),
+                    Err(SigningError::InvalidInput(_))
+                ),
+                "expected InvalidInput for XML: {bad_xml}"
+            );
+        }
+
+        let bad_b64_xml = plain_xml("oid-1", "b", "").replace(&b64, "%%%bad%%%");
+        assert!(matches!(
+            parse_azure_user_delegation_key_xml(&bad_b64_xml),
+            Err(SigningError::InvalidKey(_))
+        ));
+    }
+
+    #[test]
+    fn test_azure_udk_bearer_expiry_clamping_and_blank_token_endpoint_rejection() {
+        let base = Instant::now();
+        for extreme in [
+            serde_json::json!(i64::MAX),
+            serde_json::json!(u64::MAX),
+            serde_json::json!(i64::MAX.to_string()),
+            serde_json::json!(u64::MAX.to_string()),
+        ] {
+            let (expires_at, skew) =
+                compute_cached_bearer_expiry(base, Some(&extreme)).expect("clamped expiry");
+            assert_eq!(
+                expires_at.saturating_duration_since(base),
+                Duration::from_secs(AZURE_UDK_MAX_LIFETIME_SECS)
+            );
+            assert_eq!(
+                skew,
+                Duration::from_secs(AZURE_UDK_REFRESH_SKEW_SECS as u64)
+            );
+        }
+
+        let (default_exp, default_skew) =
+            compute_cached_bearer_expiry(base, Some(&serde_json::json!(0))).expect("default");
+        assert_eq!(
+            default_exp.saturating_duration_since(base),
+            Duration::from_secs(3600)
+        );
+        assert_eq!(
+            default_skew,
+            Duration::from_secs(AZURE_UDK_REFRESH_SKEW_SECS as u64)
+        );
+
+        for blank_te in ["", "   "] {
+            assert!(
+                matches!(
+                    AzureUserDelegationCache::new(AzureEntraUdkConfig {
+                        account: "lakeacct".to_string(),
+                        container: "datasets".to_string(),
+                        tenant_id: Some("tenant-1".to_string()),
+                        client_id: Some("client-1".to_string()),
+                        client_secret: Some("secret-1".to_string()),
+                        access_token: None,
+                        endpoint: Some("https://lakeacct.blob.core.windows.net".to_string()),
+                        token_endpoint: Some(blank_te.to_string()),
+                        allow_http: false,
+                        tls_profile: TlsProfile::Compatible,
+                        timeouts: HttpTimeoutConfig::default(),
+                    }),
+                    Err(SigningError::InvalidInput(_))
+                ),
+                "blank token_endpoint {blank_te:?} must fail closed"
+            );
+        }
     }
 }

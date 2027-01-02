@@ -514,7 +514,7 @@ fn reject_traversal_segments(raw: &str) -> Result<(), StorageError> {
     Ok(())
 }
 
-pub(super) fn validate_object_path(path: &str) -> Result<StorePath, StorageError> {
+pub(crate) fn validate_object_path(path: &str) -> Result<StorePath, StorageError> {
     reject_traversal_segments(path)?;
     let trimmed = path.trim_matches('/');
     if trimmed.is_empty() {
@@ -855,6 +855,7 @@ pub enum BackendConfig {
         client_id: Option<String>,
         client_secret: Option<String>,
         endpoint: Option<String>,
+        token_endpoint: Option<String>,
         allow_http: bool,
         tls_profile: TlsProfile,
         timeouts: HttpTimeoutConfig,
@@ -972,6 +973,7 @@ impl std::fmt::Debug for BackendConfig {
                 client_id,
                 client_secret,
                 endpoint,
+                token_endpoint,
                 allow_http,
                 tls_profile,
                 timeouts,
@@ -988,6 +990,10 @@ impl std::fmt::Debug for BackendConfig {
                     &client_secret.as_ref().map(|_| "<redacted>"),
                 )
                 .field("endpoint", &endpoint.as_deref().map(redact_url_for_error))
+                .field(
+                    "token_endpoint",
+                    &token_endpoint.as_deref().map(redact_url_for_error),
+                )
                 .field("allow_http", allow_http)
                 .field("tls_profile", tls_profile)
                 .field("timeouts", timeouts)

@@ -45,6 +45,21 @@ EXPLICIT_GCS_CREDENTIAL_KEYS: Final[tuple[str, ...]] = (
 )
 
 _VALID_TLS_PROFILES: Final[frozenset[str]] = frozenset({"compatible", "strict"})
+_S3_SECRET_FIELDS: Final[frozenset[str]] = frozenset({"secret_access_key", "session_token"})
+_GCS_SECRET_FIELDS: Final[frozenset[str]] = frozenset({"service_account_key", "access_token"})
+_AZURE_SECRET_FIELDS: Final[frozenset[str]] = frozenset({"access_key", "sas_token", "client_secret"})
+_OCI_SECRET_FIELDS: Final[frozenset[str]] = frozenset({"private_key_pem", "par_token", "par_url_prefix"})
+_R2_SECRET_FIELDS: Final[frozenset[str]] = frozenset({"secret_access_key"})
+
+
+def format_redacted_struct_repr(obj: msgspec.Struct, secret_fields: frozenset[str]) -> str:
+    """Format a struct repr while replacing truthy secret field values with `'<redacted>'`."""
+    parts: list[str] = []
+    for name in obj.__struct_fields__:
+        value = getattr(obj, name)
+        rendered = "'<redacted>'" if name in secret_fields and value else repr(value)
+        parts.append(f"{name}={rendered}")
+    return f"{type(obj).__name__}({', '.join(parts)})"
 
 
 class LocalConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
@@ -128,6 +143,10 @@ class S3Config(msgspec.Struct, frozen=True, gc=False, kw_only=True):
             connect_timeout_seconds=self.connect_timeout_seconds,
         )
         return f"s3://{self.bucket}", opts
+
+    def __repr__(self) -> str:
+        """Return a redacted representation hiding secret S3 credentials."""
+        return format_redacted_struct_repr(self, _S3_SECRET_FIELDS)
 
 
 class GCSConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
@@ -409,6 +428,10 @@ class GCSConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
             return None
         return decoded
 
+    def __repr__(self) -> str:
+        """Return a redacted representation hiding secret GCS credentials."""
+        return format_redacted_struct_repr(self, _GCS_SECRET_FIELDS)
+
 
 class AzureConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     """Configuration for Azure Blob Storage and ADLS Gen2."""
@@ -429,6 +452,8 @@ class AzureConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     """Optional Microsoft Entra ID client secret."""
     endpoint: str | None = None
     """Optional custom Azure Blob endpoint URL."""
+    token_endpoint: str | None = None
+    """Optional custom Microsoft Entra ID OAuth2 token endpoint URL."""
     use_emulator: bool = False
     """When True, connect to the local Azurite emulator endpoint."""
     tls_profile: Literal["compatible", "strict"] = "compatible"
@@ -439,26 +464,36 @@ class AzureConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
     """Optional TCP/TLS connect timeout in seconds (defaults to 10s in the native engine when None)."""
 
     def __post_init__(self) -> None:
-        """Validate and normalize `tls_profile` and timeout fields."""
+        """Validate and normalize `tls_profile`, `endpoint`, `token_endpoint`, and timeout fields."""
         effective_endpoint = (
             self.endpoint
             if self.endpoint is not None
             else (f"http://127.0.0.1:4577/{self.account}" if self.use_emulator else None)
         )
-        msgspec.structs.force_setattr(
-            self,
-            "tls_profile",
+        normalized_profile = _normalize_tls_profile(
+            type(self).__name__,
+            self.tls_profile,
+            endpoint=effective_endpoint,
+        )
+        if effective_endpoint is not None:
+            _validate_non_loopback_http_endpoint(type(self).__name__, "endpoint", effective_endpoint)
+        if self.token_endpoint is not None:
             _normalize_tls_profile(
                 type(self).__name__,
-                self.tls_profile,
-                endpoint=effective_endpoint,
-            ),
-        )
+                normalized_profile,
+                endpoint=self.token_endpoint,
+            )
+            _validate_non_loopback_http_endpoint(type(self).__name__, "token_endpoint", self.token_endpoint)
+        msgspec.structs.force_setattr(self, "tls_profile", normalized_profile)
         _normalize_timeouts(
             self,
             request_timeout_seconds=self.request_timeout_seconds,
             connect_timeout_seconds=self.connect_timeout_seconds,
         )
+
+    def __repr__(self) -> str:
+        """Return a redacted representation hiding secret Azure credentials."""
+        return format_redacted_struct_repr(self, _AZURE_SECRET_FIELDS)
 
     def to_url_and_options(self) -> tuple[str, dict[str, str]]:
         """Convert configuration into a canonical URL and options dictionary."""
@@ -477,6 +512,8 @@ class AzureConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
             opts["endpoint"] = self.endpoint
         elif self.use_emulator:
             opts["endpoint"] = f"http://127.0.0.1:4577/{self.account}"
+        if self.token_endpoint:
+            opts["azure_token_endpoint"] = self.token_endpoint
         _apply_timeout_options(
             opts,
             request_timeout_seconds=self.request_timeout_seconds,
@@ -564,6 +601,10 @@ class OCIConfig(msgspec.Struct, frozen=True, gc=False, kw_only=True):
             connect_timeout_seconds=self.connect_timeout_seconds,
         )
         return f"oci://{self.bucket}@{self.namespace}", opts
+
+    def __repr__(self) -> str:
+        """Return a redacted representation hiding secret OCI credentials and PAR tokens."""
+        return format_redacted_struct_repr(self, _OCI_SECRET_FIELDS)
 
 
 class R2Config(msgspec.Struct, frozen=True, gc=False, kw_only=True):
@@ -654,6 +695,10 @@ class R2Config(msgspec.Struct, frozen=True, gc=False, kw_only=True):
             connect_timeout_seconds=self.connect_timeout_seconds,
         )
         return f"r2://{self.bucket}", opts
+
+    def __repr__(self) -> str:
+        """Return a redacted representation hiding secret R2 credentials."""
+        return format_redacted_struct_repr(self, _R2_SECRET_FIELDS)
 
 
 class HTTPConfig(msgspec.Struct, frozen=True, kw_only=True):
@@ -795,6 +840,20 @@ def _normalize_tls_profile(
             raise ImproperConfigurationError(msg)
         return "strict"
     return "compatible"
+
+
+def _validate_non_loopback_http_endpoint(cls_name: str, field_name: str, value: str) -> None:
+    """Validate that an endpoint URL uses http/https and rejects non-loopback cleartext http:// URLs."""
+    trimmed = value.strip()
+    parsed = urlsplit(trimmed)
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower()
+    if not trimmed or scheme not in {"http", "https"} or not host:
+        msg = f"{cls_name}.{field_name} must be a valid http:// or https:// URL"
+        raise ImproperConfigurationError(msg)
+    if scheme == "http" and host not in {"127.0.0.1", "localhost", "::1"} and not host.endswith(".localhost"):
+        msg = f"{cls_name}.{field_name} does not permit non-loopback cleartext http:// URLs"
+        raise ImproperConfigurationError(msg)
 
 
 def _validate_timeout_seconds(cls_name: str, field_name: str, value: object) -> float | None:

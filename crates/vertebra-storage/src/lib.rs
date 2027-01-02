@@ -37,6 +37,8 @@ use pyo3::sync::PyOnceLock;
 #[cfg(feature = "pyo3")]
 use pyo3::types::{PyBytes, PyCapsule, PyDict, PyType};
 #[cfg(feature = "pyo3")]
+use vertebra_core::TlsProfile;
+#[cfg(feature = "pyo3")]
 use vertebra_core::gcp_auth::SharedGcpTokenCacheHandle;
 #[cfg(feature = "pyo3")]
 pub use vertebra_core::py_async::TaskAwaitable;
@@ -45,18 +47,20 @@ use vertebra_core::py_async::{ready_err, ready_ok, spawn_rust_task_with_attr};
 
 #[cfg(feature = "pyo3")]
 use crate::oci::{
-    OciCavageCredentials, OciParConfig, build_oci_par_url, extract_oci_par_object_key,
-    sign_oci_cavage_request,
+    OciCavageCredentials, OciParAccessType, OciParConfig, OciParResult, build_oci_par_url,
+    extract_oci_par_object_key, sign_oci_cavage_request,
 };
 #[cfg(feature = "pyo3")]
 use crate::signing::{
-    AwsSigV4HeaderConfig, AzureSasConfig, GcsSignConfig, GcsV4CanonicalRequest, GcsVerifyConfig,
-    HmacSigner, S3SignConfig, resolve_gcs_endpoint_origin,
+    AwsSigV4HeaderConfig, AzureEntraUdkConfig, AzureSasConfig, AzureUserDelegationCache,
+    AzureUserDelegationKey, GcsSignConfig, GcsV4CanonicalRequest, GcsVerifyConfig, HmacSigner,
+    S3SignConfig, resolve_gcs_endpoint_origin,
 };
 #[cfg(feature = "pyo3")]
 use crate::store::{
-    MultipartUploadSession, ObjectStoreEngine, PutConditionalOptions, StorageError,
-    StoredObjectMeta, block_on_storage, chunk_uniform_parts, runtime_handle, validate_expected_hex,
+    HttpTimeoutConfig, MultipartUploadSession, ObjectStoreEngine, PutConditionalOptions,
+    StorageError, StoredObjectMeta, block_on_storage, chunk_uniform_parts, runtime_handle,
+    validate_expected_hex,
 };
 
 #[cfg(feature = "pyo3")]
@@ -235,6 +239,46 @@ fn metas_into_py(metas: Vec<StoredObjectMeta>) -> Vec<PyObjectMeta> {
 #[cfg(feature = "pyo3")]
 trait IntoAsyncPy: Send + 'static {
     fn into_async_py(self, py: Python<'_>) -> PyResult<Py<PyAny>>;
+}
+
+#[cfg(feature = "pyo3")]
+type PyOciParTuple = (
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    Option<String>,
+    String,
+);
+
+#[cfg(feature = "pyo3")]
+fn oci_par_to_tuple(res: OciParResult) -> PyOciParTuple {
+    (
+        res.url,
+        res.id,
+        res.name,
+        res.access_uri,
+        res.object_name,
+        res.access_type,
+        res.time_created,
+        res.time_expires,
+    )
+}
+
+#[cfg(feature = "pyo3")]
+impl IntoAsyncPy for String {
+    fn into_async_py(self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        self.into_py_any(py)
+    }
+}
+
+#[cfg(feature = "pyo3")]
+impl IntoAsyncPy for OciParResult {
+    fn into_async_py(self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        oci_par_to_tuple(self).into_py_any(py)
+    }
 }
 
 #[cfg(feature = "pyo3")]
@@ -1296,6 +1340,47 @@ impl PySyncObjectStore {
         let (items, prefixes) = run_sync(py, self.engine.list_with_delimiter(prefix))?;
         Ok((metas_into_py(items), prefixes))
     }
+
+    #[pyo3(signature = (method, blob_path, expires_in_secs=3600, timestamp=None))]
+    fn sign_azure_user_delegation_sas(
+        &self,
+        py: Python<'_>,
+        method: &str,
+        blob_path: &str,
+        expires_in_secs: u64,
+        timestamp: Option<i64>,
+    ) -> PyResult<String> {
+        let now_unix = timestamp.unwrap_or_else(|| chrono::Utc::now().timestamp());
+        run_sync(
+            py,
+            self.engine.sign_azure_user_delegation_sas(
+                method,
+                blob_path,
+                expires_in_secs,
+                now_unix,
+            ),
+        )
+    }
+
+    #[pyo3(signature = (object_path, *, access_type="ObjectRead", expires_in_secs=3600, timestamp=None, name=None))]
+    fn create_oci_par(
+        &self,
+        py: Python<'_>,
+        object_path: &str,
+        access_type: &str,
+        expires_in_secs: u64,
+        timestamp: Option<i64>,
+        name: Option<&str>,
+    ) -> PyResult<PyOciParTuple> {
+        let parsed_access = OciParAccessType::parse(access_type).map_err(to_py_err)?;
+        let now_unix = timestamp.unwrap_or_else(|| chrono::Utc::now().timestamp());
+        run_sync(
+            py,
+            self.engine
+                .create_oci_par(object_path, parsed_access, expires_in_secs, now_unix, name),
+        )
+        .map(oci_par_to_tuple)
+    }
 }
 
 #[cfg(feature = "pyo3")]
@@ -1740,6 +1825,46 @@ impl PyAsyncObjectStore {
             e.list_with_delimiter(prefix.as_deref()).await
         })
     }
+
+    #[pyo3(signature = (method, blob_path, expires_in_secs=3600, timestamp=None))]
+    fn sign_azure_user_delegation_sas(
+        &self,
+        py: Python<'_>,
+        method: String,
+        blob_path: String,
+        expires_in_secs: u64,
+        timestamp: Option<i64>,
+    ) -> PyResult<TaskAwaitable> {
+        let now_unix = timestamp.unwrap_or_else(|| chrono::Utc::now().timestamp());
+        self.spawn(py, |e| async move {
+            e.sign_azure_user_delegation_sas(&method, &blob_path, expires_in_secs, now_unix)
+                .await
+        })
+    }
+
+    #[pyo3(signature = (object_path, *, access_type="ObjectRead", expires_in_secs=3600, timestamp=None, name=None))]
+    fn create_oci_par(
+        &self,
+        py: Python<'_>,
+        object_path: String,
+        access_type: &str,
+        expires_in_secs: u64,
+        timestamp: Option<i64>,
+        name: Option<String>,
+    ) -> PyResult<TaskAwaitable> {
+        let parsed_access = OciParAccessType::parse(access_type).map_err(to_py_err)?;
+        let now_unix = timestamp.unwrap_or_else(|| chrono::Utc::now().timestamp());
+        self.spawn(py, |e| async move {
+            e.create_oci_par(
+                &object_path,
+                parsed_access,
+                expires_in_secs,
+                now_unix,
+                name.as_deref(),
+            )
+            .await
+        })
+    }
 }
 
 #[cfg(feature = "pyo3")]
@@ -1779,7 +1904,11 @@ fn verify_hmac_url(
 
 #[cfg(feature = "pyo3")]
 #[pyfunction]
-#[pyo3(signature = (bucket, region, access_key_id, secret_access_key, method, object_path, expires_in_secs=3600, timestamp=None, endpoint=None, virtual_hosted_style=false))]
+#[pyo3(signature = (bucket, region, access_key_id, secret_access_key, method, object_path, expires_in_secs=3600, timestamp=None, endpoint=None, virtual_hosted_style=false, session_token=None))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "PyO3 S3 presigning entry point preserves positional compatibility while adding optional session_token"
+)]
 fn sign_s3_v4_url(
     py: Python<'_>,
     bucket: &str,
@@ -1792,6 +1921,7 @@ fn sign_s3_v4_url(
     timestamp: Option<i64>,
     endpoint: Option<String>,
     virtual_hosted_style: bool,
+    session_token: Option<String>,
 ) -> PyResult<String> {
     let timestamp = timestamp.unwrap_or_else(|| chrono::Utc::now().timestamp());
     py.detach(|| {
@@ -1800,6 +1930,7 @@ fn sign_s3_v4_url(
             region: region.to_string(),
             access_key_id: access_key_id.to_string(),
             secret_access_key: secret_access_key.to_string(),
+            session_token,
             endpoint,
             virtual_hosted_style,
         };
@@ -1810,7 +1941,11 @@ fn sign_s3_v4_url(
 
 #[cfg(feature = "pyo3")]
 #[pyfunction]
-#[pyo3(signature = (bucket, region, access_key_id, secret_access_key, method, signed_url, timestamp, endpoint=None, virtual_hosted_style=false))]
+#[pyo3(signature = (bucket, region, access_key_id, secret_access_key, method, signed_url, timestamp, endpoint=None, virtual_hosted_style=false, session_token=None))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "PyO3 S3 verification entry point preserves positional compatibility while adding optional session_token"
+)]
 fn verify_s3_v4_url(
     py: Python<'_>,
     bucket: &str,
@@ -1822,6 +1957,7 @@ fn verify_s3_v4_url(
     timestamp: i64,
     endpoint: Option<String>,
     virtual_hosted_style: bool,
+    session_token: Option<String>,
 ) -> PyResult<bool> {
     py.detach(|| {
         let cfg = S3SignConfig {
@@ -1829,6 +1965,7 @@ fn verify_s3_v4_url(
             region: region.to_string(),
             access_key_id: access_key_id.to_string(),
             secret_access_key: secret_access_key.to_string(),
+            session_token,
             endpoint,
             virtual_hosted_style,
         };
@@ -2214,6 +2351,256 @@ fn assemble_gcs_iam_v4_url(
 }
 
 #[cfg(feature = "pyo3")]
+#[pyfunction]
+#[pyo3(signature = (account, container, method, blob_path, expires_in_secs=3600, timestamp=None, *, tenant_id=None, client_id=None, client_secret=None, access_token=None, endpoint=None, token_endpoint=None, allow_http=false, tls_profile="compatible"))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Standalone PyO3 Azure User Delegation SAS signer mirrors Python keyword contract"
+)]
+fn sign_azure_user_delegation_sas_url(
+    py: Python<'_>,
+    account: &str,
+    container: &str,
+    method: &str,
+    blob_path: &str,
+    expires_in_secs: u64,
+    timestamp: Option<i64>,
+    tenant_id: Option<String>,
+    client_id: Option<String>,
+    client_secret: Option<String>,
+    access_token: Option<String>,
+    endpoint: Option<String>,
+    token_endpoint: Option<String>,
+    allow_http: bool,
+    tls_profile: &str,
+) -> PyResult<String> {
+    let parsed_profile =
+        TlsProfile::parse(tls_profile).map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let now_unix = timestamp.unwrap_or_else(|| chrono::Utc::now().timestamp());
+    let cfg = AzureEntraUdkConfig {
+        account: account.to_string(),
+        container: container.to_string(),
+        tenant_id,
+        client_id,
+        client_secret,
+        access_token,
+        endpoint,
+        token_endpoint,
+        allow_http,
+        tls_profile: parsed_profile,
+        timeouts: HttpTimeoutConfig::default(),
+    };
+    run_sync(py, async move {
+        let cache = AzureUserDelegationCache::new(cfg).map_err(StorageError::from)?;
+        cache
+            .sign_sas_url(method, blob_path, expires_in_secs, now_unix)
+            .await
+            .map_err(StorageError::from)
+    })
+}
+
+#[cfg(feature = "pyo3")]
+#[pyfunction]
+#[pyo3(signature = (account, container, method, blob_path, expires_in_secs=3600, timestamp=None, *, tenant_id=None, client_id=None, client_secret=None, access_token=None, endpoint=None, token_endpoint=None, allow_http=false, tls_profile="compatible"))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Standalone async PyO3 Azure User Delegation SAS signer mirrors Python keyword contract"
+)]
+fn sign_azure_user_delegation_sas_url_async(
+    py: Python<'_>,
+    account: String,
+    container: String,
+    method: String,
+    blob_path: String,
+    expires_in_secs: u64,
+    timestamp: Option<i64>,
+    tenant_id: Option<String>,
+    client_id: Option<String>,
+    client_secret: Option<String>,
+    access_token: Option<String>,
+    endpoint: Option<String>,
+    token_endpoint: Option<String>,
+    allow_http: bool,
+    tls_profile: &str,
+) -> PyResult<TaskAwaitable> {
+    let parsed_profile =
+        TlsProfile::parse(tls_profile).map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let now_unix = timestamp.unwrap_or_else(|| chrono::Utc::now().timestamp());
+    let cfg = AzureEntraUdkConfig {
+        account,
+        container,
+        tenant_id,
+        client_id,
+        client_secret,
+        access_token,
+        endpoint,
+        token_endpoint,
+        allow_http,
+        tls_profile: parsed_profile,
+        timeouts: HttpTimeoutConfig::default(),
+    };
+    spawn_async(py, async move {
+        let cache = AzureUserDelegationCache::new(cfg).map_err(StorageError::from)?;
+        cache
+            .sign_sas_url(&method, &blob_path, expires_in_secs, now_unix)
+            .await
+            .map_err(StorageError::from)
+    })
+}
+
+#[cfg(feature = "pyo3")]
+#[pyfunction]
+#[pyo3(signature = (account, container, signed_oid, signed_tid, signed_start, signed_expiry, signed_service, signed_version, value_b64, method, signed_url, timestamp=None, endpoint=None))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Standalone PyO3 Azure User Delegation SAS verifier takes all 7 UDK fields explicitly"
+)]
+fn verify_azure_user_delegation_sas_url(
+    py: Python<'_>,
+    account: &str,
+    container: &str,
+    signed_oid: &str,
+    signed_tid: &str,
+    signed_start: &str,
+    signed_expiry: &str,
+    signed_service: &str,
+    signed_version: &str,
+    value_b64: &str,
+    method: &str,
+    signed_url: &str,
+    timestamp: Option<i64>,
+    endpoint: Option<&str>,
+) -> PyResult<bool> {
+    let now_ts = timestamp.unwrap_or_else(|| chrono::Utc::now().timestamp());
+    let key = AzureUserDelegationKey {
+        signed_oid: signed_oid.to_string(),
+        signed_tid: signed_tid.to_string(),
+        signed_start: signed_start.to_string(),
+        signed_expiry: signed_expiry.to_string(),
+        signed_service: signed_service.to_string(),
+        signed_version: signed_version.to_string(),
+        value_b64: value_b64.to_string(),
+    };
+    py.detach(|| {
+        crate::signing::verify_azure_user_delegation_sas_url(
+            account, container, &key, method, signed_url, now_ts, endpoint,
+        )
+    })
+    .map_err(PyErr::from)
+}
+
+#[cfg(feature = "pyo3")]
+#[pyfunction]
+#[pyo3(signature = (namespace, bucket, region, tenancy_ocid, user_ocid, fingerprint, private_key_pem, object_path, *, access_type="ObjectRead", expires_in_secs=3600, timestamp=None, name=None, endpoint=None, allow_http=false, tls_profile="compatible"))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Standalone PyO3 OCI dynamic PAR creator accepts explicit backend coordinates and Cavage credentials"
+)]
+fn create_oci_par(
+    py: Python<'_>,
+    namespace: &str,
+    bucket: &str,
+    region: &str,
+    tenancy_ocid: &str,
+    user_ocid: &str,
+    fingerprint: &str,
+    private_key_pem: &str,
+    object_path: &str,
+    access_type: &str,
+    expires_in_secs: u64,
+    timestamp: Option<i64>,
+    name: Option<&str>,
+    endpoint: Option<&str>,
+    allow_http: bool,
+    tls_profile: &str,
+) -> PyResult<PyOciParTuple> {
+    let parsed_profile =
+        TlsProfile::parse(tls_profile).map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let parsed_access = OciParAccessType::parse(access_type).map_err(to_py_err)?;
+    let now_unix = timestamp.unwrap_or_else(|| chrono::Utc::now().timestamp());
+    let creds = OciCavageCredentials {
+        tenancy_ocid: tenancy_ocid.to_string(),
+        user_ocid: user_ocid.to_string(),
+        fingerprint: fingerprint.to_string(),
+        private_key_pem: private_key_pem.to_string(),
+    };
+    run_sync(py, async move {
+        crate::oci::create_oci_par(
+            namespace,
+            bucket,
+            region,
+            endpoint,
+            &creds,
+            object_path,
+            parsed_access,
+            expires_in_secs,
+            now_unix,
+            name,
+            allow_http,
+            parsed_profile,
+            HttpTimeoutConfig::default(),
+        )
+        .await
+    })
+    .map(oci_par_to_tuple)
+}
+
+#[cfg(feature = "pyo3")]
+#[pyfunction]
+#[pyo3(signature = (namespace, bucket, region, tenancy_ocid, user_ocid, fingerprint, private_key_pem, object_path, *, access_type="ObjectRead", expires_in_secs=3600, timestamp=None, name=None, endpoint=None, allow_http=false, tls_profile="compatible"))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Standalone async PyO3 OCI dynamic PAR creator accepts explicit backend coordinates and Cavage credentials"
+)]
+fn create_oci_par_async(
+    py: Python<'_>,
+    namespace: String,
+    bucket: String,
+    region: String,
+    tenancy_ocid: String,
+    user_ocid: String,
+    fingerprint: String,
+    private_key_pem: String,
+    object_path: String,
+    access_type: &str,
+    expires_in_secs: u64,
+    timestamp: Option<i64>,
+    name: Option<String>,
+    endpoint: Option<String>,
+    allow_http: bool,
+    tls_profile: &str,
+) -> PyResult<TaskAwaitable> {
+    let parsed_profile =
+        TlsProfile::parse(tls_profile).map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let parsed_access = OciParAccessType::parse(access_type).map_err(to_py_err)?;
+    let now_unix = timestamp.unwrap_or_else(|| chrono::Utc::now().timestamp());
+    let creds = OciCavageCredentials {
+        tenancy_ocid,
+        user_ocid,
+        fingerprint,
+        private_key_pem,
+    };
+    spawn_async(py, async move {
+        crate::oci::create_oci_par(
+            &namespace,
+            &bucket,
+            &region,
+            endpoint.as_deref(),
+            &creds,
+            &object_path,
+            parsed_access,
+            expires_in_secs,
+            now_unix,
+            name.as_deref(),
+            allow_http,
+            parsed_profile,
+            HttpTimeoutConfig::default(),
+        )
+        .await
+    })
+}
+
+#[cfg(feature = "pyo3")]
 #[pymodule(name = "_native", gil_used = false)]
 pub fn _storage(m: &Bound<'_, PyModule>) -> PyResult<()> {
     vertebra_core::py_async::configure_runtime(vertebra_core::py_async::RuntimeConfig {
@@ -2240,12 +2627,20 @@ pub fn _storage(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(sign_gcs_v4_iam_url_async, m)?)?;
     m.add_function(wrap_pyfunction!(sign_oci_cavage_headers, m)?)?;
     m.add_function(wrap_pyfunction!(sign_azure_sas_url, m)?)?;
+    m.add_function(wrap_pyfunction!(sign_azure_user_delegation_sas_url, m)?)?;
+    m.add_function(wrap_pyfunction!(
+        sign_azure_user_delegation_sas_url_async,
+        m
+    )?)?;
     m.add_function(wrap_pyfunction!(verify_gcs_v4_url, m)?)?;
     m.add_function(wrap_pyfunction!(verify_azure_sas_url, m)?)?;
+    m.add_function(wrap_pyfunction!(verify_azure_user_delegation_sas_url, m)?)?;
     m.add_function(wrap_pyfunction!(verify_oci_par_url, m)?)?;
     m.add_function(wrap_pyfunction!(chunk_r2_uniform_parts, m)?)?;
     m.add_function(wrap_pyfunction!(sign_aws_sigv4_headers, m)?)?;
     m.add_function(wrap_pyfunction!(sign_oci_par_url, m)?)?;
+    m.add_function(wrap_pyfunction!(create_oci_par, m)?)?;
+    m.add_function(wrap_pyfunction!(create_oci_par_async, m)?)?;
     m.add_function(wrap_pyfunction!(build_gcs_v4_canonical_request, m)?)?;
     m.add_function(wrap_pyfunction!(assemble_gcs_iam_v4_url, m)?)?;
     Ok(())

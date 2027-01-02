@@ -710,6 +710,7 @@ async fn test_checked_get_range_raw_keys_local_metadata_and_s3_http_options() {
         region: "us-east-1".to_string(),
         access_key_id: "AKIAIOSFODNN7EXAMPLE".to_string(),
         secret_access_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".to_string(),
+        session_token: None,
         endpoint: None,
         virtual_hosted_style: true,
     };
@@ -732,6 +733,7 @@ async fn test_checked_get_range_raw_keys_local_metadata_and_s3_http_options() {
         region: "us-east-1".to_string(),
         access_key_id: "AKIAIOSFODNN7EXAMPLE".to_string(),
         secret_access_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".to_string(),
+        session_token: None,
         endpoint: Some("https://s3.example.com:9000/v1".to_string()),
         virtual_hosted_style: true,
     };
@@ -1295,6 +1297,7 @@ async fn test_atomic_rename_support_and_atomic_only_guard() {
         client_id: None,
         client_secret: None,
         endpoint: Some("http://127.0.0.1:9/acct".to_string()),
+        token_endpoint: None,
         allow_http: true,
         tls_profile: vertebra_core::TlsProfile::Compatible,
         timeouts: Default::default(),

@@ -75,6 +75,7 @@ _SIGNING_BACKFILL_RULES: Final[tuple[tuple[frozenset[str], str, tuple[tuple[str,
             ("region", "region"),
             ("access_key_id", "access_key_id"),
             ("secret_access_key", "secret_access_key"),
+            ("session_token", "session_token"),
             ("endpoint", "endpoint"),
         ),
         True,
@@ -82,8 +83,16 @@ _SIGNING_BACKFILL_RULES: Final[tuple[tuple[frozenset[str], str, tuple[tuple[str,
     (
         frozenset({"az", "azure", "abfs", "abfss", "adl"}),
         "azure",
-        (("account", "account"), ("azure_access_key", "access_key"), ("endpoint", "endpoint")),
-        True,
+        (
+            ("account", "account"),
+            ("azure_access_key", "access_key"),
+            ("tenant_id", "tenant_id"),
+            ("client_id", "client_id"),
+            ("client_secret", "client_secret"),
+            ("azure_token_endpoint", "azure_token_endpoint"),
+            ("endpoint", "endpoint"),
+        ),
+        False,
     ),
     (
         frozenset({"gs", "gcs"}),
@@ -227,6 +236,7 @@ class BaseObjectStore[NativeStoreT: NativeSyncObjectStore | NativeAsyncObjectSto
         expires_at: int | None = None,
         verify_key_pem: str | None = None,
         object_path: str | None = None,
+        delegation_key: tuple[str, str, str, str, str, str, str] | None = None,
     ) -> bool:
         """Verify an HMAC-SHA256, S3/R2 SigV4, GCS V4, Azure SAS, or OCI PAR presigned URL."""
         if self._signer is None:
@@ -239,6 +249,7 @@ class BaseObjectStore[NativeStoreT: NativeSyncObjectStore | NativeAsyncObjectSto
             expires_at=expires_at,
             verify_key_pem=verify_key_pem,
             object_path=object_path,
+            delegation_key=delegation_key,
         )
 
     @classmethod
@@ -337,6 +348,7 @@ class BaseObjectStore[NativeStoreT: NativeSyncObjectStore | NativeAsyncObjectSto
         client_id: str | None = None,
         client_secret: str | None = None,
         endpoint: str | None = None,
+        token_endpoint: str | None = None,
         use_emulator: bool = False,
         signing: "SigningConfig | None" = None,
     ) -> Self:
@@ -351,6 +363,7 @@ class BaseObjectStore[NativeStoreT: NativeSyncObjectStore | NativeAsyncObjectSto
                 client_id=client_id,
                 client_secret=client_secret,
                 endpoint=endpoint,
+                token_endpoint=token_endpoint,
                 use_emulator=use_emulator,
             ),
             signing=signing,

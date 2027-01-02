@@ -133,6 +133,7 @@ fn test_hmac_and_s3_v4_signing_and_verification() {
         region: "us-east-1".to_string(),
         access_key_id: "AKIAIOSFODNN7EXAMPLE".to_string(),
         secret_access_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".to_string(),
+        session_token: None,
         endpoint: Some("https://s3.us-east-1.amazonaws.com".to_string()),
         virtual_hosted_style: false,
     };
@@ -547,6 +548,7 @@ fn test_multicloud_presigning_parity_rfc3986_oci_par_and_expiry_bounds() {
         region: "auto".to_string(),
         access_key_id: "r2-access-key".to_string(),
         secret_access_key: "r2-secret-key".to_string(),
+        session_token: None,
         endpoint: Some("https://acct.r2.cloudflarestorage.com".to_string()),
         virtual_hosted_style: false,
     };
@@ -902,6 +904,7 @@ fn test_s3_virtual_hosted_style_rejects_ip_literal_endpoints() {
             region: "us-east-1".to_string(),
             access_key_id: "AKIAIOSFODNN7EXAMPLE".to_string(),
             secret_access_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".to_string(),
+            session_token: None,
             endpoint: Some(endpoint.to_string()),
             virtual_hosted_style: true,
         };
@@ -1610,4 +1613,690 @@ fn test_rsa_key_cache_repeated_gcs_and_invalid_pem_rejection() {
             Err(SigningError::InvalidKey(_))
         ));
     }
+}
+
+#[test]
+fn test_s3_sts_session_token_sigv4_presigning_and_verification() {
+    use hmac::{Hmac, KeyInit, Mac};
+    use sha2::{Digest, Sha256};
+
+    let token = "IQoJb3JpZ2luX2VjE+abc/def==";
+    let now = 1_700_000_000_i64;
+    let cfg = S3SignConfig {
+        bucket: "sts-artifacts".to_string(),
+        region: "us-east-1".to_string(),
+        access_key_id: "ASIAIOSFODNN7EXAMPLE".to_string(),
+        secret_access_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".to_string(),
+        session_token: Some(token.to_string()),
+        endpoint: None,
+        virtual_hosted_style: false,
+    };
+    let debug_repr = format!("{cfg:?}");
+    assert!(!debug_repr.contains(token));
+    assert!(debug_repr.contains("<redacted>"));
+
+    let signed = cfg
+        .sign_v4_url("GET", "datasets/part 1.parquet", 900, now)
+        .expect("sign s3 sts url");
+    let expected_qs = concat!(
+        "X-Amz-Algorithm=AWS4-HMAC-SHA256",
+        "&X-Amz-Credential=ASIAIOSFODNN7EXAMPLE%2F20231114%2Fus-east-1%2Fs3%2Faws4_request",
+        "&X-Amz-Date=20231114T221320Z",
+        "&X-Amz-Expires=900",
+        "&X-Amz-Security-Token=IQoJb3JpZ2luX2VjE%2Babc%2Fdef%3D%3D",
+        "&X-Amz-SignedHeaders=host"
+    );
+    let (before_sig, sig_hex) = signed
+        .split_once("&X-Amz-Signature=")
+        .expect("X-Amz-Signature");
+    let (base_part, actual_qs) = before_sig.split_once('?').expect("query string");
+    assert_eq!(
+        base_part,
+        "https://s3.us-east-1.amazonaws.com/sts-artifacts/datasets/part%201.parquet"
+    );
+    assert_eq!(actual_qs, expected_qs);
+
+    let canonical_req = format!(
+        "GET\n/sts-artifacts/datasets/part%201.parquet\n{expected_qs}\nhost:s3.us-east-1.amazonaws.com\n\nhost\nUNSIGNED-PAYLOAD"
+    );
+    let req_hash = hex::encode(Sha256::digest(canonical_req.as_bytes()));
+    let sts = format!(
+        "AWS4-HMAC-SHA256\n20231114T221320Z\n20231114/us-east-1/s3/aws4_request\n{req_hash}"
+    );
+    let hmac_step = |key: &[u8], data: &[u8]| -> Vec<u8> {
+        let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("hmac");
+        mac.update(data);
+        mac.finalize().into_bytes().to_vec()
+    };
+    let k_date = hmac_step(b"AWS4wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", b"20231114");
+    let k_region = hmac_step(&k_date, b"us-east-1");
+    let k_service = hmac_step(&k_region, b"s3");
+    let k_signing = hmac_step(&k_service, b"aws4_request");
+    let expected_sig = hex::encode(hmac_step(&k_signing, sts.as_bytes()));
+    assert_eq!(sig_hex, expected_sig);
+
+    assert!(
+        cfg.verify_v4_url("GET", &signed, now + 30)
+            .expect("verify matching sts url")
+    );
+    assert!(
+        !cfg.verify_v4_url("PUT", &signed, now + 30)
+            .expect("reject wrong method")
+    );
+    assert!(
+        !cfg.verify_v4_url("GET", &signed, now + 901)
+            .expect("reject expired sts url")
+    );
+
+    let wrong_token_cfg = S3SignConfig {
+        session_token: Some("different-token".to_string()),
+        ..cfg.clone()
+    };
+    assert!(
+        !wrong_token_cfg
+            .verify_v4_url("GET", &signed, now + 30)
+            .expect("reject mismatched token")
+    );
+
+    let no_token_cfg = S3SignConfig {
+        session_token: None,
+        ..cfg.clone()
+    };
+    assert!(
+        !no_token_cfg
+            .verify_v4_url("GET", &signed, now + 30)
+            .expect("reject unexpected token when config has None")
+    );
+
+    let stripped = signed.replace(
+        "&X-Amz-Security-Token=IQoJb3JpZ2luX2VjE%2Babc%2Fdef%3D%3D",
+        "",
+    );
+    assert!(
+        !cfg.verify_v4_url("GET", &stripped, now + 30)
+            .expect("reject stripped token")
+    );
+
+    let duplicate = format!("{signed}&X-Amz-Security-Token=IQoJb3JpZ2luX2VjE%2Babc%2Fdef%3D%3D");
+    assert!(
+        !cfg.verify_v4_url("GET", &duplicate, now + 30)
+            .expect("reject duplicate X-Amz-Security-Token")
+    );
+
+    let blank_token_cfg = S3SignConfig {
+        session_token: Some("   ".to_string()),
+        ..cfg.clone()
+    };
+    let blank_signed = blank_token_cfg
+        .sign_v4_url("GET", "datasets/part 1.parquet", 900, now)
+        .expect("blank token treated as None");
+    assert!(!blank_signed.contains("X-Amz-Security-Token"));
+    assert!(
+        no_token_cfg
+            .verify_v4_url("GET", &blank_signed, now + 30)
+            .expect("blank token matches None")
+    );
+
+    let vhost_cfg = S3SignConfig {
+        virtual_hosted_style: true,
+        endpoint: Some("https://s3.example.com/prefix".to_string()),
+        ..cfg
+    };
+    let vhost_signed = vhost_cfg
+        .sign_v4_url("PUT", "models/v1.bin", 600, now)
+        .expect("vhost sts sign");
+    assert!(vhost_signed.starts_with("https://sts-artifacts.s3.example.com/prefix/models/v1.bin?"));
+    assert!(vhost_signed.contains("X-Amz-Security-Token=IQoJb3JpZ2luX2VjE%2Babc%2Fdef%3D%3D"));
+    assert!(
+        vhost_cfg
+            .verify_v4_url("PUT", &vhost_signed, now + 30)
+            .expect("vhost sts verify")
+    );
+}
+
+#[tokio::test]
+async fn test_azure_user_delegation_sas_cache_refresh_retry_and_verify() {
+    use _storage::signing::{
+        AZURE_USER_DELEGATION_VERSION, AzureEntraUdkConfig, AzureUserDelegationCache,
+        AzureUserDelegationKey, SigningError, verify_azure_user_delegation_sas_url,
+    };
+    use _storage::store::{BackendConfig, StorageError};
+    use base64::Engine;
+    use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+    use chrono::{TimeZone, Utc};
+    use hmac::{Hmac, KeyInit, Mac};
+    use sha2::Sha256;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let udk_raw_key = b"azure-udk-secret-key-32-bytes-ok";
+    let udk_value_b64 = BASE64_STANDARD.encode(udk_raw_key);
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock entra + blob server");
+    let addr = listener.local_addr().expect("addr");
+    let base_url = format!("http://{addr}");
+
+    let token_calls = Arc::new(AtomicUsize::new(0));
+    let udk_calls = Arc::new(AtomicUsize::new(0));
+    let fail_next_udk_401 = Arc::new(AtomicUsize::new(0));
+    let captured_token_bodies: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let captured_udk_reqs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+    let token_calls_srv = Arc::clone(&token_calls);
+    let udk_calls_srv = Arc::clone(&udk_calls);
+    let fail_401_srv = Arc::clone(&fail_next_udk_401);
+    let token_bodies_srv = Arc::clone(&captured_token_bodies);
+    let udk_reqs_srv = Arc::clone(&captured_udk_reqs);
+    let udk_val_srv = udk_value_b64.clone();
+
+    let server = tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let t_calls = Arc::clone(&token_calls_srv);
+            let u_calls = Arc::clone(&udk_calls_srv);
+            let f_401 = Arc::clone(&fail_401_srv);
+            let t_bodies = Arc::clone(&token_bodies_srv);
+            let u_reqs = Arc::clone(&udk_reqs_srv);
+            let val_b64 = udk_val_srv.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let mut total = 0usize;
+                loop {
+                    let n = socket.read(&mut buf[total..]).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    total += n;
+                    if let Some(hdr_end) = buf[..total].windows(4).position(|w| w == b"\r\n\r\n") {
+                        let hdr_str = String::from_utf8_lossy(&buf[..hdr_end]);
+                        let cl = hdr_str
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.trim()
+                                    .eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse::<usize>().ok())?
+                            })
+                            .unwrap_or(0);
+                        if total >= hdr_end + 4 + cl {
+                            break;
+                        }
+                    }
+                }
+                let req = String::from_utf8_lossy(&buf[..total]).into_owned();
+                let first_line = req.lines().next().unwrap_or("");
+                let body_part = req.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
+
+                if first_line.starts_with("POST /oauth2/v2.0/token ") {
+                    let seq = t_calls.fetch_add(1, Ordering::SeqCst) + 1;
+                    t_bodies.lock().expect("lock").push(body_part.to_string());
+                    let resp_body = format!(
+                        r#"{{"token_type":"Bearer","expires_in":3600,"access_token":"entra-token-{seq}"}}"#
+                    );
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                        resp_body.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                    return;
+                }
+
+                if first_line.starts_with("POST /?restype=service&comp=userdelegationkey ") {
+                    u_reqs.lock().expect("lock").push(req.clone());
+                    let mut should_fail = false;
+                    loop {
+                        let cur = f_401.load(Ordering::SeqCst);
+                        if cur == 0 {
+                            break;
+                        }
+                        if f_401
+                            .compare_exchange(cur, cur - 1, Ordering::SeqCst, Ordering::SeqCst)
+                            .is_ok()
+                        {
+                            should_fail = true;
+                            break;
+                        }
+                    }
+                    if should_fail {
+                        let _ = socket
+                            .write_all(
+                                b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                        return;
+                    }
+                    let seq = u_calls.fetch_add(1, Ordering::SeqCst) + 1;
+                    let start = body_part
+                        .split_once("<Start>")
+                        .and_then(|(_, rest)| rest.split_once("</Start>"))
+                        .map(|(v, _)| v.to_string())
+                        .unwrap_or_else(|| "2023-11-14T22:13:20Z".to_string());
+                    let expiry = body_part
+                        .split_once("<Expiry>")
+                        .and_then(|(_, rest)| rest.split_once("</Expiry>"))
+                        .map(|(v, _)| v.to_string())
+                        .unwrap_or_else(|| "2023-11-15T00:13:20Z".to_string());
+                    let xml = format!(
+                        "<?xml version=\"1.0\" encoding=\"utf-8\"?><UserDelegationKey><SignedOid>oid-{seq}</SignedOid><SignedTid>tid-001</SignedTid><SignedStart>{start}</SignedStart><SignedExpiry>{expiry}</SignedExpiry><SignedService>b</SignedService><SignedVersion>{AZURE_USER_DELEGATION_VERSION}</SignedVersion><Value>{val_b64}</Value></UserDelegationKey>"
+                    );
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{xml}",
+                        xml.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                    return;
+                }
+
+                let _ = socket
+                    .write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+            });
+        }
+    });
+
+    let now = 1_700_000_000_i64;
+    let opts = HashMap::from([
+        ("account".to_string(), "lakeacct".to_string()),
+        ("tenant_id".to_string(), "tenant-abc".to_string()),
+        ("client_id".to_string(), "client-xyz".to_string()),
+        (
+            "client_secret".to_string(),
+            "super-secret-value".to_string(),
+        ),
+        ("endpoint".to_string(), base_url.clone()),
+        (
+            "azure_token_endpoint".to_string(),
+            format!("{base_url}/oauth2/v2.0/token"),
+        ),
+    ]);
+    let engine = ObjectStoreEngine::from_url("az://datasets", Some(&opts)).expect("azure engine");
+
+    let sas1 = engine
+        .sign_azure_user_delegation_sas("GET", "exports/part 1.parquet", 3600, now)
+        .await
+        .expect("first udk sas");
+    assert_eq!(token_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(udk_calls.load(Ordering::SeqCst), 1);
+
+    // Second call within cached UDK lifetime reuses cached token and key.
+    let sas2 = engine
+        .sign_azure_user_delegation_sas("PUT", "exports/part 2.parquet", 1800, now + 60)
+        .await
+        .expect("second cached udk sas");
+    assert_eq!(token_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(udk_calls.load(Ordering::SeqCst), 1);
+
+    assert!(sas1.contains("sv=2022-11-02"));
+    assert!(sas1.contains("skoid=oid-1"));
+    assert!(sas1.contains("sktid=tid-001"));
+    assert!(sas1.contains("sks=b"));
+    assert!(sas1.contains("skv=2022-11-02"));
+    assert!(sas2.contains("sp=cw"));
+
+    let udk1 = engine
+        .get_azure_user_delegation_key(3600, now)
+        .await
+        .expect("cached udk1");
+    assert_eq!(udk_calls.load(Ordering::SeqCst), 1);
+
+    // Independently verify the 24-line Azure 2022-11-02 string-to-sign HMAC-SHA256.
+    let parsed_sas1 = url::Url::parse(&sas1).expect("parse sas1");
+    let sas1_sig = parsed_sas1
+        .query_pairs()
+        .find(|(k, _)| k == "sig")
+        .map(|(_, v)| v.into_owned())
+        .expect("sig param");
+    let st_iso = Utc
+        .timestamp_opt(now, 0)
+        .single()
+        .unwrap()
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
+    let se_iso = Utc
+        .timestamp_opt(now + 3600, 0)
+        .single()
+        .unwrap()
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
+    let expected_24_lines = [
+        "r",
+        st_iso.as_str(),
+        se_iso.as_str(),
+        "/blob/lakeacct/datasets/exports/part 1.parquet",
+        udk1.signed_oid.as_str(),
+        udk1.signed_tid.as_str(),
+        udk1.signed_start.as_str(),
+        udk1.signed_expiry.as_str(),
+        udk1.signed_service.as_str(),
+        udk1.signed_version.as_str(),
+        "",
+        "",
+        "",
+        "",
+        "https",
+        "2022-11-02",
+        "b",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+    ];
+    assert_eq!(expected_24_lines.len(), 24);
+    let expected_sts = expected_24_lines.join("\n");
+    let mut mac = Hmac::<Sha256>::new_from_slice(udk_raw_key).expect("hmac");
+    mac.update(expected_sts.as_bytes());
+    let expected_sig_b64 = BASE64_STANDARD.encode(mac.finalize().into_bytes());
+    assert_eq!(sas1_sig, expected_sig_b64);
+
+    assert!(
+        verify_azure_user_delegation_sas_url(
+            "lakeacct",
+            "datasets",
+            &udk1,
+            "GET",
+            &sas1,
+            now + 60,
+            Some(&base_url),
+        )
+        .expect("verify sas1")
+    );
+    assert!(
+        !verify_azure_user_delegation_sas_url(
+            "lakeacct",
+            "datasets",
+            &udk1,
+            "PUT",
+            &sas1,
+            now + 60,
+            Some(&base_url),
+        )
+        .expect("reject wrong method")
+    );
+    assert!(
+        !verify_azure_user_delegation_sas_url(
+            "lakeacct",
+            "datasets",
+            &udk1,
+            "GET",
+            &sas1.replace("skoid=oid-1", "skoid=oid-evil"),
+            now + 60,
+            Some(&base_url),
+        )
+        .expect("reject tampered skoid")
+    );
+    assert!(
+        !verify_azure_user_delegation_sas_url(
+            "lakeacct",
+            "datasets",
+            &udk1,
+            "GET",
+            &format!("{sas1}&sp=r"),
+            now + 60,
+            Some(&base_url),
+        )
+        .expect("reject duplicate query param")
+    );
+    assert!(
+        !verify_azure_user_delegation_sas_url(
+            "lakeacct",
+            "datasets",
+            &udk1,
+            "GET",
+            &format!("{sas1}&extra=1"),
+            now + 60,
+            Some(&base_url),
+        )
+        .expect("reject unknown query param")
+    );
+    assert!(
+        !verify_azure_user_delegation_sas_url(
+            "lakeacct",
+            "datasets",
+            &udk1,
+            "GET",
+            &sas1,
+            now + 4000,
+            Some(&base_url),
+        )
+        .expect("reject expired se")
+    );
+
+    // Reject now_unix > ske independently of se (even when now_unix <= se and signature is valid).
+    let se_past_ske = Utc
+        .timestamp_opt(now + 7200, 0)
+        .single()
+        .unwrap()
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
+    let past_ske_lines = [
+        "r",
+        st_iso.as_str(),
+        se_past_ske.as_str(),
+        "/blob/lakeacct/datasets/exports/part 1.parquet",
+        udk1.signed_oid.as_str(),
+        udk1.signed_tid.as_str(),
+        udk1.signed_start.as_str(),
+        udk1.signed_expiry.as_str(),
+        udk1.signed_service.as_str(),
+        udk1.signed_version.as_str(),
+        "",
+        "",
+        "",
+        "",
+        "https",
+        "2022-11-02",
+        "b",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+    ];
+    let mut mac_past_ske = Hmac::<Sha256>::new_from_slice(udk_raw_key).expect("hmac");
+    mac_past_ske.update(past_ske_lines.join("\n").as_bytes());
+    let past_ske_sig = BASE64_STANDARD.encode(mac_past_ske.finalize().into_bytes());
+    let mut past_ske_url =
+        url::Url::parse(&format!("{base_url}/datasets/exports/part%201.parquet"))
+            .expect("base url");
+    past_ske_url
+        .query_pairs_mut()
+        .append_pair("sv", "2022-11-02")
+        .append_pair("st", &st_iso)
+        .append_pair("se", &se_past_ske)
+        .append_pair("sr", "b")
+        .append_pair("sp", "r")
+        .append_pair("spr", "https")
+        .append_pair("skoid", &udk1.signed_oid)
+        .append_pair("sktid", &udk1.signed_tid)
+        .append_pair("skt", &udk1.signed_start)
+        .append_pair("ske", &udk1.signed_expiry)
+        .append_pair("sks", &udk1.signed_service)
+        .append_pair("skv", &udk1.signed_version)
+        .append_pair("sig", &past_ske_sig);
+    assert!(
+        !verify_azure_user_delegation_sas_url(
+            "lakeacct",
+            "datasets",
+            &udk1,
+            "GET",
+            past_ske_url.as_str(),
+            now + 5000,
+            Some(&base_url),
+        )
+        .expect("reject now_unix > ske independently of se")
+    );
+
+    // Longer expiry exceeds cached UDK signed_expiry -> triggers refresh; simulate 401 once.
+    fail_next_udk_401.store(1, Ordering::SeqCst);
+    let sas3 = engine
+        .sign_azure_user_delegation_sas("GET", "exports/long.parquet", 14_400, now)
+        .await
+        .expect("refresh udk with 401 retry");
+    assert_eq!(token_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(udk_calls.load(Ordering::SeqCst), 2);
+    assert!(sas3.contains("skoid=oid-2"));
+
+    // Consecutive double-401 fails closed without infinite retry.
+    fail_next_udk_401.store(2, Ordering::SeqCst);
+    let double_401_err = engine
+        .sign_azure_user_delegation_sas("GET", "exports/double401.parquet", 28_800, now)
+        .await
+        .expect_err("consecutive double 401 must fail closed");
+    assert!(matches!(double_401_err, StorageError::Signing(ref m) if m.contains("401")));
+    assert_eq!(token_calls.load(Ordering::SeqCst), 3);
+    assert_eq!(udk_calls.load(Ordering::SeqCst), 2);
+
+    // Assert OAuth2 form payload and Blob UDK request headers.
+    let bodies = captured_token_bodies.lock().expect("lock").clone();
+    assert_eq!(bodies.len(), 3);
+    assert!(bodies[0].contains("grant_type=client_credentials"));
+    assert!(bodies[0].contains("client_id=client-xyz"));
+    assert!(bodies[0].contains("client_secret=super-secret-value"));
+    assert!(bodies[0].contains("scope=https%3A%2F%2Fstorage.azure.com%2F.default"));
+
+    let udk_reqs = captured_udk_reqs.lock().expect("lock").clone();
+    assert_eq!(udk_reqs.len(), 5);
+    assert!(
+        udk_reqs[0]
+            .to_ascii_lowercase()
+            .contains("authorization: bearer entra-token-1")
+    );
+    assert!(
+        udk_reqs[0]
+            .to_ascii_lowercase()
+            .contains("x-ms-version: 2022-11-02")
+    );
+    assert!(udk_reqs[0].contains("<KeyInfo><Start>"));
+    assert!(
+        udk_reqs[2]
+            .to_ascii_lowercase()
+            .contains("authorization: bearer entra-token-2")
+    );
+
+    // Unconditional token_endpoint validation in BackendConfig::Azure even without Entra credentials.
+    for bad_te in ["", "   ", "ftp://bad.example.com/token", "http://"] {
+        assert!(
+            matches!(
+                ObjectStoreEngine::new(BackendConfig::Azure {
+                    container: "datasets".to_string(),
+                    account: Some("lakeacct".to_string()),
+                    access_key: None,
+                    sas_token: None,
+                    tenant_id: None,
+                    client_id: None,
+                    client_secret: None,
+                    endpoint: Some(base_url.clone()),
+                    token_endpoint: Some(bad_te.to_string()),
+                    allow_http: false,
+                    tls_profile: vertebra_core::TlsProfile::Compatible,
+                    timeouts: Default::default(),
+                }),
+                Err(StorageError::InvalidInput(_))
+            ),
+            "expected InvalidInput for bad token_endpoint {bad_te:?}"
+        );
+    }
+
+    // Debug redaction check for AzureUserDelegationKey and AzureEntraUdkConfig.
+    let key_dbg = format!("{udk1:?}");
+    assert!(!key_dbg.contains(&udk_value_b64));
+    assert!(key_dbg.contains("<redacted>"));
+    let cfg_dbg = format!(
+        "{:?}",
+        AzureEntraUdkConfig {
+            account: "lakeacct".to_string(),
+            container: "datasets".to_string(),
+            tenant_id: Some("tenant-abc".to_string()),
+            client_id: Some("client-xyz".to_string()),
+            client_secret: Some("super-secret-value".to_string()),
+            access_token: Some("bearer-secret-tok".to_string()),
+            endpoint: Some(base_url.clone()),
+            token_endpoint: Some(format!("{base_url}/oauth2/v2.0/token")),
+            allow_http: false,
+            tls_profile: vertebra_core::TlsProfile::Compatible,
+            timeouts: Default::default(),
+        }
+    );
+    assert!(!cfg_dbg.contains("super-secret-value"));
+    assert!(!cfg_dbg.contains("bearer-secret-tok"));
+
+    // Non-Entra store fails closed.
+    let mem = ObjectStoreEngine::new(BackendConfig::Memory).expect("memory");
+    assert!(matches!(
+        mem.sign_azure_user_delegation_sas("GET", "a.txt", 600, now)
+            .await,
+        Err(StorageError::InvalidInput(_))
+    ));
+
+    // Reject non-loopback http:// token_endpoint and strict TLS http:// token_endpoint.
+    assert!(matches!(
+        AzureUserDelegationCache::new(AzureEntraUdkConfig {
+            account: "lakeacct".to_string(),
+            container: "datasets".to_string(),
+            tenant_id: Some("t".to_string()),
+            client_id: Some("c".to_string()),
+            client_secret: Some("s".to_string()),
+            access_token: None,
+            endpoint: Some("https://lakeacct.blob.core.windows.net".to_string()),
+            token_endpoint: Some("http://remote.example.com/token".to_string()),
+            allow_http: false,
+            tls_profile: vertebra_core::TlsProfile::Compatible,
+            timeouts: Default::default(),
+        }),
+        Err(SigningError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        AzureUserDelegationCache::new(AzureEntraUdkConfig {
+            account: "lakeacct".to_string(),
+            container: "datasets".to_string(),
+            tenant_id: Some("t".to_string()),
+            client_id: Some("c".to_string()),
+            client_secret: Some("s".to_string()),
+            access_token: None,
+            endpoint: Some("https://lakeacct.blob.core.windows.net".to_string()),
+            token_endpoint: Some("http://127.0.0.1:9999/token".to_string()),
+            allow_http: false,
+            tls_profile: vertebra_core::TlsProfile::Strict,
+            timeouts: Default::default(),
+        }),
+        Err(SigningError::InvalidInput(_))
+    ));
+
+    // Out-of-bounds expiry fails closed before network I/O.
+    for bad_exp in [0_u64, 604_801_u64] {
+        assert!(matches!(
+            engine
+                .sign_azure_user_delegation_sas("GET", "a.txt", bad_exp, now)
+                .await,
+            Err(StorageError::InvalidInput(_))
+        ));
+    }
+    let expired_key = AzureUserDelegationKey {
+        signed_expiry: "2023-11-14T22:13:20Z".to_string(),
+        ..udk1
+    };
+    assert!(matches!(
+        expired_key.sign_sas_url(
+            "lakeacct",
+            "datasets",
+            Some(&base_url),
+            "GET",
+            "a.txt",
+            600,
+            now
+        ),
+        Err(SigningError::InvalidExpiry(_))
+    ));
+
+    server.abort();
 }

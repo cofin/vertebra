@@ -3,13 +3,14 @@
 import contextlib
 from collections.abc import Buffer, Generator, Iterable, Iterator, Mapping, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Self, cast
+from typing import TYPE_CHECKING, Any, Literal, Self, cast
 
 import vertebra.storage as storage_pkg
 from vertebra._vertebra import AsyncGcpTokenCache, SyncGcpTokenCache
 from vertebra.storage._common import BaseObjectStore, arrow
 from vertebra.storage.config import ObjectMeta, PutResult, StorageConfig
 from vertebra.storage.files import SyncReadableFile, SyncWritableFile
+from vertebra.storage.signing import OciParResult
 
 if TYPE_CHECKING:
     from vertebra.storage._async import AsyncObjectStore
@@ -544,3 +545,33 @@ class SyncObjectStore(BaseObjectStore["NativeSyncObjectStore"]):
     def presign_put(self, path: str, *, expires_in_secs: int = 3600, timestamp: int | None = None) -> str:
         """Generate a presigned PUT URL for the given object key."""
         return self._presign(path, method="PUT", expires_in_secs=expires_in_secs, timestamp=timestamp)
+
+    def create_oci_par(
+        self,
+        path: str,
+        *,
+        access_type: Literal["ObjectRead", "ObjectWrite", "ObjectReadWrite"] = "ObjectRead",
+        expires_in_secs: int = 3600,
+        timestamp: int | None = None,
+        name: str | None = None,
+    ) -> OciParResult:
+        """Create a dynamic object-scoped, time-bounded OCI Pre-Authenticated Request."""
+        url, par_id, par_name, access_uri, object_name, resolved_access, time_created, time_expires = (
+            self._require_native().create_oci_par(
+                self._key(path),
+                access_type=access_type,
+                expires_in_secs=expires_in_secs,
+                timestamp=timestamp,
+                name=name,
+            )
+        )
+        return OciParResult(
+            url=url,
+            id=par_id,
+            name=par_name,
+            access_uri=access_uri,
+            object_name=object_name,
+            access_type=resolved_access,
+            time_created=time_created,
+            time_expires=time_expires,
+        )

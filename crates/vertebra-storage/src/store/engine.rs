@@ -26,7 +26,10 @@ use vertebra_core::gcp_auth::{GcpTokenCache, SharedGcpTokenCacheHandle};
 pub use vertebra_core::runtime::{block_on_runtime as block_on_storage, runtime_handle};
 use vertebra_core::util::{percent_decode_strict, url_is_local_endpoint};
 
-use crate::oci::{OciCavageCredentials, OciObjectStore};
+use crate::oci::{OciCavageCredentials, OciObjectStore, OciParAccessType, OciParResult};
+use crate::signing::{
+    AzureEntraUdkConfig, AzureUserDelegationCache, AzureUserDelegationKey, validate_expires_in_secs,
+};
 
 use super::config::{
     BackendConfig, GcsKmsHttpConnector, GcsKmsKeyOverride, PutConditionalOptions, StoredObjectMeta,
@@ -134,6 +137,8 @@ pub struct ObjectStoreEngine {
     supports_atomic_rename: bool,
     local_metadata: Option<LocalMetadataRegistry>,
     gcs_compose: Option<Arc<GcsComposeContext>>,
+    azure_udk: Option<Arc<AzureUserDelegationCache>>,
+    oci_store: Option<Arc<OciObjectStore>>,
 }
 
 impl ObjectStoreEngine {
@@ -151,6 +156,8 @@ impl ObjectStoreEngine {
             supports_atomic_rename,
             local_metadata: None,
             gcs_compose: None,
+            azure_udk: None,
+            oci_store: None,
         }
     }
 
@@ -179,6 +186,8 @@ impl ObjectStoreEngine {
                     supports_atomic_rename,
                     local_metadata: Some(Arc::new(RwLock::new(HashMap::new()))),
                     gcs_compose: None,
+                    azure_udk: None,
+                    oci_store: None,
                 })
             }
             BackendConfig::S3 {
@@ -372,6 +381,8 @@ impl ObjectStoreEngine {
                     supports_atomic_rename,
                     local_metadata: None,
                     gcs_compose: Some(Arc::new(compose)),
+                    azure_udk: None,
+                    oci_store: None,
                 })
             }
             BackendConfig::Azure {
@@ -383,11 +394,39 @@ impl ObjectStoreEngine {
                 client_id,
                 client_secret,
                 endpoint,
+                token_endpoint,
                 allow_http,
                 tls_profile,
                 timeouts,
             } => {
                 validate_tls_profile_endpoint(tls_profile, allow_http, endpoint.as_deref())?;
+                validate_tls_profile_endpoint(tls_profile, allow_http, token_endpoint.as_deref())?;
+                if let Some(ref tep) = token_endpoint {
+                    let trimmed_tep = tep.trim();
+                    let parsed_tep = Url::parse(trimmed_tep).map_err(|e| {
+                        StorageError::InvalidInput(format!(
+                            "invalid Azure token_endpoint `{}`: {e}",
+                            redact_url_for_error(trimmed_tep)
+                        ))
+                    })?;
+                    if !matches!(parsed_tep.scheme(), "http" | "https")
+                        || parsed_tep.host_str().is_none_or(str::is_empty)
+                    {
+                        return Err(StorageError::InvalidInput(format!(
+                            "Azure token_endpoint `{}` must use http:// or https:// with a valid host",
+                            redact_url_for_error(trimmed_tep)
+                        )));
+                    }
+                    if is_http_endpoint(trimmed_tep)
+                        && !allow_http
+                        && !url_is_local_endpoint(trimmed_tep)
+                    {
+                        return Err(StorageError::InvalidInput(format!(
+                            "cleartext http:// Azure token_endpoint `{}` requires allow_http='true'",
+                            redact_url_for_error(trimmed_tep)
+                        )));
+                    }
+                }
                 let client_opts = build_http_client_options(
                     allow_http,
                     endpoint.as_deref(),
@@ -401,12 +440,18 @@ impl ObjectStoreEngine {
                     .with_client_options(client_opts)
                     .with_retry(build_retry_config(timeouts))
                     .with_http_connector(TlsProfileConnector::new(tls_profile));
+                let account_for_udk = account
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
                 if let Some(acc) = account {
                     builder = builder.with_account(acc);
                 }
                 if let Some(key) = access_key {
                     builder = builder.with_access_key(key);
                 }
+                let mut entra_creds: Option<(String, String, String)> = None;
                 match (tenant_id, client_id, client_secret) {
                     (Some(tid), Some(cid), Some(csec)) => {
                         if tid.trim().is_empty() || cid.trim().is_empty() || csec.trim().is_empty()
@@ -416,6 +461,7 @@ impl ObjectStoreEngine {
                                     .to_string(),
                             ));
                         }
+                        entra_creds = Some((tid.clone(), cid.clone(), csec.clone()));
                         builder = builder
                             .with_tenant_id(tid)
                             .with_client_id(cid)
@@ -433,15 +479,40 @@ impl ObjectStoreEngine {
                     let sas_pairs = parse_azure_sas_query_pairs(&raw_sas)?;
                     builder = builder.with_sas_authorization(sas_pairs);
                 }
+                let endpoint_for_udk = endpoint.clone();
                 if let Some(ep) = endpoint {
                     builder = builder.with_endpoint(ep);
                 }
-                Ok(Self::from_store(
-                    Arc::new(builder.build()?),
-                    "az",
+                let azure_udk = match (account_for_udk, entra_creds) {
+                    (Some(acc), Some((tid, cid, csec))) => Some(Arc::new(
+                        AzureUserDelegationCache::new(AzureEntraUdkConfig {
+                            account: acc,
+                            container,
+                            tenant_id: Some(tid),
+                            client_id: Some(cid),
+                            client_secret: Some(csec),
+                            access_token: None,
+                            endpoint: endpoint_for_udk,
+                            token_endpoint,
+                            allow_http,
+                            tls_profile,
+                            timeouts,
+                        })
+                        .map_err(StorageError::from)?,
+                    )),
+                    _ => None,
+                };
+                Ok(Self {
+                    inner: Arc::new(builder.build()?),
+                    local_fs: None,
+                    scheme: Cow::Borrowed("az"),
+                    memory_backed: false,
                     supports_atomic_rename,
-                    false,
-                ))
+                    local_metadata: None,
+                    gcs_compose: None,
+                    azure_udk,
+                    oci_store: None,
+                })
             }
             BackendConfig::Oci {
                 bucket,
@@ -452,7 +523,7 @@ impl ObjectStoreEngine {
                 tls_profile,
                 timeouts,
             } => {
-                let store = OciObjectStore::new(
+                let store = Arc::new(OciObjectStore::new(
                     namespace,
                     bucket,
                     region,
@@ -460,13 +531,18 @@ impl ObjectStoreEngine {
                     credentials,
                     tls_profile,
                     timeouts,
-                )?;
-                Ok(Self::from_store(
-                    Arc::new(store),
-                    "oci",
+                )?);
+                Ok(Self {
+                    inner: Arc::clone(&store) as Arc<dyn ObjectStore>,
+                    local_fs: None,
+                    scheme: Cow::Borrowed("oci"),
+                    memory_backed: false,
                     supports_atomic_rename,
-                    false,
-                ))
+                    local_metadata: None,
+                    gcs_compose: None,
+                    azure_udk: None,
+                    oci_store: Some(store),
+                })
             }
             BackendConfig::R2 {
                 bucket,
@@ -753,7 +829,7 @@ impl ObjectStoreEngine {
                     }
                 };
                 let explicit_allow_http = opts.get("allow_http").is_some_and(|v| v == "true");
-                let store = OciObjectStore::new_with_allow_http(
+                let store = Arc::new(OciObjectStore::new_with_allow_http(
                     namespace,
                     bucket,
                     region,
@@ -762,8 +838,18 @@ impl ObjectStoreEngine {
                     explicit_allow_http,
                     tls_profile,
                     timeouts,
-                )?;
-                Ok(Self::from_store(Arc::new(store), "oci", true, false))
+                )?);
+                Ok(Self {
+                    inner: Arc::clone(&store) as Arc<dyn ObjectStore>,
+                    local_fs: None,
+                    scheme: Cow::Borrowed("oci"),
+                    memory_backed: false,
+                    supports_atomic_rename: true,
+                    local_metadata: None,
+                    gcs_compose: None,
+                    azure_udk: None,
+                    oci_store: Some(store),
+                })
             }
             "gs" | "gcs" => {
                 let bucket = parsed.host_str().unwrap_or_default().to_string();
@@ -848,6 +934,7 @@ impl ObjectStoreEngine {
                     (raw_host.to_string(), None)
                 };
                 let endpoint = opts.get("endpoint").cloned();
+                let token_endpoint = opts.get("azure_token_endpoint").cloned();
                 let explicit_allow_http = opts.get("allow_http").is_some_and(|v| v == "true");
                 let is_http = endpoint.as_deref().is_some_and(is_http_endpoint);
                 let allow_http = explicit_allow_http
@@ -858,6 +945,20 @@ impl ObjectStoreEngine {
                         redact_url_for_error(endpoint.as_deref().unwrap_or_default())
                     )));
                 }
+                if let Some(ref tep) = token_endpoint {
+                    validate_tls_profile_endpoint(
+                        tls_profile,
+                        explicit_allow_http,
+                        Some(tep.as_str()),
+                    )?;
+                    if is_http_endpoint(tep) && !explicit_allow_http && !url_is_local_endpoint(tep)
+                    {
+                        return Err(StorageError::InvalidInput(format!(
+                            "cleartext http:// Azure token_endpoint `{}` requires allow_http='true'",
+                            redact_url_for_error(tep)
+                        )));
+                    }
+                }
                 Self::new(BackendConfig::Azure {
                     container,
                     account: opts.get("account").cloned().or(host_account),
@@ -867,6 +968,7 @@ impl ObjectStoreEngine {
                     client_id: opts.get("client_id").cloned(),
                     client_secret: opts.get("client_secret").cloned(),
                     endpoint,
+                    token_endpoint,
                     allow_http,
                     tls_profile,
                     timeouts,
@@ -913,6 +1015,8 @@ impl ObjectStoreEngine {
             supports_atomic_rename,
             local_metadata,
             gcs_compose: None,
+            azure_udk: None,
+            oci_store: None,
         }
     }
 
@@ -923,6 +1027,68 @@ impl ObjectStoreEngine {
     /// Return `true` when the active backend executes `rename` atomically.
     pub const fn supports_atomic_rename(&self) -> bool {
         self.supports_atomic_rename
+    }
+
+    /// Fetch or reuse a cached Azure Entra ID User Delegation Key covering `expires_in_secs` from `now_unix`.
+    pub async fn get_azure_user_delegation_key(
+        &self,
+        expires_in_secs: u64,
+        now_unix: i64,
+    ) -> Result<AzureUserDelegationKey, StorageError> {
+        validate_expires_in_secs(expires_in_secs).map_err(StorageError::from)?;
+        let Some(ref cache) = self.azure_udk else {
+            return Err(StorageError::InvalidInput(
+                "Azure Entra ID credentials are required for User Delegation SAS signing"
+                    .to_string(),
+            ));
+        };
+        let min_valid_until = now_unix
+            .checked_add(expires_in_secs as i64)
+            .ok_or_else(|| {
+                StorageError::InvalidInput("Azure User Delegation Key expiry overflow".to_string())
+            })?;
+        cache
+            .get_or_refresh_key(min_valid_until, now_unix)
+            .await
+            .map_err(StorageError::from)
+    }
+
+    /// Sign an `sv=2022-11-02` Azure Blob User Delegation SAS URL using this store's Entra ID UDK cache.
+    pub async fn sign_azure_user_delegation_sas(
+        &self,
+        method: &str,
+        blob_path: &str,
+        expires_in_secs: u64,
+        now_unix: i64,
+    ) -> Result<String, StorageError> {
+        let Some(ref cache) = self.azure_udk else {
+            return Err(StorageError::InvalidInput(
+                "Azure Entra ID credentials are required for User Delegation SAS signing"
+                    .to_string(),
+            ));
+        };
+        cache
+            .sign_sas_url(method, blob_path, expires_in_secs, now_unix)
+            .await
+            .map_err(StorageError::from)
+    }
+
+    /// Create a dynamic object-scoped, time-bounded OCI Pre-Authenticated Request (PAR) on this store.
+    pub async fn create_oci_par(
+        &self,
+        object_path: &str,
+        access_type: OciParAccessType,
+        expires_in_secs: u64,
+        now_unix: i64,
+        name: Option<&str>,
+    ) -> Result<OciParResult, StorageError> {
+        let Some(ref oci) = self.oci_store else {
+            return Err(StorageError::InvalidInput(
+                "create_oci_par is only supported for OCI stores".to_string(),
+            ));
+        };
+        oci.create_par(object_path, access_type, expires_in_secs, now_unix, name)
+            .await
     }
 
     pub async fn put(&self, path: &str, data: Bytes) -> Result<StoredObjectMeta, StorageError> {
@@ -2416,6 +2582,8 @@ mod tests {
             supports_atomic_rename: true,
             local_metadata: Some(Arc::clone(&registry)),
             gcs_compose: None,
+            azure_udk: None,
+            oci_store: None,
         };
 
         let err = engine
