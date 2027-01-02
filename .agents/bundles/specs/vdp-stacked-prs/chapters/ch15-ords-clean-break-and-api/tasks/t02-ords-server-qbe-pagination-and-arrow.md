@@ -5,7 +5,7 @@ chapter_id: ch15-ords-clean-break-and-api
 title: "Build vertebra.extensions.ords.server QBE parser, pagination, JSON envelope, and Arrow IPC negotiation"
 description: "Implement server-side ORDS REST Data Source support with typed QBE (?q={...}) SQL compilation, limit/offset/orderBy pagination, canonical ORDS JSON envelopes, and Accept: application/vnd.apache.arrow.stream negotiation."
 status: stable
-state: pending
+state: completed
 priority: P2
 verification_strategy: behavior_tdd
 worksheet_format: full
@@ -23,9 +23,12 @@ tests:
 estimated_loc: 620
 plan_revision: 2
 plan_commit: "9e85026a8"
-claimed_by: null
-claimed_at: null
-commit: null
+claimed_by: "agent:executor"
+claimed_at: "2027-01-02T03:05:00Z"
+commit: "ae546338e"
+last_verified_at: "2027-01-02T04:16:00Z"
+last_verified_commit: "ae546338e"
+verification_evidence: "ORDS server QBE parser, allowlisted SQL compiler, pagination, canonical JSON envelope, and Arrow IPC negotiation verified via ruff, mypy, pyright, make review-check, and pytest tests/unit/extensions/ords/test_ords_server.py."
 sources:
   - id: router-core
     resource: repo:python/vertebra/framework/routing/router.py::Router

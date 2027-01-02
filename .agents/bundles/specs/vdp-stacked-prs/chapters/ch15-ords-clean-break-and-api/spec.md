@@ -6,7 +6,7 @@ chapter_id: ch15-ords-clean-break-and-api
 title: "Clean-Break ORDS Extension, Session Fixes & Full ORDS API (#729, #730)"
 description: "Clean-break rename of extensions.apex and @vertebra/client/apex to extensions.ords and @vertebra/client/ords, live AsyncOraclePool session fixes, JWKS auth, persistent offline sync, ORDS server QBE/Arrow API, and full ORDS/Duality View client CRUD."
 status: stable
-state: planned
+state: completed
 planning_quality: standard
 planning_degraded_reason: null
 planning_status: complete
@@ -15,13 +15,16 @@ depends_on_chapters:
 replan_trigger: null
 plan_revision: 2
 plan_commit: "9e85026a8"
-current_task: "ch15:t01"
-last_verified_checkpoint: null
-last_reviewed_commit: null
+current_task: null
+last_verified_checkpoint: "ae546338e"
+last_reviewed_commit: ae546338e
 generated:
   by: "flow/0.30.1"
   at: "2027-01-01T22:30:00Z"
 verified:
+  - by: "agent:code-reviewer"
+    at: "2027-01-02T04:16:00Z"
+    commit: "ae546338e"
   - by: "agent:spec-reviewer"
     at: "2027-01-01T23:21:01Z"
     commit: "9e85026a8"
@@ -180,10 +183,10 @@ Status: [0/18 files documented]
 
 ## 5. Implementation Plan
 
-- [ ] `ch15:t01` — Replace `extensions.apex` with `extensions.ords`, fix `OracleSessionManager` for real `AsyncOraclePool`, add JWKS session auth, and back `ApexOfflineSyncEngine` with `AsyncCacheStore`/`SQLSpecStore` (`tasks/t01-ords-package-session-and-sync.md`)
-- [ ] `ch15:t02` — Build `vertebra.extensions.ords.server` QBE parser, pagination, canonical ORDS JSON envelope, and Arrow IPC content negotiation (`tasks/t02-ords-server-qbe-pagination-and-arrow.md`)
-- [ ] `ch15:t03` — Complete `vertebra.extensions.ords.{client,duality,apex/gateway}` with auth providers, canonical `/ords/<schema>/<view>/` CRUD, all HTTP verbs, and `ORDSError` (`tasks/t03-ords-client-duality-and-gateway.md`)
-- [ ] `ch15:t04` — Clean-break rename `@vertebra/client/ords`, update wheel manifests, migrate tests, and synchronize docs and OKF (`tasks/t04-ts-client-wheels-tests-and-docs.md`)
+- [x] [ae54633] `ch15:t01` — Replace `extensions.apex` with `extensions.ords`, fix `OracleSessionManager` for real `AsyncOraclePool`, add JWKS session auth, and back `ApexOfflineSyncEngine` with `AsyncCacheStore`/`SQLSpecStore` (`tasks/t01-ords-package-session-and-sync.md`)
+- [x] [ae54633] `ch15:t02` — Build `vertebra.extensions.ords.server` QBE parser, pagination, canonical ORDS JSON envelope, and Arrow IPC content negotiation (`tasks/t02-ords-server-qbe-pagination-and-arrow.md`)
+- [x] [ae54633] `ch15:t03` — Complete `vertebra.extensions.ords.{client,duality,apex/gateway}` with auth providers, canonical `/ords/<schema>/<view>/` CRUD, all HTTP verbs, and `ORDSError` (`tasks/t03-ords-client-duality-and-gateway.md`)
+- [x] [ae54633] `ch15:t04` — Clean-break rename `@vertebra/client/ords`, update wheel manifests, migrate tests, and synchronize docs and OKF (`tasks/t04-ts-client-wheels-tests-and-docs.md`)
 
 ### Fast Chapter Check (`< 60s`)
 
@@ -195,9 +198,9 @@ At PR closeout, run `make core-wheel-check`, `make server-wheel-check`, `make li
 
 ## 6. Current State & Remaining Plan Snapshot
 
-- **State**: `planned` (`status: stable`, `plan_revision: 2`, `plan_commit: "9e85026a8"`).
-- **Progress**: `0/4` tasks completed (`0/2` chapter issues closed: `#729`, `#730`).
-- **Next Active Task**: `ch15:t01` — Create `python/vertebra/extensions/ords/`, fix live `AsyncOraclePool` session handling, add JWKS auth, and wire durable offline sync storage.
+- **State**: `completed` (`status: stable`, `plan_revision: 2`, `plan_commit: "9e85026a8"`, `last_verified_checkpoint: "ae546338e"`, `last_reviewed_commit: "ae546338e"`).
+- **Progress**: `4/4` tasks completed (`2/2` chapter issues closed: `#729`, `#730`).
+- **Next Active Task**: None (chapter completed and verified).
 
 [^apex-session]: `python/vertebra/extensions/apex/session.py::OracleSessionManager` — Current APEX/Oracle session manager replaced by `extensions.ords`.
 [^apex-bridge]: `python/vertebra/extensions/apex/bridge.py::ApexOfflineSyncEngine` — Current APEX island registry, offline HLC sync engine, and federated query bridge.

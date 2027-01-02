@@ -34,13 +34,16 @@ depends_on_chapters: []
 replan_trigger: null
 plan_revision: 2
 plan_commit: "9e85026a8"
-last_verified_checkpoint: "b6340af54"
-last_reviewed_chapter: ch14-cdc-durable-checkpoints
-last_reviewed_commit: "b6340af54"
+last_verified_checkpoint: "ae546338e"
+last_reviewed_chapter: ch15-ords-clean-break-and-api
+last_reviewed_commit: "ae546338e"
 generated:
   by: "flow/0.30.1"
   at: "2027-01-01T22:28:00Z"
 verified:
+  - by: "agent:code-reviewer"
+    at: "2027-01-02T04:16:00Z"
+    commit: "ae546338e"
   - by: "agent:code-reviewer"
     at: "2027-01-02T04:05:00Z"
     commit: "b6340af54"
@@ -200,7 +203,7 @@ This master roadmap organizes all 20 issues plus a baseline dependency refresh i
 ### 1.4 Relevant OKF Knowledge Chapters & Skills
 
 - **Product & Workflow**: [`product/product.md`](../../product/product.md), [`product/product-guidelines.md`](../../product/product-guidelines.md), [`product/tech-stack.md`](../../product/tech-stack.md), [`knowledge/workflow.md`](../../knowledge/workflow.md).
-- **Architecture & Domains**: [`knowledge/architecture/http/ingress-and-routing.md`](../../knowledge/architecture/http/ingress-and-routing.md), [`knowledge/architecture/ipc/ring-buffers-and-shm.md`](../../knowledge/architecture/ipc/ring-buffers-and-shm.md), [`knowledge/domains/data/database-drivers-and-dialers.md`](../../knowledge/domains/data/database-drivers-and-dialers.md), [`knowledge/domains/data/gcp-bigquery-and-spanner-drivers.md`](../../knowledge/domains/data/gcp-bigquery-and-spanner-drivers.md), [`knowledge/domains/data/broker-and-shm-leases.md`](../../knowledge/domains/data/broker-and-shm-leases.md), [`knowledge/domains/data/query-pipeline-cdc-and-tenancy.md`](../../knowledge/domains/data/query-pipeline-cdc-and-tenancy.md), [`knowledge/domains/storage/object-storage.md`](../../knowledge/domains/storage/object-storage.md), [`knowledge/domains/extensions/oracle-apex.md`](../../knowledge/domains/extensions/oracle-apex.md), [`knowledge/domains/frontend/packaging-and-pgo.md`](../../knowledge/domains/frontend/packaging-and-pgo.md), [`knowledge/decisions/adr-010-direct-db-to-http-data-plane.md`](../../knowledge/decisions/adr-010-direct-db-to-http-data-plane.md).
+- **Architecture & Domains**: [`knowledge/architecture/http/ingress-and-routing.md`](../../knowledge/architecture/http/ingress-and-routing.md), [`knowledge/architecture/ipc/ring-buffers-and-shm.md`](../../knowledge/architecture/ipc/ring-buffers-and-shm.md), [`knowledge/domains/data/database-drivers-and-dialers.md`](../../knowledge/domains/data/database-drivers-and-dialers.md), [`knowledge/domains/data/gcp-bigquery-and-spanner-drivers.md`](../../knowledge/domains/data/gcp-bigquery-and-spanner-drivers.md), [`knowledge/domains/data/broker-and-shm-leases.md`](../../knowledge/domains/data/broker-and-shm-leases.md), [`knowledge/domains/data/query-pipeline-cdc-and-tenancy.md`](../../knowledge/domains/data/query-pipeline-cdc-and-tenancy.md), [`knowledge/domains/storage/object-storage.md`](../../knowledge/domains/storage/object-storage.md), [`knowledge/domains/extensions/oracle-ords.md`](../../knowledge/domains/extensions/oracle-ords.md), [`knowledge/domains/frontend/packaging-and-pgo.md`](../../knowledge/domains/frontend/packaging-and-pgo.md), [`knowledge/decisions/adr-010-direct-db-to-http-data-plane.md`](../../knowledge/decisions/adr-010-direct-db-to-http-data-plane.md).
 - **Project Skills**: `runtime-ipc`, `http-ingress`, `pyo3-bridge`, `python-framework`, `typescript-client`, and paired `review-*` skills in [`.agents/skills/index.md`](../../../skills/index.md).
 
 ## 2. Requirements, Concrete Contracts & Architecture
@@ -408,7 +411,7 @@ Status: `[19/39 files documented]` (each owning chapter updates its correspondin
 - [ ] `ch12-snowflake-driver-and-wheel` — Add pure-Rust `vertebra-snowflake` driver crate, Python wheel, and adapters (`chapters/ch12-snowflake-driver-and-wheel/spec.md`)
 - [ ] `ch13-lake-iceberg-and-ducklake` — Add pure-Rust `vertebra-lake` Apache Iceberg and DuckLake engine and wheel (`chapters/ch13-lake-iceberg-and-ducklake/spec.md`)
 - [x] [b6340af] `ch14-cdc-durable-checkpoints` — Add durable `SQLCheckpointStore` and CAS `ObjectStoreCheckpointStore` for CDC (`chapters/ch14-cdc-durable-checkpoints/spec.md`)
-- [ ] `ch15-ords-clean-break-and-api` — Replace `extensions.apex` with `extensions.ords`, fix session scoping, and complete ORDS server/client (`chapters/ch15-ords-clean-break-and-api/spec.md`)
+- [x] [ae54633] `ch15-ords-clean-break-and-api` — Replace `extensions.apex` with `extensions.ords`, fix session scoping, and complete ORDS server/client (`chapters/ch15-ords-clean-break-and-api/spec.md`)
 - [ ] `ch16-datafusion-federation` — Add DataFusion native object-store `ListingTable`, `vertebra-lake`, and relational pushdown providers (`chapters/ch16-datafusion-federation/spec.md`)
 
 ### Fast Chapter Recovery Checkpoint (`< 60s`)
@@ -423,9 +426,9 @@ Reserve slow release gates (full workspace tests, wheel isolation verification, 
 
 ## 6. Current State & Remaining Plan Snapshot
 
-- **State**: `active` (`status: stable`, `plan_revision: 2`, `plan_commit: "9e85026a8"`, `last_verified_checkpoint: "b6340af54"`, `last_reviewed_chapter: ch14-cdc-durable-checkpoints`, `last_reviewed_commit: "b6340af54"`).
-- **Progress**: `9/16` chapters completed (`ch01` `#718` at `b28f0f11b`, `ch02` `#733`/`#736` at `4ad1d2188`, `ch05` `#726` at `f5b9ec4d9`, `ch11` `#735` at `dd33aaeda`, `ch04` `#725` at `48de80298`, `ch09` `#719`/`#732` at `9ffab3f05`, `ch06` `#724` at `d979a1354`, `ch10` `#721` at `182b1beef`, `ch14` `#734` at `b6340af54`).
-- **Active Chapter**: `ch15-ords-clean-break-and-api` (next stacked chapter in integration queue).
+- **State**: `active` (`status: stable`, `plan_revision: 2`, `plan_commit: "9e85026a8"`, `last_verified_checkpoint: "ae546338e"`, `last_reviewed_chapter: ch15-ords-clean-break-and-api`, `last_reviewed_commit: "ae546338e"`).
+- **Progress**: `10/16` chapters completed (`ch01` `#718` at `b28f0f11b`, `ch02` `#733`/`#736` at `4ad1d2188`, `ch05` `#726` at `f5b9ec4d9`, `ch11` `#735` at `dd33aaeda`, `ch04` `#725` at `48de80298`, `ch09` `#719`/`#732` at `9ffab3f05`, `ch06` `#724` at `d979a1354`, `ch10` `#721` at `182b1beef`, `ch14` `#734` at `b6340af54`, `ch15` `#729`/`#730` at `ae546338e`).
+- **Active Chapter**: `ch03-streaming-arrow-wire-vre2` (next stacked chapter in integration queue).
 
 [^root-pyproject]: `pyproject.toml` — Root `vertebra-core` manifest, extras, and tool configuration.
 [^server-pyproject]: `crates/vertebra-http/pyproject.toml` — `vertebra-server` package manifest and wheel include/exclude boundaries.
