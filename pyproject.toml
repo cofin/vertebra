@@ -87,6 +87,8 @@ Changelog = "https://cofin.github.io/vertebra/changelog/"
 "sybase.vertebra_async" = "vertebra.extensions.sqlalchemy.dialects.sybase:AsyncSybaseDialect"
 "databricks.vertebra" = "vertebra.extensions.sqlalchemy.dialects.databricks:SyncDatabricksDialect"
 "databricks.vertebra_async" = "vertebra.extensions.sqlalchemy.dialects.databricks:AsyncDatabricksDialect"
+"snowflake.vertebra" = "vertebra.extensions.sqlalchemy.dialects.snowflake:SyncSnowflakeDialect"
+"snowflake.vertebra_async" = "vertebra.extensions.sqlalchemy.dialects.snowflake:AsyncSnowflakeDialect"
 
 [project.optional-dependencies]
 # Companion native packages & server distribution
@@ -128,6 +130,9 @@ redis = [
 ]
 server = [
     "vertebra-server==0.14.0",
+]
+snowflake = [
+    "vertebra-snowflake==0.14.0",
 ]
 spanner = [
     "vertebra-spanner==0.14.0",
@@ -313,6 +318,7 @@ vertebra-oracle = { path = "crates/vertebra-oracle", editable = true }
 vertebra-postgres = { path = "crates/vertebra-postgres", editable = true }
 vertebra-redis = { path = "crates/vertebra-redis", editable = true }
 vertebra-server = { path = "crates/vertebra-http", editable = true }
+vertebra-snowflake = { path = "crates/vertebra-snowflake", editable = true }
 vertebra-spanner = { path = "crates/vertebra-spanner", editable = true }
 vertebra-sqlite = { path = "crates/vertebra-sqlite", editable = true }
 vertebra-storage = { path = "crates/vertebra-storage", editable = true }
@@ -501,6 +507,7 @@ max-returns = 28
 "python/vertebra/extensions/ords/session.py" = ["BLE001"]
 "python/vertebra/extensions/broker/host.py" = ["BLE001"]
 "python/vertebra/extensions/sqlalchemy/dialects/databricks/types.py" = ["N801"]
+"python/vertebra/extensions/sqlalchemy/dialects/snowflake/types.py" = ["N801"]
 "python/vertebra/server/dispatch/batch.py" = ["BLE001"]
 "python/vertebra/server/responses/*.py" = ["BLE001"]
 "python/vertebra/server/mounts/runners.py" = ["BLE001"]

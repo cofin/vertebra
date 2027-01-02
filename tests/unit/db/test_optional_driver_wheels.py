@@ -43,6 +43,8 @@ from vertebra.db.adapters.mysql import AsyncMySQLDriver, SyncMySQLDriver
 from vertebra.db.adapters.oracle import AsyncOracleDriver, SyncOracleDriver
 from vertebra.db.adapters.postgres import AsyncPostgreSQLDriver, SyncPostgreSQLDriver
 from vertebra.db.adapters.redis import AsyncRedisDriver, SyncRedisDriver
+from vertebra.db.adapters.snowflake import AsyncSnowflakeDriver, SnowflakeConfig, SyncSnowflakeDriver
+from vertebra.db.adapters.snowflake.core import SnowflakeCore
 from vertebra.db.adapters.spanner import AsyncSpannerDriver, SyncSpannerDriver
 from vertebra.db.adapters.sqlite import AsyncSQLiteDriver, SyncSQLiteDriver
 from vertebra.db.adapters.sybase import AsyncSybaseDriver, SyncSybaseDriver
@@ -129,6 +131,12 @@ SIBLING_WHEEL_MANIFESTS: tuple[tuple[str, str, str, str], ...] = (
         "vertebra.db.adapters.spanner._native",
         "db/adapters/spanner/_native.pyi",
     ),
+    (
+        "vertebra-snowflake",
+        "crates/vertebra-snowflake/pyproject.toml",
+        "vertebra.db.adapters.snowflake._native",
+        "db/adapters/snowflake/_native.pyi",
+    ),
     ("vertebra-storage", "crates/vertebra-storage/pyproject.toml", "vertebra.storage._native", "storage/_native.pyi"),
     (
         "vertebra-sybase",
@@ -204,7 +212,7 @@ def test_vertebra_duckdb_wheel_pyproject_includes_only_duckdb_stub() -> None:
     assert "**/python/vertebra/build/**" in excludes
     assert "**/python/vertebra/storage/**" in excludes
     assert "**/python/vertebra/extensions/**" in excludes
-    assert any("bigquery" in pat and "duckdb" not in pat for pat in excludes)
+    assert any("bigquery" in pat and "snowflake" in pat and "duckdb" not in pat for pat in excludes)
 
 
 _DATABRICKS_TEST_CFG = DatabricksConfig(
@@ -213,6 +221,11 @@ _DATABRICKS_TEST_CFG = DatabricksConfig(
     token="test-token-placeholder",
 )
 _DB2_TEST_CFG = DB2Config(host="127.0.0.1", port=50000, database="testdb", user="db2inst1")
+_SNOWFLAKE_TEST_CFG = SnowflakeConfig(
+    account="xy12345.us-east-1",
+    user="tester",
+    token="test-token-placeholder",
+)
 
 _OPTIONAL_NATIVE_MISSING_PROBES: tuple[tuple[str, str, str, Callable[[], Any]], ...] = (
     (
@@ -364,6 +377,24 @@ _OPTIONAL_NATIVE_MISSING_PROBES: tuple[tuple[str, str, str, Callable[[], Any]], 
         "vertebra.db.adapters.redis._native",
         "vertebra-core[redis]",
         AsyncRedisDriver,
+    ),
+    (
+        "snowflake-core",
+        "vertebra.db.adapters.snowflake._native",
+        "vertebra-core[snowflake]",
+        SnowflakeCore.load_native_module,
+    ),
+    (
+        "snowflake-sync",
+        "vertebra.db.adapters.snowflake._native",
+        "vertebra-core[snowflake]",
+        lambda: SyncSnowflakeDriver(_SNOWFLAKE_TEST_CFG).connect(),
+    ),
+    (
+        "snowflake-async",
+        "vertebra.db.adapters.snowflake._native",
+        "vertebra-core[snowflake]",
+        lambda: asyncio.run(AsyncSnowflakeDriver(_SNOWFLAKE_TEST_CFG).connect()),
     ),
     (
         "spanner-sync",
@@ -519,6 +550,16 @@ def test_vertebra_databricks_runtime_module_surface() -> None:
     assert hasattr(databricks_mod, "AsyncDatabricksCursor")
 
 
+def test_vertebra_snowflake_runtime_module_surface() -> None:
+    """`vertebra.db.adapters.snowflake._native` exposes sync/async clients and cursors with `GIL_USED=False`."""
+    snowflake_mod = pytest.importorskip("vertebra.db.adapters.snowflake._native")
+    assert getattr(snowflake_mod, "GIL_USED", None) is False
+    assert hasattr(snowflake_mod, "SyncSnowflakeClient")
+    assert hasattr(snowflake_mod, "AsyncSnowflakeClient")
+    assert hasattr(snowflake_mod, "SyncSnowflakeCursor")
+    assert hasattr(snowflake_mod, "AsyncSnowflakeCursor")
+
+
 def _write_wheel_archive(path: Path, entries: dict[str, bytes]) -> Path:
     with zipfile.ZipFile(path, "w") as zf:
         for name, data in entries.items():
@@ -537,7 +578,7 @@ def _write_sdist_archive(path: Path, prefix: str, entries: dict[str, bytes]) -> 
 
 @pytest.mark.parametrize(
     "package",
-    ["storage", "bigquery", "databricks", "db2", "spanner", "bundler", "oracle", "postgres", "wire"],
+    ["storage", "bigquery", "databricks", "db2", "snowflake", "spanner", "bundler", "oracle", "postgres", "wire"],
 )
 def test_companion_wheel_and_sdist_isolation_verifier(tmp_path: Path, package: CompanionPackage) -> None:
     """verify_wheels accepts clean companion/core archives and rejects leaks or missing stubs."""
@@ -686,6 +727,7 @@ def test_standalone_wheel_verifier_checks_isolation_and_cli(
         "bigquery",
         "databricks",
         "db2",
+        "snowflake",
         "spanner",
         "bundler",
         "oracle",

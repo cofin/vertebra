@@ -355,10 +355,10 @@ jobs:
             p1_path: crates/vertebra-wire
             p1_module: vertebra.extensions.wire._native
             p1_exports: PgWireServerHandle DeltaSharingServerHandle
-            p2_name: ""
-            p2_path: ""
-            p2_module: ""
-            p2_exports: ""
+            p2_name: snowflake
+            p2_path: crates/vertebra-snowflake
+            p2_module: vertebra.db.adapters.snowflake._native
+            p2_exports: SyncSnowflakeClient AsyncSnowflakeClient SyncSnowflakeCursor AsyncSnowflakeCursor
             p3_name: ""
             p3_path: ""
             p3_module: ""
@@ -415,7 +415,7 @@ jobs:
       CIBW_BEFORE_ALL_LINUX: "if [ -e /etc/alpine-release ]; then apk add --no-cache cmake perl linux-headers; fi && ([ -x /root/.cargo/bin/cargo ] || curl https://sh.rustup.rs -sSf | sh -s -- -y --profile minimal --default-toolchain stable)"
       CIBW_ENVIRONMENT_LINUX: ${{ matrix.platform.libc == 'musllinux' && 'PATH="/tmp/cibw-bin:$HOME/.cargo/bin:$PATH" CARGO_TARGET_DIR="/tmp/cibw-target" CARGO_REGISTRIES_CRATES_IO_PROTOCOL="sparse" CARGO_INCREMENTAL="0" RUSTFLAGS="-C target-feature=-crt-static"' || 'PATH="/tmp/cibw-bin:$HOME/.cargo/bin:$PATH" CARGO_TARGET_DIR="/tmp/cibw-target" CARGO_REGISTRIES_CRATES_IO_PROTOCOL="sparse" CARGO_INCREMENTAL="0"' }}
       CIBW_ENVIRONMENT_PASS_LINUX: "RUSTC_WRAPPER AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY SCCACHE_BUCKET SCCACHE_ENDPOINT SCCACHE_REGION SCCACHE_S3_KEY_PREFIX SCCACHE_GCS_BUCKET SCCACHE_GCS_KEY_PREFIX SCCACHE_GCS_RW_MODE"
-      CIBW_REPAIR_WHEEL_COMMAND_WINDOWS: "delvewheel repair --namespace-pkg \"vertebra;vertebra.build;vertebra.storage;vertebra.extensions;vertebra.extensions.wire;vertebra.db;vertebra.db.adapters;vertebra.db.adapters.bigquery;vertebra.db.adapters.databricks;vertebra.db.adapters.db2;vertebra.db.adapters.duckdb;vertebra.db.adapters.mongodb;vertebra.db.adapters.mssql;vertebra.db.adapters.mysql;vertebra.db.adapters.oracle;vertebra.db.adapters.postgres;vertebra.db.adapters.redis;vertebra.db.adapters.spanner;vertebra.db.adapters.sqlite;vertebra.db.adapters.sybase;vertebra.db.adapters.valkey\" -w {dest_dir} -v {wheel}"
+      CIBW_REPAIR_WHEEL_COMMAND_WINDOWS: "delvewheel repair --namespace-pkg \"vertebra;vertebra.build;vertebra.storage;vertebra.extensions;vertebra.extensions.wire;vertebra.db;vertebra.db.adapters;vertebra.db.adapters.bigquery;vertebra.db.adapters.databricks;vertebra.db.adapters.db2;vertebra.db.adapters.duckdb;vertebra.db.adapters.mongodb;vertebra.db.adapters.mssql;vertebra.db.adapters.mysql;vertebra.db.adapters.oracle;vertebra.db.adapters.postgres;vertebra.db.adapters.redis;vertebra.db.adapters.snowflake;vertebra.db.adapters.spanner;vertebra.db.adapters.sqlite;vertebra.db.adapters.sybase;vertebra.db.adapters.valkey\" -w {dest_dir} -v {wheel}"
       CIBW_TEST_ENVIRONMENT: "PIP_NO_DEPS=1"
 
     steps:
@@ -562,7 +562,7 @@ jobs:
         run: |
           uv build --sdist --out-dir dist
           uv build "crates/vertebra-http" --sdist --out-dir dist
-          for package in bigquery bundler databricks db2 duckdb mongodb mssql mysql oracle postgres redis spanner sqlite storage sybase valkey wire; do
+          for package in bigquery bundler databricks db2 duckdb mongodb mssql mysql oracle postgres redis snowflake spanner sqlite storage sybase valkey wire; do
             uv build "crates/vertebra-$package" --sdist --out-dir dist
           done
       - uses: actions/upload-artifact@v7
@@ -665,7 +665,7 @@ jobs:
           if missing_req:
               sys.exit(f"Missing required wheels: {missing_req}")
           version = next(w.name.split("-")[1] for w in wheels if w.name.startswith("vertebra_core-"))
-          expected_count = 15 if os.environ["MATRIX_OS"] == "windows-11-arm" else 19
+          expected_count = 16 if os.environ["MATRIX_OS"] == "windows-11-arm" else 20
           if len(names) != expected_count:
               sys.exit(
                   f"Expected {expected_count} wheel packages on {os.environ['MATRIX_OS']}, found {len(names)}: {names}"
@@ -769,6 +769,12 @@ jobs:
                   "AsyncRedisPipeline",
                   "SyncRedisListener",
                   "AsyncRedisListener",
+              ),
+              "snowflake": (
+                  "SyncSnowflakeClient",
+                  "AsyncSnowflakeClient",
+                  "SyncSnowflakeCursor",
+                  "AsyncSnowflakeCursor",
               ),
               "spanner": ("SyncSpannerClient", "AsyncSpannerClient"),
               "sqlite": ("SyncSQLiteClient", "AsyncSQLiteClient"),
@@ -916,6 +922,7 @@ jobs:
               "oracle",
               "postgres",
               "redis",
+              "snowflake",
               "spanner",
               "sqlite",
               "storage",
@@ -1107,6 +1114,7 @@ jobs:
           - oracle
           - postgres
           - redis
+          - snowflake
           - spanner
           - sqlite
           - storage

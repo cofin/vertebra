@@ -47,7 +47,7 @@ OK := $(shell printf "$(GREEN)✓$(NC)")
 WARN := $(shell printf "$(YELLOW)⚠$(NC)")
 ERROR := $(shell printf "$(RED)✖$(NC)")
 RUST_ENV := $(HOME)/.cargo/env
-DB_EXTENSIONS := mysql bigquery databricks db2 mssql spanner duckdb oracle postgres sqlite redis valkey mongodb sybase
+DB_EXTENSIONS := mysql bigquery databricks db2 mssql snowflake spanner duckdb oracle postgres sqlite redis valkey mongodb sybase
 EXTENSIONS := bundler storage wire $(DB_EXTENSIONS)
 STUBTEST_MODULES := vertebra._vertebra vertebra._testing vertebra.build._native vertebra.storage._native vertebra.extensions.wire._native $(foreach db,$(DB_EXTENSIONS),vertebra.db.adapters.$(db)._native)
 WORKSPACE_EXCLUDES := $(addprefix --exclude vertebra-,py test-support $(EXTENSIONS))
@@ -325,7 +325,7 @@ endif
 live-cloud-test:                                    ## Run opt-in live cloud and GCP integration tests
 	@uv run --no-sync pytest -m "live_cloud or live_gcp" -rs -v
 
-TEST_ENGINES := sqlite duckdb mysql mssql oracle postgres redis valkey databricks mongodb db2 sybase bigquery spanner datafusion
+TEST_ENGINES := sqlite duckdb mysql mssql oracle postgres redis valkey databricks snowflake mongodb db2 sybase bigquery spanner datafusion
 CONFORMANCE_ENGINES := sqlite duckdb mysql mssql sybase
 SQLSPEC_ADAPTER_CONTRACTS := tests/unit/extensions/sqlspec/adapters/test_adapter_contract.py tests/unit/extensions/sqlspec/adapters/test_adapter_stores_contract.py
 SA_DIALECT_MATRIX := tests/unit/extensions/sqlalchemy/test_dialects.py tests/unit/extensions/sqlalchemy/test_dialect_compilation_matrix.py
@@ -358,6 +358,7 @@ ENGINE_PY_SHARED_mssql := $(SQL_SHARED_TESTS) $(DJANGO_ORM_TESTS) tests/integrat
 ENGINE_PY_SHARED_redis := $(RESP_SHARED_TESTS)
 ENGINE_PY_SHARED_valkey := $(RESP_SHARED_TESTS)
 ENGINE_PY_SHARED_databricks := $(SQL_CORE_SHARED_TESTS)
+ENGINE_PY_SHARED_snowflake := $(SQL_CORE_SHARED_TESTS)
 ENGINE_PY_SHARED_db2 := $(SQL_CORE_SHARED_TESTS)
 ENGINE_PY_SHARED_mongodb := tests/unit/db/test_cdc.py tests/unit/db/test_optional_driver_wheels.py tests/integration/db/test_driver_conformance.py
 ENGINE_PY_SHARED_bigquery := $(GCP_SHARED_TESTS)
@@ -822,4 +823,4 @@ _release-finish:
 	@echo "  2. Commit: git commit -S -am 'chore(release): bump to v$$version'"
 	@echo "  3. Push the branch and open a pull request"
 	@echo "  4. After it merges, publish: gh release create v$$version --target main --generate-notes$$prerelease --title v$$version"
-	@echo "     The Release workflow builds every wheel and publishes all 19 packages to PyPI"
+	@echo "     The Release workflow builds every wheel and publishes all 20 packages to PyPI"

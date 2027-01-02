@@ -749,6 +749,43 @@ def _databricks_exception_cases() -> tuple[tuple[BaseException, type[Exception] 
     )
 
 
+def _snowflake_exception_cases() -> tuple[tuple[BaseException, type[Exception] | None], ...]:
+    """Return Snowflake SQLSTATE, vendor code, HTTP status, and native error translation cases."""
+    return (
+        (SQLSpecError("already mapped"), None),
+        (NotSupportedError("unsupported feature"), DialectNotSupportedError),
+        (QueryCancelledError("query cancelled"), OperationCancelledError),
+        (SerializationFailure("serialization conflict"), SerializationConflictError),
+        (ConnectionFailure("connection lost"), DatabaseConnectionError),
+        (_StubCodeError("duplicate", sqlstate="23505"), UniqueViolationError),
+        (_StubCodeError("fk violation", sqlstate="23503"), ForeignKeyViolationError),
+        (_StubCodeError("not null", sqlstate="23502"), NotNullViolationError),
+        (_StubCodeError("check", sqlstate="23514"), CheckViolationError),
+        (_StubCodeError("missing table", sqlstate="42S02"), NotFoundError),
+        (_StubCodeError("syntax", sqlstate="42000"), SQLParsingError),
+        (_StubCodeError("timeout", sqlstate="HYT00"), QueryTimeoutError),
+        (_StubCodeError("cancelled", sqlstate="57014"), OperationCancelledError),
+        (_StubCodeError("conn", sqlstate="08001"), DatabaseConnectionError),
+        (_StubCodeError("auth", sqlstate="28000"), PermissionDeniedError),
+        (_StubCodeError("data", sqlstate="22003"), DataError),
+        (_StubCodeError("syntax", error_code="001003"), SQLParsingError),
+        (_StubCodeError("missing", error_code="002003"), NotFoundError),
+        (_StubCodeError("denied", error_code="003001"), PermissionDeniedError),
+        (_StubCodeError("timeout", error_code="000604"), QueryTimeoutError),
+        (_StubCodeError("null", error_code="100072"), NotNullViolationError),
+        (_StubCodeError("expired", error_code="390112"), DatabaseConnectionError),
+        (_HttpStatusError("auth", status_code=401), PermissionDeniedError),
+        (_HttpStatusError("forbidden", status_code=403), PermissionDeniedError),
+        (_HttpStatusError("missing", status_code=404), NotFoundError),
+        (_HttpStatusError("timeout", status_code=504), QueryTimeoutError),
+        (_HttpStatusError("conflict", status_code=409), IntegrityError),
+        (_HttpStatusError("rate limited", status_code=429), OperationalError),
+        (_HttpStatusError("SQL compilation error", status_code=422), SQLParsingError),
+        (_HttpStatusError("bad input", status_code=400), DataError),
+        (ValueError("plain"), None),
+    )
+
+
 def _datafusion_exception_cases() -> tuple[tuple[BaseException, type[Exception] | None], ...]:
     """Return Apache DataFusion native and message error translation cases."""
     return (
@@ -1402,6 +1439,58 @@ ENGINE_CASES: dict[str, AdapterContractCase] = {
                 "attempts INT NOT NULL DEFAULT 0",
                 "acknowledged_at TIMESTAMP",
                 "TBLPROPERTIES ('delta.feature.allowColumnDefaults' = 'supported')",
+            ),
+            create_forbidden=("CREATE INDEX",),
+            litestar_invalid_table_names=(
+                ("a.b.c.d", ImproperConfigurationError),
+                ("bad; DROP TABLE x", ValueError),
+                ("123bad", ValueError),
+                ("a" * 64, ValueError),
+                ("main.123bad.tbl", ValueError),
+                ("tbl\x00x", ValueError),
+            ),
+        ),
+        reconcile_variants=(
+            ReconcileVariantExpectation(
+                expected_drop_count=1,
+                events_companion_statement_substrings=None,
+                events_companion_index_count=0,
+                litestar_companion_index_count=0,
+            ),
+        ),
+    ),
+    "snowflake": AdapterContractCase(
+        engine="snowflake",
+        prefix="Snowflake",
+        adapter_name="vertebra_snowflake",
+        dialect="snowflake",
+        wrong_adapter_engine="sqlite",
+        sync_config_kwargs={
+            "account": "xy12345.us-east-1",
+            "warehouse": "COMPUTE_WH",
+            "database": "ANALYTICS",
+            "schema": "PUBLIC",
+            "token": "pat-test",
+        },
+        async_config_kwargs={
+            "account": "xy12345.us-east-1",
+            "warehouse": "COMPUTE_WH",
+            "database": "ANALYTICS",
+            "schema": "PUBLIC",
+            "token": "pat-test",
+        },
+        exception_cases_factory=_snowflake_exception_cases,
+        statement_config_style=ParameterStyle.QMARK,
+        driver_profile_name="vertebra_snowflake",
+        event_store_expectation=EventStoreContractExpectation(
+            column_types=("VARCHAR", "VARCHAR", "TIMESTAMP_TZ"),
+            string_type_checks=((64, "VARCHAR"),),
+            integer_type="INTEGER",
+            timestamp_default="CURRENT_TIMESTAMP()",
+            expected_create_count=1,
+            create_substrings=(
+                "attempts INTEGER NOT NULL DEFAULT 0",
+                "acknowledged_at TIMESTAMP_TZ",
             ),
             create_forbidden=("CREATE INDEX",),
             litestar_invalid_table_names=(
@@ -2235,6 +2324,7 @@ _LAZY_EXPORT_PACKAGES: tuple[str, ...] = (
     "vertebra.extensions.sqlspec.adapters.mysql",
     "vertebra.extensions.sqlspec.adapters.oracle",
     "vertebra.extensions.sqlspec.adapters.postgres",
+    "vertebra.extensions.sqlspec.adapters.snowflake",
     "vertebra.extensions.sqlspec.adapters.spanner",
     "vertebra.extensions.sqlspec.adapters.sqlite",
     "vertebra.extensions.sqlspec.adapters.sybase",

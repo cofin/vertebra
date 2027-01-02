@@ -43,6 +43,8 @@ if TYPE_CHECKING:
     from vertebra.db.adapters.postgres.driver import AsyncPostgreSQLDriver, SyncPostgreSQLDriver
     from vertebra.db.adapters.redis.config import RedisConfig
     from vertebra.db.adapters.redis.driver import AsyncRedisDriver, SyncRedisDriver
+    from vertebra.db.adapters.snowflake.config import SnowflakeConfig
+    from vertebra.db.adapters.snowflake.driver import AsyncSnowflakeDriver, SyncSnowflakeDriver
     from vertebra.db.adapters.spanner.config import SpannerConfig
     from vertebra.db.adapters.spanner.driver import AsyncSpannerDriver, SyncSpannerDriver
     from vertebra.db.adapters.sqlite.config import SQLiteConfig
@@ -83,6 +85,7 @@ type AnyDatabaseConfig = (
     | DuckDBConfig
     | BigQueryConfig
     | DatabricksConfig
+    | SnowflakeConfig
     | MongoDBConfig
     | DB2Config
     | SpannerConfig
@@ -103,6 +106,7 @@ type AnyDatabaseDriver = (
     | AsyncDuckDBDriver
     | AsyncBigQueryDriver
     | AsyncDatabricksDriver
+    | AsyncSnowflakeDriver
     | AsyncMongoDBDriver
     | AsyncDB2Driver
     | AsyncSpannerDriver
@@ -123,6 +127,7 @@ type AnySyncDatabaseDriver = (
     | SyncDuckDBDriver
     | SyncBigQueryDriver
     | SyncDatabricksDriver
+    | SyncSnowflakeDriver
     | SyncMongoDBDriver
     | SyncDB2Driver
     | SyncSpannerDriver
@@ -143,6 +148,7 @@ _CONFIG_TARGETS: Final[tuple[tuple[str, str], ...]] = (
     ("vertebra.db.adapters.duckdb.config", "DuckDBConfig"),
     ("vertebra.db.adapters.bigquery.config", "BigQueryConfig"),
     ("vertebra.db.adapters.databricks.config", "DatabricksConfig"),
+    ("vertebra.db.adapters.snowflake.config", "SnowflakeConfig"),
     ("vertebra.db.adapters.mongodb.config", "MongoDBConfig"),
     ("vertebra.db.adapters.db2.config", "DB2Config"),
     ("vertebra.db.adapters.spanner.config", "SpannerConfig"),
@@ -176,6 +182,7 @@ _SCHEME_TARGETS: Final[dict[str, tuple[str, str]]] = {
     "postgresql": ("vertebra.db.adapters.postgres.config", "PostgreSQLConfig"),
     "redis": ("vertebra.db.adapters.redis.config", "RedisConfig"),
     "rediss": ("vertebra.db.adapters.redis.config", "RedisConfig"),
+    "snowflake": ("vertebra.db.adapters.snowflake.config", "SnowflakeConfig"),
     "spangres": ("vertebra.db.adapters.spanner.config", "SpannerConfig"),
     "spanner": ("vertebra.db.adapters.spanner.config", "SpannerConfig"),
     "spanner+googlesql": ("vertebra.db.adapters.spanner.config", "SpannerConfig"),

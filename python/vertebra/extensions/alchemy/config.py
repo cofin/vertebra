@@ -72,6 +72,7 @@ _NORMALIZABLE_ENGINES: frozenset[str] = frozenset(
         "db2",
         "sybase",
         "databricks",
+        "snowflake",
     }
 )
 
