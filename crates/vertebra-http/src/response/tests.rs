@@ -416,7 +416,7 @@ async fn streamed_asset_body_matches_file_and_content_length() {
         response.headers()[header::CONTENT_LENGTH],
         payload.len().to_string().as_str()
     );
-    assert!(matches!(response.body(), Either::Right(_)));
+    assert!(matches!(response.body(), ResponseBody::Stream(_)));
     assert_eq!(read_http_body(response).await, payload.as_slice());
 }
 
@@ -3027,4 +3027,154 @@ async fn websocket_upgrade_handlers_normalize_slashes_for_backpressure_priority_
     )
     .await;
     assert_eq!(pubsub_resp.status(), StatusCode::SWITCHING_PROTOCOLS);
+}
+
+#[tokio::test]
+async fn response_body_variants_unsync_boxed_drop_guard_and_unary_413() {
+    use std::cell::Cell;
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::task::{Context, Poll};
+
+    use crate::backpressure::{
+        BackpressureConfig, BackpressureController, CircuitBreakerConfig, CircuitState,
+    };
+    use crate::body::{
+        BoxError, PermitGuardBody, ResponseBody, boxed_body, full_body, stream_body,
+    };
+    use http_body_util::BodyExt;
+    use hyper::body::{Body, Frame};
+    use tokio::sync::mpsc;
+
+    struct UnsyncChunkBody {
+        chunks: Vec<Result<Frame<Bytes>, BoxError>>,
+        polled: Cell<usize>,
+    }
+
+    impl Body for UnsyncChunkBody {
+        type Data = Bytes;
+        type Error = BoxError;
+
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+            self.polled.set(self.polled.get() + 1);
+            if self.chunks.is_empty() {
+                Poll::Ready(None)
+            } else {
+                Poll::Ready(Some(self.chunks.remove(0)))
+            }
+        }
+    }
+
+    let full = full_body(Bytes::from_static(b"unary"));
+    assert!(matches!(full, ResponseBody::Full(_)));
+    assert_eq!(
+        full.collect().await.unwrap().to_bytes(),
+        Bytes::from_static(b"unary")
+    );
+
+    let (tx, rx) = mpsc::channel(2);
+    tx.send(Ok(Frame::data(Bytes::from_static(b"part1"))))
+        .await
+        .unwrap();
+    tx.send(Ok(Frame::data(Bytes::from_static(b"part2"))))
+        .await
+        .unwrap();
+    drop(tx);
+    let stream = stream_body(rx);
+    assert!(matches!(stream, ResponseBody::Stream(_)));
+    assert_eq!(
+        stream.collect().await.unwrap().to_bytes(),
+        Bytes::from_static(b"part1part2")
+    );
+
+    let dropped = Arc::new(AtomicBool::new(false));
+    let dropped_flag = Arc::clone(&dropped);
+    let mut trailers = http::HeaderMap::new();
+    trailers.insert("grpc-status", HeaderValue::from_static("0"));
+    let unsync = UnsyncChunkBody {
+        chunks: vec![
+            Ok(Frame::data(Bytes::from_static(b"boxed"))),
+            Ok(Frame::trailers(trailers)),
+        ],
+        polled: Cell::new(0),
+    };
+    let guarded = boxed_body(unsync).with_drop_guard(move || {
+        dropped_flag.store(true, Ordering::Release);
+    });
+    assert!(matches!(guarded, ResponseBody::Boxed(_)));
+    let collected = guarded.collect().await.unwrap();
+    assert!(dropped.load(Ordering::Acquire));
+    assert_eq!(
+        collected
+            .trailers()
+            .and_then(|t| t.get("grpc-status"))
+            .unwrap(),
+        "0"
+    );
+    assert_eq!(collected.to_bytes(), Bytes::from_static(b"boxed"));
+
+    let bp = Arc::new(BackpressureController::new(BackpressureConfig {
+        max_in_flight: 4,
+        max_queue_depth: 0,
+        circuit_breaker: CircuitBreakerConfig {
+            failure_rate_threshold: 0.5,
+            min_samples: 2,
+            window: Duration::from_secs(10),
+            half_open_probe_count: 1,
+        },
+        ..BackpressureConfig::default()
+    }));
+    let p1 = bp.try_acquire_owned_for_path("/svc/rpc").await.unwrap();
+    assert_eq!(bp.snapshot().in_flight, 1);
+    let mut fail_trailers = http::HeaderMap::new();
+    fail_trailers.insert("grpc-status", HeaderValue::from_static("13"));
+    let fail_body = PermitGuardBody::new(
+        boxed_body(UnsyncChunkBody {
+            chunks: vec![Ok(Frame::trailers(fail_trailers))],
+            polled: Cell::new(0),
+        }),
+        p1,
+        false,
+    );
+    let _ = fail_body.collect().await.unwrap();
+    assert_eq!(bp.snapshot().in_flight, 0);
+
+    let p2 = bp.try_acquire_owned_for_path("/svc/rpc").await.unwrap();
+    let err_body = PermitGuardBody::new(
+        boxed_body(UnsyncChunkBody {
+            chunks: vec![Err("boom".into())],
+            polled: Cell::new(0),
+        }),
+        p2,
+        false,
+    );
+    assert!(err_body.collect().await.is_err());
+    assert_eq!(bp.snapshot().in_flight, 0);
+    assert_eq!(bp.snapshot().circuit_state, CircuitState::Open);
+
+    let mut rt = RouteTable::new();
+    rt.insert("POST", "/unary");
+    let router = Arc::new(Router::from_table(rt).unwrap());
+    let (tx, _rx) = mpsc::channel(4);
+    let (dispatcher_raw, _batch_rx) = Dispatcher::new_direct(4);
+    let dispatcher = Arc::new(dispatcher_raw);
+    let mut cfg = ServerConfig::default();
+    cfg.payload_limits.max_body_size = 16;
+    let state = Arc::new(ServerState::new(
+        router,
+        dispatcher,
+        Arc::new(cfg),
+        vec![tx],
+    ));
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/unary")
+        .header(header::CONTENT_LENGTH, "32")
+        .body(Bytes::from(vec![b'a'; 32]))
+        .unwrap();
+    let resp = handle_buffered(req, state).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
 }

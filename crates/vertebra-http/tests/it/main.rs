@@ -45,6 +45,7 @@ mod broker_shm;
 mod collector;
 mod dispatcher;
 mod grpc_wire;
+mod h2_streaming_passthrough;
 mod h2c_and_mtls;
 mod hmr;
 #[cfg(feature = "http3")]

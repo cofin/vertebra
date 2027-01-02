@@ -247,6 +247,16 @@ impl AdmissionPermit<'_> {
         self.controller
             .record_permit_failure(self.is_priority, probe_deadline);
     }
+
+    #[inline]
+    fn into_owned(self, controller: Arc<BackpressureController>) -> OwnedAdmissionPermit {
+        let permit = std::mem::ManuallyDrop::new(self);
+        OwnedAdmissionPermit {
+            controller,
+            is_priority: permit.is_priority,
+            probe_deadline: permit.probe_deadline,
+        }
+    }
 }
 
 impl std::fmt::Debug for AdmissionPermit<'_> {
@@ -260,27 +270,49 @@ impl std::fmt::Debug for AdmissionPermit<'_> {
 
 impl Drop for AdmissionPermit<'_> {
     fn drop(&mut self) {
-        if let Some(deadline) = self.probe_deadline.take() {
-            self.controller.refund_half_open_probe(deadline);
-        }
-        if self.is_priority {
-            self.controller
-                .priority_in_flight
-                .0
-                .fetch_sub(1, Ordering::AcqRel);
-        } else {
-            self.controller.in_flight.0.fetch_sub(1, Ordering::SeqCst);
-            if self
-                .controller
-                .wake_state
-                .queue_depth
-                .0
-                .load(Ordering::SeqCst)
-                > 0
-            {
-                self.controller.wake_state.slot_notify.notify_one();
-            }
-        }
+        self.controller
+            .release_slot(self.is_priority, self.probe_deadline.take());
+    }
+}
+
+/// Owned lock-free RAII guard for an admitted streaming HTTP or gRPC request.
+pub struct OwnedAdmissionPermit {
+    controller: Arc<BackpressureController>,
+    is_priority: bool,
+    probe_deadline: Option<u64>,
+}
+
+impl OwnedAdmissionPermit {
+    /// Record a successful streaming outcome and disarm half-open probe refund before releasing the slot.
+    #[inline]
+    pub fn record_success(mut self) {
+        let probe_deadline = self.probe_deadline.take();
+        self.controller
+            .record_permit_success(self.is_priority, probe_deadline);
+    }
+
+    /// Record a failed streaming outcome and disarm half-open probe refund before releasing the slot.
+    #[inline]
+    pub fn record_failure(mut self) {
+        let probe_deadline = self.probe_deadline.take();
+        self.controller
+            .record_permit_failure(self.is_priority, probe_deadline);
+    }
+}
+
+impl std::fmt::Debug for OwnedAdmissionPermit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OwnedAdmissionPermit")
+            .field("is_priority", &self.is_priority)
+            .field("has_probe", &self.probe_deadline.is_some())
+            .finish()
+    }
+}
+
+impl Drop for OwnedAdmissionPermit {
+    fn drop(&mut self) {
+        self.controller
+            .release_slot(self.is_priority, self.probe_deadline.take());
     }
 }
 
@@ -733,6 +765,21 @@ impl BackpressureController {
         }
     }
 
+    #[inline]
+    fn release_slot(&self, is_priority: bool, probe_deadline: Option<u64>) {
+        if let Some(deadline) = probe_deadline {
+            self.refund_half_open_probe(deadline);
+        }
+        if is_priority {
+            self.priority_in_flight.0.fetch_sub(1, Ordering::AcqRel);
+        } else {
+            self.in_flight.0.fetch_sub(1, Ordering::SeqCst);
+            if self.wake_state.queue_depth.0.load(Ordering::SeqCst) > 0 {
+                self.wake_state.slot_notify.notify_one();
+            }
+        }
+    }
+
     /// Attempt to admit a request for `path`, bypassing unary saturation if `path` is a priority route.
     #[inline]
     pub async fn try_acquire_for_path(
@@ -746,6 +793,16 @@ impl BackpressureController {
             return Ok(permit);
         }
         self.try_acquire().await
+    }
+
+    /// Attempt to admit a long-lived streaming request for `path`, returning an owned RAII permit.
+    #[inline]
+    pub async fn try_acquire_owned_for_path(
+        self: &Arc<Self>,
+        path: &str,
+    ) -> Result<OwnedAdmissionPermit, RejectionReason> {
+        let permit = self.try_acquire_for_path(path).await?;
+        Ok(permit.into_owned(Arc::clone(self)))
     }
 
     /// Attempt to admit a unary request without locks on the fastpath.

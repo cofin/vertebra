@@ -31,6 +31,7 @@ use tracing::{debug, error, info, warn};
 use crate::access_log::{AccessLogFormat, AccessLogger};
 use crate::assets::{AssetDirectoryMode, AssetManager, StaticAssetServeConfig};
 use crate::batcher::PendingRequest;
+use crate::body::{HttpResponse, StreamingBody};
 use crate::compression::{CompiledCompressionOffload, CompressionOffloadConfig};
 use crate::config::{CompiledAllowedHosts, OpenApiCacheConfig, ServerConfig, StaticMountConfig};
 use crate::cors::CompiledCorsOffload;
@@ -49,9 +50,10 @@ use crate::response::handle_tls_with_peer_shard;
 use crate::response::handle_with_peer_shard;
 use crate::routing::Router;
 use crate::sse::{SseHub, SseHubConfig};
-use crate::tls::CompiledProxyHeaders;
+use crate::tls::{ClientIdentity, CompiledProxyHeaders};
 use crate::ws_mount::{WsConfig, WsConnectionRegistry};
 use crate::zpages::ZPagesEndpoint;
+use vertebra_core::telemetry::W3cTraceContext;
 
 #[cfg(feature = "tls")]
 use crate::tls::TlsAcceptor;
@@ -266,6 +268,62 @@ impl WsMount {
     }
 }
 
+/// Ingress metadata attached to `Request<StreamingBody>::extensions()` for mounted streaming services.
+#[derive(Debug, Clone)]
+pub struct StreamingRequestContext {
+    pub peer_addr: SocketAddr,
+    pub secure: bool,
+    pub peer_identity: Option<Arc<ClientIdentity>>,
+    pub trace_context: Option<W3cTraceContext>,
+    pub grpc_timeout: Option<Duration>,
+}
+
+/// Rust-level streaming HTTP/2 and gRPC service mounted directly on [`ServerState`].
+pub trait StreamingService: Send + Sync {
+    fn call(
+        &self,
+        req: Request<StreamingBody>,
+    ) -> Pin<Box<dyn Future<Output = HttpResponse> + Send>>;
+}
+
+/// Segment-boundary path prefix mount for a [`StreamingService`].
+pub struct StreamingServiceMount {
+    pub path_prefix: String,
+    pub service: Arc<dyn StreamingService>,
+}
+
+impl StreamingServiceMount {
+    /// Construct a normalized streaming mount for `path_prefix`.
+    pub fn new(path_prefix: impl Into<String>, service: Arc<dyn StreamingService>) -> Self {
+        let raw = path_prefix.into();
+        let collapsed = vertebra_core::router::collapse_repeated_slashes(&raw);
+        let trimmed = collapsed.trim_matches('/');
+        let path_prefix = if trimmed.is_empty() {
+            "/".to_string()
+        } else {
+            format!("/{trimmed}")
+        };
+        Self {
+            path_prefix,
+            service,
+        }
+    }
+
+    /// Return `true` when normalized `req_path` matches this mount on a segment boundary.
+    #[inline]
+    pub fn matches_path(&self, req_path: &str) -> bool {
+        if self.path_prefix == "/" {
+            return true;
+        }
+        if req_path == self.path_prefix {
+            return true;
+        }
+        req_path
+            .strip_prefix(self.path_prefix.as_str())
+            .is_some_and(|rest| rest.starts_with('/'))
+    }
+}
+
 /// Shared state threaded through every request service call.
 pub struct ServerState {
     pub router: Arc<Router>,
@@ -306,6 +364,8 @@ pub struct ServerState {
     /// Optional pre-built [`TlsAcceptor`] overriding `ServerConfig.tls` construction.
     #[cfg(feature = "tls")]
     pub tls_acceptor: Option<TlsAcceptor>,
+    /// Rust-level streaming HTTP/2 and gRPC services sorted longest-prefix-first.
+    pub streaming_services: Vec<StreamingServiceMount>,
 }
 
 impl ServerState {
@@ -495,7 +555,30 @@ impl ServerState {
             server_header,
             #[cfg(feature = "tls")]
             tls_acceptor: None,
+            streaming_services: Vec::new(),
         }
+    }
+
+    /// Mount a Rust-level [`StreamingService`] at `path_prefix` (longest-prefix-first segment match).
+    pub fn with_streaming_service(
+        mut self,
+        path_prefix: impl Into<String>,
+        service: Arc<dyn StreamingService>,
+    ) -> Self {
+        self.streaming_services
+            .push(StreamingServiceMount::new(path_prefix, service));
+        self.streaming_services
+            .sort_by_key(|mount| std::cmp::Reverse(mount.path_prefix.len()));
+        self
+    }
+
+    /// Resolve the longest-prefix [`StreamingService`] matching normalized `req_path`.
+    #[inline]
+    pub fn match_streaming_service(&self, req_path: &str) -> Option<Arc<dyn StreamingService>> {
+        self.streaming_services
+            .iter()
+            .find(|mount| mount.matches_path(req_path))
+            .map(|mount| Arc::clone(&mount.service))
     }
 
     /// Use a pre-built [`TlsAcceptor`] instead of constructing one from `ServerConfig.tls`.

@@ -1,7 +1,9 @@
 //! HTTP body types and frame stream adapters.
 //!
 //! Provides `FrameReceiver` for progressive chunk and trailer streaming,
-//! and `ResponseBody` as the unified dual-path response body enum.
+//! `ResponseBody` as the unified 3-variant response body enum (`Full`, `Stream`, `Boxed`),
+//! `PermitGuardBody` for streaming backpressure outcome accounting, and
+//! `StreamingBody` for zero-buffering streaming request pass-through.
 
 use std::collections::VecDeque;
 use std::convert::Infallible;
@@ -9,10 +11,20 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 
 use bytes::Bytes;
-use http_body_util::{Either, Full};
+use http::HeaderMap;
+use http_body_util::combinators::UnsyncBoxBody;
+use http_body_util::{BodyExt, Full};
 use hyper::Response;
-use hyper::body::{Body, Frame};
+use hyper::body::{Body, Frame, Incoming, SizeHint};
 use tokio::sync::mpsc;
+
+use crate::backpressure::OwnedAdmissionPermit;
+
+/// Boxed error type for boxed streaming HTTP request and response bodies.
+pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
+
+/// Unsync boxed HTTP body supporting `!Sync` streaming bodies such as `tonic::body::Body`.
+pub type BoxBody = UnsyncBoxBody<Bytes, BoxError>;
 
 enum FrameSource {
     Channel(mpsc::Receiver<Result<Frame<Bytes>, Infallible>>),
@@ -128,23 +140,307 @@ impl Body for FrameReceiver {
     }
 }
 
-/// Dual-path HTTP response body: `Left(Full<Bytes>)` for zero-channel unary responses,
-/// `Right(FrameReceiver)` for chunked, SSE, and trailer-bearing responses.
-pub type ResponseBody = Either<Full<Bytes>, FrameReceiver>;
+/// Unified HTTP response body:
+/// - `Full(Full<Bytes>)` for zero-allocation unary responses
+/// - `Stream(FrameReceiver)` for chunked, SSE, and trailer-bearing responses
+/// - `Boxed(BoxBody)` for arbitrary `!Sync` `Send + 'static` streaming bodies (e.g. `tonic::body::Body`)
+pub enum ResponseBody {
+    Full(Full<Bytes>),
+    Stream(FrameReceiver),
+    Boxed(BoxBody),
+}
+
+impl std::fmt::Debug for ResponseBody {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Full(_) => f.write_str("ResponseBody::Full(..)"),
+            Self::Stream(_) => f.write_str("ResponseBody::Stream(..)"),
+            Self::Boxed(_) => f.write_str("ResponseBody::Boxed(..)"),
+        }
+    }
+}
+
+impl From<Full<Bytes>> for ResponseBody {
+    #[inline]
+    fn from(full: Full<Bytes>) -> Self {
+        Self::Full(full)
+    }
+}
+
+impl From<FrameReceiver> for ResponseBody {
+    #[inline]
+    fn from(rx: FrameReceiver) -> Self {
+        Self::Stream(rx)
+    }
+}
+
+struct DropGuardBody<F: FnOnce() + Send + 'static> {
+    inner: ResponseBody,
+    on_drop: Option<F>,
+}
+
+impl<F: FnOnce() + Send + 'static> Drop for DropGuardBody<F> {
+    fn drop(&mut self) {
+        if let Some(on_drop) = self.on_drop.take() {
+            on_drop();
+        }
+    }
+}
+
+impl<F: FnOnce() + Send + 'static> Body for DropGuardBody<F> {
+    type Data = Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        // SAFETY: `DropGuardBody` is structurally pinned to `inner` (`ResponseBody: Unpin`) and
+        // `on_drop` is never pinned; taking `&mut inner` via `get_unchecked_mut` does not move `self`.
+        let this = unsafe { self.get_unchecked_mut() };
+        Pin::new(&mut this.inner).poll_frame(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+impl ResponseBody {
+    /// Attach a drop hook invoked when this response body is dropped after completion or disconnect.
+    pub fn with_drop_guard(self, on_drop: impl FnOnce() + Send + 'static) -> Self {
+        boxed_body(DropGuardBody {
+            inner: self,
+            on_drop: Some(on_drop),
+        })
+    }
+}
+
+impl Body for ResponseBody {
+    type Data = Bytes;
+    type Error = BoxError;
+
+    #[inline]
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        match self.get_mut() {
+            Self::Full(full) => match Pin::new(full).poll_frame(cx) {
+                Poll::Ready(Some(Ok(frame))) => Poll::Ready(Some(Ok(frame))),
+                Poll::Ready(Some(Err(infallible))) => match infallible {},
+                Poll::Ready(None) => Poll::Ready(None),
+                Poll::Pending => Poll::Pending,
+            },
+            Self::Stream(stream) => match Pin::new(stream).poll_frame(cx) {
+                Poll::Ready(Some(Ok(frame))) => Poll::Ready(Some(Ok(frame))),
+                Poll::Ready(Some(Err(infallible))) => match infallible {},
+                Poll::Ready(None) => Poll::Ready(None),
+                Poll::Pending => Poll::Pending,
+            },
+            Self::Boxed(boxed) => Pin::new(boxed).poll_frame(cx),
+        }
+    }
+
+    #[inline]
+    fn is_end_stream(&self) -> bool {
+        match self {
+            Self::Full(full) => full.is_end_stream(),
+            Self::Stream(stream) => stream.is_end_stream(),
+            Self::Boxed(boxed) => boxed.is_end_stream(),
+        }
+    }
+
+    #[inline]
+    fn size_hint(&self) -> SizeHint {
+        match self {
+            Self::Full(full) => full.size_hint(),
+            Self::Stream(stream) => stream.size_hint(),
+            Self::Boxed(boxed) => boxed.size_hint(),
+        }
+    }
+}
 
 /// Canonical HTTP response type used across `vertebra-http`.
 pub type HttpResponse = Response<ResponseBody>;
 
-/// Wrap a contiguous byte buffer in the zero-allocation unary `Either::Left(Full<Bytes>)` branch.
+/// Wrap a contiguous byte buffer in the zero-allocation unary [`ResponseBody::Full`] variant.
 #[inline]
 pub fn full_body(bytes: impl Into<Bytes>) -> ResponseBody {
-    Either::Left(Full::new(bytes.into()))
+    ResponseBody::Full(Full::new(bytes.into()))
 }
 
-/// Wrap a frame receiver in the progressive streaming `Either::Right(FrameReceiver)` branch.
+/// Wrap a frame receiver in the progressive streaming [`ResponseBody::Stream`] variant.
 #[inline]
 pub fn stream_body(rx: mpsc::Receiver<Result<Frame<Bytes>, Infallible>>) -> ResponseBody {
-    Either::Right(FrameReceiver::new(rx))
+    ResponseBody::Stream(FrameReceiver::new(rx))
+}
+
+/// Box an arbitrary `!Sync` `Send + 'static` streaming HTTP body into [`ResponseBody::Boxed`].
+#[inline]
+pub fn boxed_body<B>(body: B) -> ResponseBody
+where
+    B: Body<Data = Bytes> + Send + 'static,
+    B::Error: Into<BoxError>,
+{
+    ResponseBody::Boxed(UnsyncBoxBody::new(body.map_err(Into::into)))
+}
+
+/// Response body wrapper holding an [`OwnedAdmissionPermit`] until streaming completion or drop.
+///
+/// Inspects initial HTTP status, initial and trailing `grpc-status` headers, and frame errors,
+/// recording `record_success()` or `record_failure()` at most once across EOF, error, or drop.
+pub struct PermitGuardBody {
+    inner: ResponseBody,
+    permit: Option<OwnedAdmissionPermit>,
+    failed: bool,
+}
+
+impl PermitGuardBody {
+    /// Wrap `inner` with `permit` and an initial failure verdict (e.g. HTTP 5xx or non-zero initial `grpc-status`).
+    pub fn new(inner: ResponseBody, permit: OwnedAdmissionPermit, initial_failed: bool) -> Self {
+        Self {
+            inner,
+            permit: Some(permit),
+            failed: initial_failed,
+        }
+    }
+
+    /// Return `true` when `headers` carries a `grpc-status` value other than `"0"`.
+    #[inline]
+    pub fn has_nonzero_grpc_status(headers: &HeaderMap) -> bool {
+        let Some(val) = headers.get("grpc-status") else {
+            return false;
+        };
+        match val.to_str() {
+            Ok(raw) => raw.trim() != "0",
+            Err(_) => true,
+        }
+    }
+}
+
+impl Drop for PermitGuardBody {
+    fn drop(&mut self) {
+        if let Some(permit) = self.permit.take() {
+            if self.failed {
+                permit.record_failure();
+            } else if self.inner.is_end_stream() {
+                permit.record_success();
+            } else {
+                drop(permit);
+            }
+        }
+    }
+}
+
+impl Body for PermitGuardBody {
+    type Data = Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        match Pin::new(&mut self.inner).poll_frame(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Some(Ok(frame))) => {
+                if let Some(trailers) = frame.trailers_ref()
+                    && Self::has_nonzero_grpc_status(trailers)
+                {
+                    self.failed = true;
+                }
+                Poll::Ready(Some(Ok(frame)))
+            }
+            Poll::Ready(Some(Err(err))) => {
+                self.failed = true;
+                if let Some(permit) = self.permit.take() {
+                    permit.record_failure();
+                }
+                Poll::Ready(Some(Err(err)))
+            }
+            Poll::Ready(None) => {
+                if let Some(permit) = self.permit.take() {
+                    if self.failed {
+                        permit.record_failure();
+                    } else {
+                        permit.record_success();
+                    }
+                }
+                Poll::Ready(None)
+            }
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+/// Request body passed directly to mounted streaming services without full-body buffering.
+pub enum StreamingBody {
+    /// Live Hyper incoming request stream (zero intermediate buffering on HTTP/1.1 and HTTP/2).
+    Incoming(Incoming),
+    /// Pre-buffered request body (used by HTTP/3 QUIC and in-process tests).
+    Buffered(Full<Bytes>),
+}
+
+impl std::fmt::Debug for StreamingBody {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Incoming(_) => f.write_str("StreamingBody::Incoming(..)"),
+            Self::Buffered(_) => f.write_str("StreamingBody::Buffered(..)"),
+        }
+    }
+}
+
+impl Body for StreamingBody {
+    type Data = Bytes;
+    type Error = BoxError;
+
+    #[inline]
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        match self.get_mut() {
+            Self::Incoming(incoming) => match Pin::new(incoming).poll_frame(cx) {
+                Poll::Ready(Some(Ok(frame))) => Poll::Ready(Some(Ok(frame))),
+                Poll::Ready(Some(Err(err))) => Poll::Ready(Some(Err(Box::new(err)))),
+                Poll::Ready(None) => Poll::Ready(None),
+                Poll::Pending => Poll::Pending,
+            },
+            Self::Buffered(full) => match Pin::new(full).poll_frame(cx) {
+                Poll::Ready(Some(Ok(frame))) => Poll::Ready(Some(Ok(frame))),
+                Poll::Ready(Some(Err(infallible))) => match infallible {},
+                Poll::Ready(None) => Poll::Ready(None),
+                Poll::Pending => Poll::Pending,
+            },
+        }
+    }
+
+    #[inline]
+    fn is_end_stream(&self) -> bool {
+        match self {
+            Self::Incoming(incoming) => incoming.is_end_stream(),
+            Self::Buffered(full) => full.is_end_stream(),
+        }
+    }
+
+    #[inline]
+    fn size_hint(&self) -> SizeHint {
+        match self {
+            Self::Incoming(incoming) => incoming.size_hint(),
+            Self::Buffered(full) => full.size_hint(),
+        }
+    }
 }
 
 /// A completed or streaming response returned from a worker.

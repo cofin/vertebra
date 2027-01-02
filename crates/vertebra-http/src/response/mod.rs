@@ -8,7 +8,10 @@ mod intercepts;
 mod ws_upgrade;
 mod zpages;
 
-pub use crate::body::{FrameReceiver, HttpResponse, ResponseBody, full_body, stream_body};
+pub use crate::body::{
+    BoxBody, BoxError, FrameReceiver, HttpResponse, PermitGuardBody, ResponseBody, StreamingBody,
+    boxed_body, full_body, stream_body,
+};
 pub(crate) use encode::etag_matches_if_none_match;
 pub use encode::{
     McpObservabilityHeaders, build_response, encode_header_map_compact, encode_response_headers,
@@ -16,13 +19,15 @@ pub use encode::{
 };
 pub(crate) use zpages::CorrelationCancelGuard;
 
+use crate::access_log::extract_trace_context;
 use crate::backpressure::AdmissionPermit;
 use crate::batcher::{PendingRequest, PendingResponse, http_version_tag};
 use crate::config::AllowedHostDecision;
 use crate::discovery::DiscoveryOutcome;
+use crate::grpc::parse_grpc_timeout;
 use crate::hmr;
 use crate::routing::{DISCOVERY_HANDLER_ID, RouteResolution};
-use crate::server::ServerState;
+use crate::server::{ServerState, StreamingRequestContext};
 use crate::tls::ClientIdentity;
 use crate::ws_mount::is_h2_websocket_connect_parts;
 use bytes::Bytes;
@@ -34,7 +39,7 @@ use encode::{
 use http::header::HeaderName;
 use http::uri::PathAndQuery;
 use http::{HeaderValue, Method, Response, StatusCode, header};
-use http_body_util::Either;
+use http_body_util::Full;
 use hyper::Request;
 use hyper::body::{Body, Incoming};
 use hyper::upgrade::OnUpgrade;
@@ -101,7 +106,7 @@ async fn handle_with_peer_inner(
         if is_hmr {
             let hmr_resp = hmr::handle(req, state).await;
             let (parts, body) = hmr_resp.into_parts();
-            return Ok(Response::from_parts(parts, Either::Left(body)));
+            return Ok(Response::from_parts(parts, ResponseBody::Full(body)));
         }
     }
     let on_upgrade = (req.headers().contains_key(header::UPGRADE)
@@ -268,6 +273,7 @@ async fn dispatch_request(
             peer_addr,
             collector_shard,
             secure,
+            peer_identity,
             had_forwarded_header,
             &state,
         )
@@ -463,6 +469,7 @@ async fn dispatch_request_inner(
     peer_addr: SocketAddr,
     collector_shard: Option<usize>,
     secure: bool,
+    peer_identity: Option<Arc<ClientIdentity>>,
     had_forwarded_header: bool,
     state: &Arc<ServerState>,
 ) -> HttpResponse {
@@ -612,6 +619,65 @@ async fn dispatch_request_inner(
     }
 
     if let Some(resp) = validate_content_type_headers(&parts.headers) {
+        return resp;
+    }
+
+    if !state.streaming_services.is_empty()
+        && let Some(service) = state.match_streaming_service(req_path)
+    {
+        let permit = if let Some(controller) = bp {
+            match controller.try_acquire_owned_for_path(req_path).await {
+                Ok(permit) => Some(permit),
+                Err(reason) => return rejection_response(reason, bp),
+            }
+        } else {
+            None
+        };
+        let is_grpc = is_grpc_request(parts);
+        if is_grpc && let Some(resp) = validate_grpc_timeout(parts) {
+            return resp;
+        }
+        let grpc_timeout = parts
+            .headers
+            .get("grpc-timeout")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|raw| parse_grpc_timeout(raw).ok());
+        let trace_context = extract_trace_context(&parts.headers);
+        let mut req_builder = Request::builder()
+            .method(parts.method.clone())
+            .uri(parts.uri.clone())
+            .version(parts.version);
+        if let Some(headers) = req_builder.headers_mut() {
+            *headers = parts.headers.clone();
+        }
+        let streaming_body = match body {
+            RequestBodySource::Incoming(inc) => StreamingBody::Incoming(inc),
+            RequestBodySource::Buffered(buf) => StreamingBody::Buffered(Full::new(buf)),
+        };
+        let mut req = req_builder
+            .body(streaming_body)
+            .expect("streaming request must build from valid parts");
+        *req.extensions_mut() = std::mem::take(&mut parts.extensions);
+        req.extensions_mut().insert(StreamingRequestContext {
+            peer_addr,
+            secure,
+            peer_identity: peer_identity.clone(),
+            trace_context,
+            grpc_timeout,
+        });
+        if let Some(identity) = peer_identity {
+            req.extensions_mut().insert(identity);
+        }
+        let mut resp = service.call(req).await;
+        if let Some(permit) = permit {
+            let initial_failed = resp.status().is_server_error()
+                || PermitGuardBody::has_nonzero_grpc_status(resp.headers());
+            let (resp_parts, resp_body) = resp.into_parts();
+            resp = Response::from_parts(
+                resp_parts,
+                boxed_body(PermitGuardBody::new(resp_body, permit, initial_failed)),
+            );
+        }
         return resp;
     }
 

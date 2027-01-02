@@ -2,8 +2,6 @@
 //! `Alt-Svc` header advertisement.
 
 #[cfg(feature = "http3")]
-use std::convert::Infallible;
-#[cfg(feature = "http3")]
 use std::future::Future;
 #[cfg(feature = "http3")]
 use std::net::SocketAddr;
@@ -29,7 +27,7 @@ use http::{HeaderMap, HeaderValue};
 #[cfg(feature = "http3")]
 use http::{HeaderName, Method, Request, Response, StatusCode, header};
 #[cfg(feature = "http3")]
-use http_body_util::{BodyExt, Either, Full};
+use http_body_util::BodyExt;
 #[cfg(feature = "http3")]
 use hyper::body::Body;
 #[cfg(feature = "http3")]
@@ -569,8 +567,9 @@ pub async fn serve_http3_endpoint<F, Fut, B>(
 ) -> Result<(), Http3Error>
 where
     F: Fn(Request<Bytes>) -> Fut + Send + Sync + 'static,
-    Fut: Future<Output = Response<Either<Full<Bytes>, B>>> + Send + 'static,
-    B: Body<Data = Bytes, Error = Infallible> + Send + Unpin + 'static,
+    Fut: Future<Output = Response<B>> + Send + 'static,
+    B: Body<Data = Bytes> + Send + Unpin + 'static,
+    B::Error: std::fmt::Display + Send,
 {
     let wrapped_handler = Arc::new(
         move |mut req: Request<Bytes>,
@@ -609,8 +608,9 @@ pub async fn serve_http3_with_bridge<F, Fut, B>(
 ) -> Result<(), Http3Error>
 where
     F: Fn(Request<Bytes>, SocketAddr) -> Fut + Send + Sync + 'static,
-    Fut: Future<Output = Response<Either<Full<Bytes>, B>>> + Send + 'static,
-    B: Body<Data = Bytes, Error = Infallible> + Send + Unpin + 'static,
+    Fut: Future<Output = Response<B>> + Send + 'static,
+    B: Body<Data = Bytes> + Send + Unpin + 'static,
+    B::Error: std::fmt::Display + Send,
 {
     let wrapped_handler = Arc::new(
         move |req: Request<Bytes>,
@@ -652,8 +652,9 @@ where
         + Send
         + Sync
         + 'static,
-    Fut: Future<Output = Response<Either<Full<Bytes>, B>>> + Send + 'static,
-    B: Body<Data = Bytes, Error = Infallible> + Send + Unpin + 'static,
+    Fut: Future<Output = Response<B>> + Send + 'static,
+    B: Body<Data = Bytes> + Send + Unpin + 'static,
+    B::Error: std::fmt::Display + Send,
 {
     let wt_dispatch: Option<WebTransportDispatch<dyn Fn(WebTransportSession) + Send + Sync>> =
         if embedded_topology {
@@ -700,8 +701,9 @@ pub async fn serve_http3_with_webtransport<F, Fut, B, W>(
 ) -> Result<(), Http3Error>
 where
     F: Fn(Request<Bytes>) -> Fut + Send + Sync + 'static,
-    Fut: Future<Output = Response<Either<Full<Bytes>, B>>> + Send + 'static,
-    B: Body<Data = Bytes, Error = Infallible> + Send + Unpin + 'static,
+    Fut: Future<Output = Response<B>> + Send + 'static,
+    B: Body<Data = Bytes> + Send + Unpin + 'static,
+    B::Error: std::fmt::Display + Send,
     W: Fn(WebTransportSession) + Send + Sync + 'static + ?Sized,
 {
     let alt_svc_port = endpoint.local_addr().map(|a| a.port()).unwrap_or(0);
@@ -746,8 +748,9 @@ where
         + Send
         + Sync
         + 'static,
-    Fut: Future<Output = Response<Either<Full<Bytes>, B>>> + Send + 'static,
-    B: Body<Data = Bytes, Error = Infallible> + Send + Unpin + 'static,
+    Fut: Future<Output = Response<B>> + Send + 'static,
+    B: Body<Data = Bytes> + Send + Unpin + 'static,
+    B::Error: std::fmt::Display + Send,
     W: Fn(WebTransportSession) + Send + Sync + 'static + ?Sized,
 {
     let mut conn_tasks = tokio::task::JoinSet::new();
@@ -967,8 +970,9 @@ where
         + Send
         + Sync
         + 'static,
-    Fut: Future<Output = Response<Either<Full<Bytes>, B>>> + Send + 'static,
-    B: Body<Data = Bytes, Error = Infallible> + Send + Unpin + 'static,
+    Fut: Future<Output = Response<B>> + Send + 'static,
+    B: Body<Data = Bytes> + Send + Unpin + 'static,
+    B::Error: std::fmt::Display + Send,
     W: Fn(WebTransportSession) + Send + Sync + 'static,
     W: ?Sized,
 {
@@ -1582,8 +1586,9 @@ where
         + Send
         + Sync
         + 'static,
-    Fut: Future<Output = Response<Either<Full<Bytes>, B>>> + Send + 'static,
-    B: Body<Data = Bytes, Error = Infallible> + Send + Unpin + 'static,
+    Fut: Future<Output = Response<B>> + Send + 'static,
+    B: Body<Data = Bytes> + Send + Unpin + 'static,
+    B::Error: std::fmt::Display + Send,
 {
     let (parts, ()) = req.into_parts();
     if let Some(len) = parts
@@ -1657,49 +1662,37 @@ where
         .await
         .map_err(|e| Http3Error::H3(e.to_string()))?;
 
-    match resp_body {
-        Either::Left(mut full) => {
-            while let Some(Ok(frame)) = full.frame().await {
-                if let Ok(data) = frame.into_data()
-                    && !data.is_empty()
-                {
+    let mut resp_body = resp_body;
+    loop {
+        let next_frame = tokio::select! {
+            biased;
+            _ = quic_conn.closed() => return Ok(()),
+            maybe_frame = resp_body.frame() => maybe_frame,
+        };
+        let Some(frame_res) = next_frame else {
+            break;
+        };
+        let frame = frame_res.map_err(|e| Http3Error::H3(e.to_string()))?;
+        match frame.into_data() {
+            Ok(data) => {
+                if !data.is_empty() {
                     stream
                         .send_data(data)
                         .await
                         .map_err(|e| Http3Error::H3(e.to_string()))?;
                 }
             }
-        }
-        Either::Right(mut streaming) => loop {
-            let next_frame = tokio::select! {
-                biased;
-                _ = quic_conn.closed() => return Ok(()),
-                maybe_frame = streaming.frame() => maybe_frame,
-            };
-            let Some(Ok(frame)) = next_frame else {
-                break;
-            };
-            match frame.into_data() {
-                Ok(data) => {
-                    if !data.is_empty() {
-                        stream
-                            .send_data(data)
-                            .await
-                            .map_err(|e| Http3Error::H3(e.to_string()))?;
-                    }
-                }
-                Err(frame) => {
-                    if let Ok(trailers) = frame.into_trailers()
-                        && !trailers.is_empty()
-                    {
-                        stream
-                            .send_trailers(trailers)
-                            .await
-                            .map_err(|e| Http3Error::H3(e.to_string()))?;
-                    }
+            Err(frame) => {
+                if let Ok(trailers) = frame.into_trailers()
+                    && !trailers.is_empty()
+                {
+                    stream
+                        .send_trailers(trailers)
+                        .await
+                        .map_err(|e| Http3Error::H3(e.to_string()))?;
                 }
             }
-        },
+        }
     }
 
     stream

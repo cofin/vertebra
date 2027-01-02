@@ -1,5 +1,6 @@
 use super::HttpResponse;
 use crate::batcher::{PendingRequest, PendingResponse};
+use crate::body::ResponseBody;
 use crate::dispatcher::{BridgeCorrelation, DispatchBackend, ShmDispatcher, ShmTargetError};
 use crate::routing::ZPAGES_HANDLER_ID;
 use crate::server::ServerState;
@@ -10,7 +11,6 @@ use crate::zpages::{
 use bytes::Bytes;
 use http::StatusCode;
 use http::uri::PathAndQuery;
-use http_body_util::Either;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::oneshot;
@@ -100,7 +100,7 @@ pub(super) async fn handle_zpages_request_with_timeout(
                     "{{\"error\":\"worker_not_found\",\"worker_id\":{id},\"worker_count\":1}}"
                 );
                 return json_response(StatusCode::NOT_FOUND, Bytes::from(body), zreq.is_head)
-                    .map(Either::Left);
+                    .map(ResponseBody::Full);
             }
             let (pending, reply_rx) = build_zpage_pending(zreq.path);
             let Some(cid) = corr.dispatch_single(pending) else {
@@ -109,7 +109,7 @@ pub(super) async fn handle_zpages_request_with_timeout(
                     Bytes::from_static(b"{\"error\":\"zpages_unavailable\"}"),
                     zreq.is_head,
                 )
-                .map(Either::Left);
+                .map(ResponseBody::Full);
             };
             let mut guard = CorrelationCancelGuard::bridge(corr, cid);
             match tokio::time::timeout(timeout, reply_rx).await {
@@ -117,20 +117,20 @@ pub(super) async fn handle_zpages_request_with_timeout(
                     guard.disarm();
                     let status = StatusCode::from_u16(resp.status)
                         .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-                    json_response(status, resp.body, zreq.is_head).map(Either::Left)
+                    json_response(status, resp.body, zreq.is_head).map(ResponseBody::Full)
                 }
                 Ok(Err(_)) => json_response(
                     StatusCode::SERVICE_UNAVAILABLE,
                     Bytes::from_static(b"{\"error\":\"zpages_unavailable\"}"),
                     zreq.is_head,
                 )
-                .map(Either::Left),
+                .map(ResponseBody::Full),
                 Err(_) => json_response(
                     StatusCode::GATEWAY_TIMEOUT,
                     Bytes::from_static(b"{\"error\":\"zpages_timeout\"}"),
                     zreq.is_head,
                 )
-                .map(Either::Left),
+                .map(ResponseBody::Full),
             }
         }
         DispatchBackend::Direct(_) => {
@@ -141,7 +141,7 @@ pub(super) async fn handle_zpages_request_with_timeout(
                     "{{\"error\":\"worker_not_found\",\"worker_id\":{id},\"worker_count\":1}}"
                 );
                 return json_response(StatusCode::NOT_FOUND, Bytes::from(body), zreq.is_head)
-                    .map(Either::Left);
+                    .map(ResponseBody::Full);
             }
             let (pending, reply_rx) = build_zpage_pending(zreq.path);
             let mut reqs = vec![pending];
@@ -151,26 +151,26 @@ pub(super) async fn handle_zpages_request_with_timeout(
                     Bytes::from_static(b"{\"error\":\"zpages_unavailable\"}"),
                     zreq.is_head,
                 )
-                .map(Either::Left);
+                .map(ResponseBody::Full);
             }
             match tokio::time::timeout(timeout, reply_rx).await {
                 Ok(Ok(resp)) => {
                     let status = StatusCode::from_u16(resp.status)
                         .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-                    json_response(status, resp.body, zreq.is_head).map(Either::Left)
+                    json_response(status, resp.body, zreq.is_head).map(ResponseBody::Full)
                 }
                 Ok(Err(_)) => json_response(
                     StatusCode::SERVICE_UNAVAILABLE,
                     Bytes::from_static(b"{\"error\":\"zpages_unavailable\"}"),
                     zreq.is_head,
                 )
-                .map(Either::Left),
+                .map(ResponseBody::Full),
                 Err(_) => json_response(
                     StatusCode::GATEWAY_TIMEOUT,
                     Bytes::from_static(b"{\"error\":\"zpages_timeout\"}"),
                     zreq.is_head,
                 )
-                .map(Either::Left),
+                .map(ResponseBody::Full),
             }
         }
         DispatchBackend::Shm(shm) => {
@@ -188,7 +188,7 @@ pub(super) async fn handle_zpages_request_with_timeout(
                             Bytes::from(body),
                             zreq.is_head,
                         )
-                        .map(Either::Left);
+                        .map(ResponseBody::Full);
                     }
                     Err(ShmTargetError::Unhealthy) => {
                         let body =
@@ -198,7 +198,7 @@ pub(super) async fn handle_zpages_request_with_timeout(
                             Bytes::from(body),
                             zreq.is_head,
                         )
-                        .map(Either::Left);
+                        .map(ResponseBody::Full);
                     }
                     Err(
                         ShmTargetError::RingFull
@@ -213,7 +213,7 @@ pub(super) async fn handle_zpages_request_with_timeout(
                             Bytes::from(body),
                             zreq.is_head,
                         )
-                        .map(Either::Left);
+                        .map(ResponseBody::Full);
                     }
                 };
                 let mut guard = CorrelationCancelGuard::shm(shm, cid);
@@ -222,7 +222,7 @@ pub(super) async fn handle_zpages_request_with_timeout(
                         guard.disarm();
                         let status = StatusCode::from_u16(resp.status)
                             .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-                        json_response(status, resp.body, zreq.is_head).map(Either::Left)
+                        json_response(status, resp.body, zreq.is_head).map(ResponseBody::Full)
                     }
                     Ok(Err(_)) => {
                         let body = format!(
@@ -233,13 +233,13 @@ pub(super) async fn handle_zpages_request_with_timeout(
                             Bytes::from(body),
                             zreq.is_head,
                         )
-                        .map(Either::Left)
+                        .map(ResponseBody::Full)
                     }
                     Err(_) => {
                         let body =
                             format!("{{\"error\":\"zpages_timeout\",\"worker_id\":{worker_id}}}");
                         json_response(StatusCode::GATEWAY_TIMEOUT, Bytes::from(body), zreq.is_head)
-                            .map(Either::Left)
+                            .map(ResponseBody::Full)
                     }
                 };
             }
@@ -251,7 +251,7 @@ pub(super) async fn handle_zpages_request_with_timeout(
                     Bytes::from_static(b"{\"error\":\"no_healthy_workers\"}"),
                     zreq.is_head,
                 )
-                .map(Either::Left);
+                .map(ResponseBody::Full);
             }
 
             let futs = healthy_ids.into_iter().map(|worker_id| {
@@ -313,7 +313,7 @@ pub(super) async fn handle_zpages_request_with_timeout(
 
             let outcomes = futures_util::future::join_all(futs).await;
             let (status, body) = merge_shm_zpages_responses(zreq.path, outcomes);
-            json_response(status, body, zreq.is_head).map(Either::Left)
+            json_response(status, body, zreq.is_head).map(ResponseBody::Full)
         }
     }
 }

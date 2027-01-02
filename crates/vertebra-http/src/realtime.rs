@@ -12,11 +12,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use crate::body::ResponseBody;
 use bytes::Bytes;
 use http::header::{self, SEC_WEBSOCKET_PROTOCOL};
 use http::uri::PathAndQuery;
 use http::{HeaderMap, HeaderValue, Response, StatusCode};
-use http_body_util::Either;
 use hyper::upgrade::OnUpgrade;
 use hyper_util::rt::TokioIo;
 use sha2::{Digest, Sha256};
@@ -917,7 +917,7 @@ pub async fn handle_realtime_upgrade(
     } else {
         build_handshake_response(sec_key, false, accept)
     }
-    .map(Either::Left);
+    .map(ResponseBody::Full);
 
     let recheck = mount.recheck;
     tokio::spawn(async move {

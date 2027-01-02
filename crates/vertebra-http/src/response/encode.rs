@@ -4,6 +4,7 @@ use crate::access_log::{
     AccessLogEntry, AccessLogger, StructuredLogContext, extract_request_id, extract_trace_context,
 };
 use crate::batcher::PendingResponse;
+use crate::body::ResponseBody;
 use crate::compression::CompiledCompressionOffload;
 use crate::cors::CompiledCorsOffload;
 use crate::grpc::{
@@ -17,7 +18,6 @@ use crate::payload::{
 use crate::server::ServerState;
 use bytes::Bytes;
 use http::{HeaderMap, HeaderValue, Method, Response, StatusCode, header};
-use http_body_util::Either;
 use hyper::body::Body;
 use std::fmt::Write as _;
 use std::net::SocketAddr;
@@ -450,7 +450,7 @@ pub(super) fn validate_non_multipart_body(
                 let err = GrpcError::InvalidCompressionFlag(flag);
                 return Some(
                     build_grpc_trailers_only_response(wf, err.status(), Some(&err.to_string()))
-                        .map(Either::Left),
+                        .map(ResponseBody::Full),
                 );
             }
             if msg_len > state.config.max_grpc_message_size {
@@ -461,7 +461,7 @@ pub(super) fn validate_non_multipart_body(
                         GrpcStatus::ResourceExhausted,
                         Some("gRPC message exceeds max_grpc_message_size"),
                     )
-                    .map(Either::Left),
+                    .map(ResponseBody::Full),
                 );
             }
         }
@@ -673,7 +673,7 @@ pub fn build_response(resp: PendingResponse) -> HttpResponse {
     let mut response = init_response_from_pending(resp.status, &resp.headers_mp);
 
     match resp.stream_rx {
-        Some(stream_rx) => *response.body_mut() = Either::Right(stream_rx),
+        Some(stream_rx) => *response.body_mut() = ResponseBody::Stream(stream_rx),
         None => *response.body_mut() = full_body(resp.body),
     }
 
@@ -703,7 +703,7 @@ pub(super) async fn build_response_with_offloads(
                 drop(stream_rx);
                 *response.body_mut() = full_body(Bytes::new());
             } else {
-                *response.body_mut() = Either::Right(stream_rx);
+                *response.body_mut() = ResponseBody::Stream(stream_rx);
             }
         }
         None => {
