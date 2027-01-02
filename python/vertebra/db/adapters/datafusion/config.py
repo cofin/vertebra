@@ -1,42 +1,111 @@
 """Configuration and table registration structs for embedded Apache DataFusion federation."""
 
-from typing import Any, ClassVar, Literal, Self
+from typing import Any, ClassVar, Final, Literal, Self
 from urllib.parse import parse_qsl, urlparse
 
-from vertebra.db.driver._common import DATAFUSION_DIALECT_TAG, BaseDatabaseConfig
+import msgspec
+
+from vertebra.db.driver._common import DATAFUSION_DIALECT_TAG, BaseDatabaseConfig, redact_dsn
 from vertebra.typing import FrozenBaseStruct, ImproperConfigurationError
 
 __all__ = (
+    "REDACTED_URI_QUERY_KEYS",
     "DataFusionConfig",
     "DataFusionMode",
+    "TableFormat",
     "TableRegistration",
 )
 
+REDACTED_URI_QUERY_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "access_key",
+        "access_token",
+        "api_key",
+        "apikey",
+        "auth",
+        "bearer_token",
+        "client_secret",
+        "key",
+        "passwd",
+        "password",
+        "pwd",
+        "sas",
+        "secret",
+        "secret_key",
+        "session_token",
+        "sig",
+        "token",
+        "x-amz-credential",
+        "x-amz-security-token",
+        "x-amz-signature",
+        "x-goog-credential",
+        "x-goog-signature",
+    }
+)
+
 type DataFusionMode = Literal["in_process"]
+type TableFormat = Literal[
+    "parquet",
+    "vortex",
+    "arrow",
+    "csv",
+    "ndjson",
+    "duckdb",
+    "postgres",
+    "oracle",
+    "bigquery",
+    "snowflake",
+    "spanner",
+    "iceberg",
+    "ducklake",
+]
 
 
-class TableRegistration(FrozenBaseStruct, frozen=True, gc=False, kw_only=True):
-    """Registered Parquet, Vortex, Arrow, or live relational table in DataFusion."""
+class TableRegistration(FrozenBaseStruct, frozen=True, kw_only=True):
+    """Registered file, object-store, lakehouse, Arrow, or live relational table in DataFusion."""
 
     name: str
     """Logical SQL table alias registered in the DataFusion catalog."""
 
     uri: str
-    """Source dataset or upstream database URI backing the registered table."""
+    """Source dataset, lakehouse path, or upstream database URI backing the registered table."""
 
-    format: Literal[
-        "parquet",
-        "vortex",
-        "arrow",
-        "csv",
-        "ndjson",
-        "duckdb",
-        "postgres",
-        "oracle",
-        "bigquery",
-        "spanner",
-    ] = "parquet"
-    """Storage file format or live relational engine identifier."""
+    format: TableFormat = "parquet"
+    """Storage file format, open lakehouse format, or live relational engine identifier."""
+
+    table_partition_cols: tuple[tuple[str, str], ...] = ()
+    """Hive-style partition column names paired with Arrow type names for listing scans."""
+
+    file_extension: str | None = None
+    """Optional file suffix filter applied when scanning partitioned object-store or directory prefixes."""
+
+    storage_options: dict[str, Any] = msgspec.field(default_factory=dict)
+    """Backend-specific object-store or catalog credential and endpoint options."""
+
+    snapshot_id: int | None = None
+    """Optional Iceberg or DuckLake snapshot identifier for time-travel scans."""
+
+    source_table: str | None = None
+    """Upstream table name in a relational database or lakehouse catalog."""
+
+    catalog_uri: str | None = None
+    """Optional Iceberg REST or DuckLake SQL catalog URI."""
+
+    def __repr__(self) -> str:
+        """Return a redacted representation omitting URI credentials and storage option values."""
+        safe_uri = redact_dsn(self.uri, redacted_query_keys=REDACTED_URI_QUERY_KEYS)
+        safe_catalog = (
+            redact_dsn(self.catalog_uri, redacted_query_keys=REDACTED_URI_QUERY_KEYS)
+            if self.catalog_uri is not None
+            else None
+        )
+        option_keys = sorted(str(k) for k in self.storage_options)
+        return (
+            f"TableRegistration(name={self.name!r}, uri={safe_uri!r}, format={self.format!r}, "
+            f"table_partition_cols={self.table_partition_cols!r}, file_extension={self.file_extension!r}, "
+            f"storage_option_keys={option_keys!r}, snapshot_id={self.snapshot_id!r}, "
+            f"source_table={self.source_table!r}, catalog_uri={safe_catalog!r})"
+        )
 
 
 class DataFusionConfig(BaseDatabaseConfig, frozen=True, gc=False, kw_only=True):

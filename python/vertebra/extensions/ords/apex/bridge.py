@@ -10,16 +10,20 @@ import uuid
 from collections import OrderedDict
 from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
-from typing import Any, Literal, Protocol, runtime_checkable
+from typing import Any, Final, Literal, Protocol, Self, runtime_checkable
+from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 import msgspec
 
 from vertebra.cache import AsyncCacheStore
 from vertebra.db.adapters.datafusion import DataFusionEngine, TableRegistration
+from vertebra.db.adapters.datafusion.config import REDACTED_URI_QUERY_KEYS
+from vertebra.db.adapters.datafusion.core import LAKE_FORMATS, RELATIONAL_FORMATS
 from vertebra.extensions.ords.apex.session import ApexSessionContext, ApexSessionManager
 from vertebra.extensions.ords.session import OraclePoolLike, validate_oracle_ident
 from vertebra.extensions.sqlspec.store import SQLSpecStore
 from vertebra.framework.realtime.live import HybridLogicalClock, LiveState
+from vertebra.typing import ImproperConfigurationError
 from vertebra.utils.concurrency import shield_cleanup
 from vertebra.utils.serializers import encode_json
 
@@ -38,6 +42,15 @@ __all__ = (
 )
 
 _SAFE_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]{0,127}$")
+_APEX_SYSTEM_BIND_KEYS: Final[frozenset[str]] = frozenset({"APP_ID", "APP_PAGE_ID", "APP_SESSION", "APP_USER"})
+_RELATIONAL_FORMAT_SCHEMES: Final[dict[str, frozenset[str]]] = {
+    "duckdb": frozenset({"duckdb"}),
+    "postgres": frozenset({"postgres", "postgresql"}),
+    "oracle": frozenset({"oracle"}),
+    "bigquery": frozenset({"bigquery", "bq"}),
+    "snowflake": frozenset({"snowflake"}),
+    "spanner": frozenset({"spanner", "spangres", "spanner+googlesql", "spanner+spangres"}),
+}
 
 
 class ApexIslandSpec(msgspec.Struct, frozen=True, kw_only=True):
@@ -830,78 +843,437 @@ class ApexOfflineSyncEngine:
         )
 
 
-class ApexFederatedSource(msgspec.Struct, frozen=True, gc=False, kw_only=True):
-    """External or Oracle dataset registered for federated queries alongside an APEX session."""
+class ApexFederatedSource(msgspec.Struct, frozen=True, kw_only=True):
+    """External, lakehouse, or relational dataset registered for federated queries alongside an APEX session."""
 
     alias: str
     uri: str
-    format: Literal["parquet", "vortex", "arrow", "postgres", "oracle"] = "parquet"
+    format: Literal[
+        "parquet",
+        "arrow",
+        "csv",
+        "ndjson",
+        "postgres",
+        "oracle",
+        "duckdb",
+        "bigquery",
+        "snowflake",
+        "spanner",
+        "iceberg",
+        "ducklake",
+    ] = "parquet"
+    source_table: str | None = None
+    snapshot_id: int | None = None
+    storage_options: dict[str, Any] = msgspec.field(default_factory=dict)
+    table_partition_cols: tuple[tuple[str, str], ...] = ()
+    file_extension: str | None = None
+    catalog_uri: str | None = None
 
     def __post_init__(self) -> None:
         """Validate the federated table alias identifier."""
         validate_oracle_ident(self.alias, "federated table alias")
 
+    def __repr__(self) -> str:
+        """Return a redacted representation omitting URI credentials and storage option values."""
+        safe_uri = _redact_federated_uri(self.uri)
+        safe_catalog = _redact_federated_uri(self.catalog_uri) if self.catalog_uri is not None else None
+        option_keys = sorted(str(k) for k in self.storage_options)
+        return (
+            f"ApexFederatedSource(alias={self.alias!r}, uri={safe_uri!r}, format={self.format!r}, "
+            f"source_table={self.source_table!r}, snapshot_id={self.snapshot_id!r}, "
+            f"storage_option_keys={option_keys!r}, table_partition_cols={self.table_partition_cols!r}, "
+            f"file_extension={self.file_extension!r}, catalog_uri={safe_catalog!r})"
+        )
+
 
 class ApexFederatedQuery:
-    """Federates Oracle APEX session and ORDS datasets with Arrow/Parquet/Postgres in DataFusion."""
+    """Federates Oracle APEX session and ORDS datasets with object stores, lakehouses, and relational drivers."""
 
-    __slots__ = ("_engine", "_logical_sources")
+    __slots__ = ("_engine",)
 
     def __init__(self, engine: DataFusionEngine | None = None) -> None:
         """Initialize the federated query coordinator with an optional ``DataFusionEngine``."""
         self._engine = engine or DataFusionEngine()
-        self._logical_sources: dict[str, TableRegistration] = {}
+
+    def __enter__(self) -> Self:
+        """Enter the federated query context manager."""
+        return self
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        """Close owned relational drivers, lake catalogs, and async bridges upon exit."""
+        self.close()
 
     @property
     def engine(self) -> DataFusionEngine:
         """Underlying ``DataFusionEngine``."""
         return self._engine
 
-    def register_source(self, source: ApexFederatedSource) -> TableRegistration:
-        """Register an Oracle, Postgres, Parquet, or Arrow source in the federated engine."""
-        reg = TableRegistration(name=source.alias, uri=source.uri, format=source.format)
-        if self._is_local_datafusion_source(source):
+    def close(self) -> None:
+        """Close owned relational drivers, lake catalogs, and async stream bridges."""
+        self._engine.close()
+
+    def register_source(
+        self,
+        source: ApexFederatedSource,
+        *,
+        driver: Any = None,
+        schema: Any = None,
+    ) -> TableRegistration:
+        """Register a relational, lakehouse, file, object-store, or Arrow source in ``DataFusionEngine``."""
+        if source.format in RELATIONAL_FORMATS:
+            if driver is not None:
+                has_driver_dialect = (
+                    getattr(driver, "dialect", None) is not None
+                    or getattr(getattr(driver, "config", None), "dialect", None) is not None
+                )
+                resolved_dialect: str | None = (
+                    None if source.format == "spanner" and has_driver_dialect else source.format
+                )
+                return self._engine.register_relational_table(
+                    source.alias,
+                    driver,
+                    table=source.source_table or source.alias,
+                    dialect=resolved_dialect,
+                    schema=schema,
+                )
+            if schema is not None:
+                _validate_relational_uri_scheme(source.alias, source.uri, source.format)
+                return self._engine.register_relational_table(
+                    source.alias,
+                    source.uri,
+                    table=source.source_table,
+                    dialect=None if source.format == "spanner" else source.format,
+                    schema=schema,
+                )
+            reg = TableRegistration(
+                name=source.alias,
+                uri=source.uri,
+                format=source.format,
+                source_table=source.source_table,
+                storage_options=dict(source.storage_options),
+            )
             return self._engine.register_table(reg)
-        self._logical_sources[source.alias] = reg
-        return reg
+
+        if driver is not None:
+            msg = f"driver is only supported for relational formats, not {source.format!r}"
+            raise ImproperConfigurationError(msg)
+        if schema is not None:
+            msg = f"schema override is only supported for relational formats, not {source.format!r}"
+            raise ImproperConfigurationError(msg)
+
+        if source.format in LAKE_FORMATS:
+            reg = TableRegistration(
+                name=source.alias,
+                uri=source.uri,
+                format=source.format,
+                storage_options=dict(source.storage_options),
+                snapshot_id=source.snapshot_id,
+                source_table=source.source_table,
+                catalog_uri=source.catalog_uri,
+            )
+            return self._engine.register_lake_table(source.alias, reg, snapshot_id=source.snapshot_id)
+
+        reg = TableRegistration(
+            name=source.alias,
+            uri=source.uri,
+            format=source.format,
+            table_partition_cols=source.table_partition_cols,
+            file_extension=source.file_extension,
+            storage_options=dict(source.storage_options),
+            snapshot_id=source.snapshot_id,
+            source_table=source.source_table,
+            catalog_uri=source.catalog_uri,
+        )
+        return self._engine.register_table(reg)
 
     def build_federated_plan(self, context: ApexSessionContext, sql: str) -> dict[str, Any]:
-        """Compile a federated execution plan enriched with ``ApexSessionContext`` bindings."""
-        if self._logical_sources:
-            all_tables = {**self._engine.tables, **self._logical_sources}
-            plan: dict[str, Any] = {
-                "mode": self._engine.config.mode,
-                "media_type": self._engine.ARROW_STREAM_MEDIA_TYPE,
-                "logical_plan": "",
-                "physical_plan": "",
-                "plan": "",
-                "referenced_tables": [name for name in all_tables if re.search(rf"\b{re.escape(name)}\b", sql)],
-                "sql": sql,
-            }
-        else:
-            plan = self._engine.explain_plan(sql)
+        """Compile a DataFusion execution plan enriched with referenced ``ApexSessionContext`` bindings."""
+        compiled_sql, param_values, logical_binds = self._compile_apex_binds_detailed(context, sql)
+        plan = self._engine.explain_plan(compiled_sql, param_values=param_values or None)
+        return self._enrich_plan(plan, context, logical_binds)
+
+    async def abuild_federated_plan(self, context: ApexSessionContext, sql: str) -> dict[str, Any]:
+        """Materialize pending async relational tables and return an enriched DataFusion execution plan."""
+        compiled_sql, param_values, logical_binds = self._compile_apex_binds_detailed(context, sql)
+        plan = await self._engine.aexplain_plan(compiled_sql, param_values=param_values or None)
+        return self._enrich_plan(plan, context, logical_binds)
+
+    def execute_arrow(self, context: ApexSessionContext, sql: str) -> Any:
+        """Execute a federated SQL query with bound APEX session parameters and return a PyArrow Table."""
+        compiled_sql, param_values = self._compile_apex_binds(context, sql)
+        return self._engine.execute_arrow(compiled_sql, param_values=param_values or None)
+
+    async def aexecute_arrow(self, context: ApexSessionContext, sql: str) -> Any:
+        """Execute a federated SQL query asynchronously off the event loop and return a PyArrow Table."""
+        compiled_sql, param_values = self._compile_apex_binds(context, sql)
+        return await self._engine.aexecute_arrow(compiled_sql, param_values=param_values or None)
+
+    def stream_arrow_ipc(self, context: ApexSessionContext, sql: str) -> bytes:
+        """Execute a federated SQL query and serialize the result as Arrow IPC stream bytes."""
+        compiled_sql, param_values = self._compile_apex_binds(context, sql)
+        return self._engine.stream_arrow_ipc(compiled_sql, param_values=param_values or None)
+
+    async def astream_arrow_ipc(self, context: ApexSessionContext, sql: str) -> bytes:
+        """Execute a federated SQL query asynchronously and serialize the result as Arrow IPC stream bytes."""
+        compiled_sql, param_values = self._compile_apex_binds(context, sql)
+        return await self._engine.astream_arrow_ipc(compiled_sql, param_values=param_values or None)
+
+    @staticmethod
+    def _compile_apex_binds(context: ApexSessionContext, sql: str) -> tuple[str, dict[str, Any]]:
+        """Compile Oracle APEX ``:BIND`` placeholders into DataFusion ``$BIND`` parameters."""
+        compiled_sql, param_values, _ = ApexFederatedQuery._compile_apex_binds_detailed(context, sql)
+        return compiled_sql, param_values
+
+    @staticmethod
+    def _compile_apex_binds_detailed(
+        context: ApexSessionContext,
+        sql: str,
+    ) -> tuple[str, dict[str, Any], dict[str, Any]]:
+        """Compile APEX ``:BIND`` placeholders returning ``(compiled_sql, param_values, logical_binds)``."""
+        if not sql or not sql.strip():
+            raise ValueError("Federated SQL query must not be blank")
+        all_binds = _session_binds(context)
+        upper_page_index: dict[str, list[str]] = {}
+        for key in all_binds:
+            if key not in _APEX_SYSTEM_BIND_KEYS:
+                upper_page_index.setdefault(key.upper(), []).append(key)
+        param_values: dict[str, Any] = {}
+        logical_binds: dict[str, Any] = {}
+        safe_placeholder_by_key: dict[str, str] = {}
+        synthetic_idx = 0
+        out: list[str] = []
+        n = len(sql)
+        i = 0
+
+        while i < n:
+            ch = sql[i]
+            if ch == "'":
+                end = _scan_single_quoted(sql, i)
+                out.append(sql[i:end])
+                i = end
+                continue
+            if ch == '"':
+                end = _scan_double_quoted(sql, i)
+                out.append(sql[i:end])
+                i = end
+                continue
+            if ch == "$":
+                end_dollar = _scan_dollar_quoted(sql, i)
+                if end_dollar is not None:
+                    out.append(sql[i:end_dollar])
+                    i = end_dollar
+                    continue
+                out.append(ch)
+                i += 1
+                continue
+            if ch == "-" and i + 1 < n and sql[i + 1] == "-":
+                nl = sql.find("\n", i + 2)
+                end = n if nl == -1 else nl + 1
+                out.append(sql[i:end])
+                i = end
+                continue
+            if ch == "/" and i + 1 < n and sql[i + 1] == "*":
+                end = _scan_block_comment(sql, i)
+                out.append(sql[i:end])
+                i = end
+                continue
+            if ch == ":":
+                if i + 1 < n and sql[i + 1] == ":":
+                    j = i + 2
+                    while j < n and sql[j] == ":":
+                        j += 1
+                    out.append(sql[i:j])
+                    i = j
+                    continue
+                if i + 1 < n and sql[i + 1].isascii() and (sql[i + 1].isalpha() or sql[i + 1] == "_"):
+                    j = i + 2
+                    while j < n and sql[j].isascii() and (sql[j].isalnum() or sql[j] in ("_", "$", "#")):
+                        j += 1
+                    bind_name = sql[i + 1 : j]
+                    canonical_key, value = _resolve_apex_bind(bind_name, all_binds, upper_page_index)
+                    if "$" in canonical_key or "#" in canonical_key:
+                        placeholder = safe_placeholder_by_key.get(canonical_key)
+                        if placeholder is None:
+                            while True:
+                                candidate = f"__vtb_bind_{synthetic_idx}"
+                                synthetic_idx += 1
+                                if candidate not in all_binds and candidate not in param_values:
+                                    placeholder = candidate
+                                    safe_placeholder_by_key[canonical_key] = placeholder
+                                    break
+                    else:
+                        placeholder = canonical_key
+                    param_values[placeholder] = value
+                    logical_binds[canonical_key] = value
+                    out.append(f"${placeholder}")
+                    i = j
+                    continue
+                out.append(":")
+                i += 1
+                continue
+            out.append(ch)
+            i += 1
+
+        return "".join(out), param_values, logical_binds
+
+    def _enrich_plan(
+        self,
+        plan: dict[str, Any],
+        context: ApexSessionContext,
+        used_binds: dict[str, Any],
+    ) -> dict[str, Any]:
+        alias_by_lower = {name.lower(): name for name in self._engine.tables}
+        referenced_tables = [alias_by_lower.get(name.lower(), name) for name in plan.get("referenced_tables", ())]
         return {
             **plan,
+            "referenced_tables": referenced_tables,
             "apex_session": {
                 "app_id": context.app_id,
                 "page_id": context.page_id,
                 "session_id": context.session_id,
                 "app_user": context.app_user,
             },
-            "session_binds": {
-                "APP_ID": context.app_id,
-                "APP_PAGE_ID": context.page_id,
-                "APP_SESSION": context.session_id,
-                "APP_USER": context.app_user,
-                **context.page_items,
-            },
+            "session_binds": dict(used_binds),
         }
 
-    @staticmethod
-    def _is_local_datafusion_source(source: ApexFederatedSource) -> bool:
-        return source.format == "arrow" or (
-            source.format == "parquet" and (source.uri.startswith("file://") or "://" not in source.uri)
-        )
+
+def _session_binds(context: ApexSessionContext) -> dict[str, Any]:
+    binds: dict[str, Any] = {k: v for k, v in context.page_items.items() if k.upper() not in _APEX_SYSTEM_BIND_KEYS}
+    binds["APP_ID"] = context.app_id
+    binds["APP_PAGE_ID"] = context.page_id
+    binds["APP_SESSION"] = context.session_id
+    binds["APP_USER"] = context.app_user
+    return binds
+
+
+def _resolve_apex_bind(
+    bind_name: str,
+    all_binds: dict[str, Any],
+    upper_page_index: dict[str, list[str]],
+) -> tuple[str, Any]:
+    upper_name = bind_name.upper()
+    if upper_name in _APEX_SYSTEM_BIND_KEYS:
+        return upper_name, all_binds[upper_name]
+    if bind_name in all_binds:
+        return bind_name, all_binds[bind_name]
+    matches = upper_page_index.get(upper_name, [])
+    if len(matches) == 1:
+        matched_key = matches[0]
+        return matched_key, all_binds[matched_key]
+    if len(matches) > 1:
+        raise KeyError(f"Ambiguous APEX session parameter: :{bind_name}")
+    raise KeyError(f"Unbound APEX session parameter: :{bind_name}")
+
+
+def _scan_single_quoted(sql: str, start: int) -> int:
+    n = len(sql)
+    is_escape_str = (
+        start > 0
+        and sql[start - 1] in ("E", "e")
+        and (start == 1 or not (sql[start - 2].isalnum() or sql[start - 2] in ("_", "$")))
+    )
+    i = start + 1
+    while i < n:
+        if is_escape_str and sql[i] == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if sql[i] == "'":
+            if i + 1 < n and sql[i + 1] == "'":
+                i += 2
+                continue
+            return i + 1
+        i += 1
+    raise ValueError("Unterminated SQL string literal")
+
+
+def _scan_double_quoted(sql: str, start: int) -> int:
+    n = len(sql)
+    i = start + 1
+    while i < n:
+        if sql[i] == '"':
+            if i + 1 < n and sql[i + 1] == '"':
+                i += 2
+                continue
+            return i + 1
+        i += 1
+    raise ValueError("Unterminated SQL quoted identifier")
+
+
+def _scan_dollar_quoted(sql: str, start: int) -> int | None:
+    if start > 0 and (sql[start - 1].isalnum() or sql[start - 1] in ("_", "$", "#")):
+        return None
+    n = len(sql)
+    if start + 1 >= n:
+        return None
+    if sql[start + 1] == "$":
+        tag_end = start + 2
+    elif sql[start + 1].isascii() and (sql[start + 1].isalpha() or sql[start + 1] == "_"):
+        j = start + 2
+        while j < n and sql[j].isascii() and (sql[j].isalnum() or sql[j] == "_"):
+            j += 1
+        if j >= n or sql[j] != "$":
+            return None
+        tag_end = j + 1
+    else:
+        return None
+    tag = sql[start:tag_end]
+    close_idx = sql.find(tag, tag_end)
+    if close_idx == -1:
+        raise ValueError("Unterminated SQL dollar-quoted string literal")
+    return close_idx + len(tag)
+
+
+def _scan_block_comment(sql: str, start: int) -> int:
+    n = len(sql)
+    i = start + 2
+    depth = 1
+    while i < n and depth > 0:
+        if sql[i] == "/" and i + 1 < n and sql[i + 1] == "*":
+            depth += 1
+            i += 2
+        elif sql[i] == "*" and i + 1 < n and sql[i + 1] == "/":
+            depth -= 1
+            i += 2
+        else:
+            i += 1
+    if depth > 0:
+        raise ValueError("Unterminated SQL block comment")
+    return i
+
+
+def _validate_relational_uri_scheme(alias: str, uri: str, source_format: str) -> None:
+    cleaned = uri.strip()
+    if not cleaned or "://" not in cleaned:
+        msg = f"Relational table {alias!r} requires a valid database URI, got {uri!r}"
+        raise ImproperConfigurationError(msg)
+    scheme = urlparse(cleaned).scheme.lower()
+    base_scheme = scheme.split("+", 1)[0]
+    allowed = _RELATIONAL_FORMAT_SCHEMES.get(source_format, frozenset())
+    if scheme not in allowed and base_scheme not in allowed:
+        msg = f"URI scheme {scheme!r} does not match relational format {source_format!r} for table {alias!r}"
+        raise ImproperConfigurationError(msg)
+
+
+def _redact_federated_uri(uri: str) -> str:
+    token = "[REDACTED]"
+    parsed = urlparse(uri)
+    redacted_query = parsed.query
+    if parsed.query:
+        pairs = parse_qsl(parsed.query, keep_blank_values=True)
+        if any(k.lower() in REDACTED_URI_QUERY_KEYS for k, _ in pairs):
+            redacted_pairs = [(k, token if k.lower() in REDACTED_URI_QUERY_KEYS else v) for k, v in pairs]
+            redacted_query = urlencode(redacted_pairs)
+    redacted_netloc = parsed.netloc
+    if "@" in parsed.netloc:
+        userinfo, host_part = parsed.netloc.rsplit("@", 1)
+        if ":" in userinfo:
+            username, _ = userinfo.split(":", 1)
+            redacted_netloc = f"{username}:{token}@{host_part}"
+        else:
+            redacted_netloc = f"{token}@{host_part}"
+    if redacted_netloc == parsed.netloc and redacted_query == parsed.query:
+        return uri
+    return urlunparse(parsed._replace(netloc=redacted_netloc, query=redacted_query))
 
 
 def _validate_non_blank(value: str, label: str) -> None:
