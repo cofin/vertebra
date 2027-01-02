@@ -5,7 +5,7 @@ chapter_id: ch10-bigquery-streaming-jobs-cancel
 title: "Enable arrow-ipc lz4/zstd features and validate BodyCompression in arrow_ffi"
 description: "Enable arrow-ipc lz4 and zstd decompression features on vertebra-db and vertebra-bigquery and update validate_ipc_record_batch to validate and accept LZ4_FRAME and ZSTD BodyCompression frames."
 status: stable
-state: pending
+state: completed
 priority: P0
 verification_strategy: behavior_tdd
 worksheet_format: compact
@@ -28,7 +28,7 @@ plan_revision: 2
 plan_commit: "9e85026a8"
 claimed_by: null
 claimed_at: null
-commit: null
+commit: "182b1beef"
 sources:
   - id: db-cargo
     resource: repo:crates/vertebra-db/Cargo.toml
@@ -96,10 +96,10 @@ cargo test -p vertebra-db --features arrow-ffi --lib arrow_ffi && cargo check -p
 
 ## Acceptance Criteria
 
-- [ ] `arrow-ipc` `lz4` and `zstd` features are enabled for `vertebra-db` (`arrow-ffi`) and `vertebra-bigquery`.
-- [ ] `validate_ipc_record_batch` accepts `BodyCompressionMethod::BUFFER` with `LZ4_FRAME` and `ZSTD` while rejecting unsupported codecs, unsupported methods, and out-of-bounds buffers.
-- [ ] `decode_arrow_ipc_stream_guarded` and `decode_arrow_ipc` decode both `LZ4_FRAME` and `ZSTD` streams/files and enforce `max_batch_bytes` post-decompression.
-- [ ] Unit tests in `crates/vertebra-db/src/arrow_ffi.rs` cover valid LZ4/ZSTD round-trips, memory limits, and negative codec/bounds cases, and pure-Rust checks pass.
+- [x] `arrow-ipc` `lz4` and `zstd` features are enabled for `vertebra-db` (`arrow-ffi`) and `vertebra-bigquery`.
+- [x] `validate_ipc_record_batch` accepts `BodyCompressionMethod::BUFFER` with `LZ4_FRAME` and `ZSTD` while rejecting unsupported codecs, unsupported methods, and out-of-bounds buffers.
+- [x] `decode_arrow_ipc_stream_guarded` and `decode_arrow_ipc` decode both `LZ4_FRAME` and `ZSTD` streams/files and enforce `max_batch_bytes` post-decompression.
+- [x] Unit tests in `crates/vertebra-db/src/arrow_ffi.rs` cover valid LZ4/ZSTD round-trips, memory limits, and negative codec/bounds cases, and pure-Rust checks pass.
 
 [^db-cargo]: `crates/vertebra-db/Cargo.toml`
 [^db-arrow-ffi]: `crates/vertebra-db/src/arrow_ffi.rs::validate_ipc_record_batch`
